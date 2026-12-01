@@ -11,10 +11,13 @@ use crate::bounds::Bounds;
 use crate::commands::{
     PageRun, default_annotations, page_compiler, parse_context, resolve_snapshot, run_pages,
 };
+use crate::covered::{Cover, CoverKind, find_covers};
 use crate::open::DocumentIdentity;
 use crate::pages::{PageZero, parse_bbox, parse_page_range};
 use crate::schema::{Envelope, OutputMode, Status};
-use crate::views::text::{BlockView, CharView, LineView, TextPageData, TextProvenance, WordView};
+use crate::views::text::{
+    BlockView, CharView, LineView, OcrFrameView, TextPageData, TextProvenance, WordView,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub enum TextLayout {
@@ -101,7 +104,8 @@ pub fn run(args: TextArgs<'_>) -> Result<i32> {
         // worked out once per worker rather than once per page.
         || PageState::new(system_fonts),
         |state, pz, warnings| {
-            let mut data = extract_page(
+            let mut covers = Vec::new();
+            let mut data = extract_page_and_covers(
                 &snapshot,
                 &state.compiler,
                 pz,
@@ -114,7 +118,9 @@ pub fn run(args: TextArgs<'_>) -> Result<i32> {
                 warnings,
                 &mut state.ocr_backend,
                 &mut state.glyphs,
+                Some(&mut covers),
             )?;
+            warnings.extend(cover_warnings(&covers));
             // Enforce the byte budget on the record itself, so what is
             // written is what was measured.
             let cut = fit_to_budget(&mut data, args.bounds.max_bytes)?;
@@ -293,7 +299,8 @@ pub fn text_pages(
         },
         || PageState::new(false),
         |state, page, warnings| {
-            let mut data = extract_page(
+            let mut covers = Vec::new();
+            let mut data = extract_page_and_covers(
                 snapshot,
                 &state.compiler,
                 page,
@@ -306,7 +313,9 @@ pub fn text_pages(
                 warnings,
                 &mut state.ocr_backend,
                 &mut state.glyphs,
+                Some(&mut covers),
             )?;
+            warnings.extend(cover_warnings(&covers));
             warnings.extend(fit_to_budget(&mut data, bounds.max_bytes)?);
             Ok(data)
         },
@@ -425,6 +434,7 @@ pub(crate) fn pages_text(result: &serde_json::Value) -> String {
         let text = data["text"].as_str().unwrap_or_default();
         if provenance["source"] == "ocr" {
             header.push_str(", read by OCR");
+            header.push_str(&ocr_frame_note(&provenance["ocr_frame"]));
         } else if text.trim().is_empty() {
             match provenance["page_content_kind"].as_str() {
                 Some("scanned-image") => {
@@ -460,6 +470,48 @@ pub(crate) fn pages_text(result: &serde_json::Value) -> String {
         out.push_str("no pages returned\n");
     }
     out
+}
+
+/// Page warnings for text the page does not show: text a later opaque paint
+/// covers. A scan's page image over its own OCR text is not one of them.
+fn cover_warnings(covers: &[Cover]) -> Vec<String> {
+    const LISTED: usize = 3;
+    let hidden: Vec<&Cover> = covers
+        .iter()
+        .filter(|cover| cover.kind != CoverKind::PageImage)
+        .collect();
+    let mut out: Vec<String> = hidden
+        .iter()
+        .take(LISTED)
+        .map(|cover| {
+            format!(
+                "text not visible on the page: {}; render the page to see what shows there",
+                cover.describe()
+            )
+        })
+        .collect();
+    if hidden.len() > LISTED {
+        out.push(format!(
+            "{} more covered regions of text on this page",
+            hidden.len() - LISTED
+        ));
+    }
+    out
+}
+
+/// How the page image was straightened for OCR, as a header clause.
+fn ocr_frame_note(frame: &serde_json::Value) -> String {
+    let turns = frame["quarter_turns"].as_u64().unwrap_or(0);
+    let skew = frame["skew_degrees"].as_f64().unwrap_or(0.0);
+    match (turns, frame["skew_levelled"] == true) {
+        (0, false) => String::new(),
+        (0, true) => format!(" after levelling a {skew:.1}° tilt"),
+        (turns, false) => format!(" after turning the page image {}° clockwise", turns * 90),
+        (turns, true) => format!(
+            " after turning the page image {}° clockwise and levelling a {skew:.1}° tilt",
+            turns * 90
+        ),
+    }
 }
 
 /// Cut `text` to at most `max_chars` characters, at the end of a line when
@@ -596,6 +648,42 @@ pub(crate) fn extract_page(
     ocr_backend: &mut Option<CpuBackend>,
     glyphs: &mut GlyphCache,
 ) -> Result<TextPageData> {
+    extract_page_and_covers(
+        snapshot,
+        compiler,
+        pz,
+        options,
+        layout,
+        bbox,
+        ocr,
+        ocr_language,
+        bounds,
+        warnings,
+        ocr_backend,
+        glyphs,
+        None,
+    )
+}
+
+/// [`extract_page`], also collecting into `covers` (when given) the page's
+/// text that later opaque paint covers. Pages read by OCR have none: OCR
+/// reads what is visible.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn extract_page_and_covers(
+    snapshot: &DocumentSnapshot,
+    compiler: &exprim::content::PageCompiler,
+    pz: PageZero,
+    options: &TextPageOptions,
+    layout: TextLayout,
+    bbox: Option<[f64; 4]>,
+    ocr: OcrMode,
+    ocr_language: &str,
+    bounds: &Bounds,
+    warnings: &mut Vec<String>,
+    ocr_backend: &mut Option<CpuBackend>,
+    glyphs: &mut GlyphCache,
+    covers: Option<&mut Vec<Cover>>,
+) -> Result<TextPageData> {
     let mut ctx = parse_context();
     let page = compiler.compile_semantic(snapshot, PageIndex(pz.0), &mut ctx)?;
     let text_page = TextPage::build_with_cache(&page, options, glyphs);
@@ -678,6 +766,18 @@ pub(crate) fn extract_page(
         );
     }
 
+    if let Some(covers) = covers {
+        let backend =
+            ocr_backend.get_or_insert_with(|| CpuBackend::new(CpuBackendOptions::default()));
+        let found = find_covers(snapshot, compiler, pz, &page, &text_page, backend)?;
+        // Only what lies in the region asked for.
+        covers.extend(
+            found
+                .into_iter()
+                .filter(|cover| rect.is_none_or(|r| intersects_arr(cover.bbox, r))),
+        );
+    }
+
     let mut data = TextPageData {
         unit: "pdf_points",
         layout: format!("{:?}", layout).to_ascii_lowercase(),
@@ -694,6 +794,7 @@ pub(crate) fn extract_page(
             image_count: page.images.len(),
             ocr_engine: None,
             ocr_language: None,
+            ocr_frame: None,
         },
     };
 
@@ -779,7 +880,15 @@ fn extract_ocr_page(
         .ok_or_else(|| anyhow::anyhow!("OCR page transform is not invertible"))?;
     let engine = lege_ocr::engine::default_engine();
     let engine_name = engine.name();
-    let lines = engine.ocr_page(&image, language)?;
+    // A sideways, upside-down or (for some engines) tilted scan reads as
+    // noise: recognise it upright and put the boxes back where they were.
+    let raster = crate::orient::straighten_for_ocr(
+        &image,
+        72.0 * device.a.hypot(device.b),
+        crate::orient::skew_min_degrees(engine_name),
+    );
+    let mut lines = engine.ocr_page(raster.image(&image), language)?;
+    raster.lines_to_page(&mut lines);
 
     let mut words = Vec::new();
     let mut line_text = Vec::new();
@@ -864,6 +973,11 @@ fn extract_ocr_page(
             image_count,
             ocr_engine: Some(engine_name),
             ocr_language: Some(language.to_owned()),
+            ocr_frame: (!raster.frame.is_identity()).then(|| OcrFrameView {
+                quarter_turns: raster.frame.turns % 4,
+                skew_degrees: (raster.frame.skew.to_degrees() * 100.0).round() / 100.0,
+                skew_levelled: raster.applied().is_some_and(|frame| frame.skew != 0.0),
+            }),
         },
     })
 }
@@ -1898,6 +2012,7 @@ mod tests {
                 image_count: 0,
                 ocr_engine: None,
                 ocr_language: None,
+                ocr_frame: None,
             },
         };
         assert!(fit_to_budget(&mut data.clone(), 0).unwrap().is_none());

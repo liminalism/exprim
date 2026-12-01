@@ -561,6 +561,7 @@ dependencies = [
  "clap",
  "exprim",
  "image",
+ "jbig2enc-rust",
  "jpeg-encoder",
  "lege-ocr",
  "png",

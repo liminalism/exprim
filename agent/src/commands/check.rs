@@ -21,6 +21,7 @@ use serde::Serialize;
 use crate::bounds::Bounds;
 use crate::commands::text::{self, OcrMode, TextLayout};
 use crate::commands::{PageOutcome, for_pages, resolve_snapshot};
+use crate::covered::{Cover, CoverKind};
 use crate::open::DocumentIdentity;
 use crate::pages::{PageZero, parse_scan_range};
 use crate::schema::{Envelope, OutputMode, Status};
@@ -56,6 +57,10 @@ pub struct Finding {
     #[serde(skip_serializing_if = "String::is_empty")]
     pub pages: String,
     pub message: String,
+    /// Where on its page it is, as `[x0,y0,x1,y1]` in PDF points, for a
+    /// finding about one region.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub boxes: Vec<[f64; 4]>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -108,6 +113,8 @@ struct TextFacts {
     outside: usize,
     outside_sample: Vec<String>,
     spacing_lost: bool,
+    /// Text that later opaque paint covers.
+    covers: Vec<Cover>,
 }
 
 pub fn check_document(
@@ -206,7 +213,8 @@ pub fn check_document(
             bounds.threads,
             || text::PageState::new(false),
             |state, page, warnings| {
-                let extracted = text::extract_page(
+                let mut covers = Vec::new();
+                let extracted = text::extract_page_and_covers(
                     snapshot,
                     &state.compiler,
                     page,
@@ -222,6 +230,7 @@ pub fn check_document(
                     warnings,
                     &mut state.ocr_backend,
                     &mut state.glyphs,
+                    Some(&mut covers),
                 )?;
                 let crop = snapshot
                     .page(PageIndex(page.0))
@@ -262,6 +271,7 @@ pub fn check_document(
                     spacing_lost: warnings
                         .iter()
                         .any(|warning| warning.contains("almost no word breaks")),
+                    covers,
                 })
             },
             |_, page, outcome, _| {
@@ -405,6 +415,8 @@ struct Findings {
     document: Vec<Finding>,
     /// (severity, code, message) → pages.
     with_message: BTreeMap<(&'static str, &'static str, String), Vec<u32>>,
+    /// (severity, code, message) → the region each is about.
+    boxes: BTreeMap<(&'static str, &'static str, String), Vec<[f64; 4]>>,
     /// (severity, code) → pages.
     by_code: BTreeMap<(&'static str, &'static str), Vec<u32>>,
     unmapped: usize,
@@ -420,6 +432,7 @@ impl Findings {
             code,
             pages: String::new(),
             message,
+            boxes: Vec::new(),
         });
     }
 
@@ -454,11 +467,41 @@ impl Findings {
         if facts.spacing_lost {
             self.pages("warning", "word-spacing-lost", page);
         }
+        for cover in facts.covers {
+            self.cover(page, &cover);
+        }
+    }
+
+    /// Record text that later paint covers: a page image over a scan's own
+    /// text layer is normal and only counted; the rest is listed one by one,
+    /// with its box.
+    fn cover(&mut self, page: u32, cover: &Cover) {
+        let (severity, code) = match (cover.kind, cover.subtype.as_deref()) {
+            (CoverKind::PageImage, _) => {
+                self.pages("note", "text-under-page-image", page);
+                return;
+            }
+            // An unapplied redaction leaves the text it marks in the file.
+            (CoverKind::Annotation, Some("Redact")) => ("warning", "annotation-covers-text"),
+            (CoverKind::Annotation, _) => ("note", "annotation-covers-text"),
+            _ => ("warning", "text-covered"),
+        };
+        let mut message = cover.describe();
+        if let Some(coverage) = cover.coverage {
+            message.push_str(&format!(
+                " ({:.0}% of its glyph pixels hidden)",
+                coverage * 100.0
+            ));
+        }
+        let key = (severity, code, message);
+        self.boxes.entry(key.clone()).or_default().push(cover.bbox);
+        self.with_message.entry(key).or_default().push(page);
     }
 
     fn finish(self, min_dpi: u32) -> Vec<Finding> {
         let mut out = Vec::new();
         let mut per_code: BTreeMap<&'static str, usize> = BTreeMap::new();
+        let mut boxes = self.boxes;
         for ((severity, code, message), mut pages) in self.with_message {
             pages.sort_unstable();
             let listed = per_code.entry(code).or_default();
@@ -466,11 +509,15 @@ impl Findings {
             if *listed > MAX_PER_CODE {
                 continue;
             }
+            let boxes = boxes
+                .remove(&(severity, code, message.clone()))
+                .unwrap_or_default();
             out.push(Finding {
                 severity,
                 code,
                 pages: ranges(&pages),
                 message,
+                boxes,
             });
         }
         for (code, listed) in per_code {
@@ -483,6 +530,7 @@ impl Findings {
                         "{} more distinct {code} findings not listed",
                         listed - MAX_PER_CODE
                     ),
+                    boxes: Vec::new(),
                 });
             }
         }
@@ -518,6 +566,9 @@ impl Findings {
                 "word-spacing-lost" => format!(
                     "text on {count} page{plural} extracts with almost no word breaks: spaces are missing from the text layer"
                 ),
+                "text-under-page-image" => format!(
+                    "{count} page{plural} draw their text layer under an opaque page image, as some OCR tools do: the text is the OCR of the scan, the image is what shows"
+                ),
                 other => format!("{other} on {count} page{plural}"),
             };
             out.push(Finding {
@@ -525,6 +576,7 @@ impl Findings {
                 code,
                 pages: ranges(&pages),
                 message,
+                boxes: Vec::new(),
             });
         }
         out.extend(self.document);

@@ -4,12 +4,15 @@
 pub mod bounds;
 pub mod cache;
 pub mod commands;
+mod covered;
 pub mod deadline;
 pub mod objects;
 pub mod open;
+mod orient;
 pub mod pages;
 pub mod parallel;
 pub mod schema;
+mod straighten;
 pub mod views;
 
 pub use bounds::Bounds;

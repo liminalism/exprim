@@ -24,7 +24,7 @@ const SERVER_INSTRUCTIONS: &str = r#"exprim reads local PDF files. Paths are res
 
 Usual order: pdf_inspect (pages, outline, metadata, whether there is a text layer) -> pdf_search or pdf_map to find the pages that matter -> pdf_text to read them -> pdf_render to look at a page or a region of one (figures, tables, formulas, scans, layout). pdf_tables, pdf_annotations (links, comments, form fields) and pdf_check (is this PDF sound) answer narrower questions.
 
-Results are plain text; pass response_format="json" for structured data with geometry. Every result says what it covered: when a limit cuts it short, it names the limit and the pages (and start_char) to continue from, so read that line rather than assuming the whole document was returned. Boxes are [x0,y0,x1,y1] in PDF points with the origin at the bottom left; a box from pdf_search or pdf_text can be passed as crop to pdf_render or bbox to pdf_text. Pages reported as scanned-image have no text layer: pass ocr="auto".
+Results are plain text; pass response_format="json" for structured data with geometry. Every result says what it covered: when a limit cuts it short, it names the limit and the pages (and start_char) to continue from, so read that line rather than assuming the whole document was returned. Boxes are [x0,y0,x1,y1] in PDF points with the origin at the bottom left; a box from pdf_search or pdf_text can be passed as crop to pdf_render or bbox to pdf_text. Pages reported as scanned-image have no text layer: pass ocr="auto"; a scan turned sideways or upside down is turned upright for OCR. Text the page does not show (painted over by a later box or image, as in a failed redaction) still extracts: pdf_text warns on that page, and pdf_check lists it.
 
 If a result is wrong or unusable (a tool error, a degraded render, text that is visibly on the page but missing, an unreadable reading order), use another PDF tool for that file, page and operation only, and report it: when the current repository has a .akr directory, run `akr papercut -m <your agent name> --about exprim "tool=<tool>; file=<basename>; page=<n>; observed=<what happened>; fallback=<what you used>"`; otherwise tell the user. Leave document contents, passwords and private paths out of the report. Do not re-check a result that looks right with another tool."#;
 
@@ -232,7 +232,7 @@ fn tools() -> Vec<Value> {
         json!({
             "name": "pdf_text",
             "title": "Read PDF text",
-            "description": "The text of one or more pages, in reading order, each page under a `--- page N ---` line. Returns up to max_chars characters; if cut, the first line says which pages (and start_char) to ask for next. layout=physical keeps columns and tables aligned on a character grid; layout=blocks groups paragraphs; words/chars return JSON with a box per word or character. Scanned pages need ocr=\"auto\".",
+            "description": "The text of one or more pages, in reading order, each page under a `--- page N ---` line. Returns up to max_chars characters; if cut, the first line says which pages (and start_char) to ask for next. layout=physical keeps columns and tables aligned on a character grid; layout=blocks groups paragraphs; words/chars return JSON with a box per word or character. Scanned pages need ocr=\"auto\". A page warning names any returned text that later paint covers, so it does not show on the page.",
             "inputSchema": object_schema(
                 json!({
                     "path": path_schema(),
@@ -338,7 +338,7 @@ fn tools() -> Vec<Value> {
         json!({
             "name": "pdf_check",
             "title": "Check a PDF is sound",
-            "description": "Preflight, for a PDF you just generated or one that misbehaves: pages that fail or only partly draw, text cut off at the page edge, text that cannot be searched or copied, fonts not embedded, low-resolution images, blank pages, pages with no text layer, file damage. Each finding names its pages; render those to see the problem.",
+            "description": "Preflight, for a PDF you just generated or one that misbehaves: pages that fail or only partly draw, text cut off at the page edge, text that cannot be searched or copied, fonts not embedded, low-resolution images, blank pages, pages with no text layer, text hidden under a later box, image or annotation (text-covered, annotation-covers-text: a failed redaction or patched-over text), file damage. Each finding names its pages, and a hidden-text one its box; render those to see the problem.",
             "inputSchema": object_schema(
                 json!({
                     "path": path_schema(),

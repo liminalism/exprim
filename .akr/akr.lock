@@ -5,7 +5,7 @@ build {
     tool "akr 0.8.1"
     grammar "0.1"
     vocabulary "0.3"
-    source_graph "sha256:e66753338be9ef185815fc96c93bd9127e19e99b7e7798795f90f2def41837e4"
+    source_graph "sha256:d11ed17cf2336d8e9250e2e9ee2e8882d8f4d9267a21bcd2fe23ba94bcf099c5"
 }
 
 source ".akr/project.akr" {
@@ -19,18 +19,18 @@ source ".akr/records/exprim/decisions.akr" {
 }
 
 source ".akr/records/exprim/evidence.akr" {
-    hash "sha256:ec05b4700f7057c8d7254b9864513dcac41c5bfdb292e34636f267426f26b641"
-    records 1
+    hash "sha256:67abd24ea72b9b1613b3a35213e89faa3c6c214820da1f53e4459bee09b7422d"
+    records 3
 }
 
 source ".akr/records/exprim/observations.akr" {
-    hash "sha256:c8e84dc802a2af0181208a2533da9aba87cb3353242cfcb80d98329f9288c956"
-    records 16
+    hash "sha256:7e9de507d9b8c5b6876ccbb6aa5ebb2504e89bd6050901798c444fd396845c10"
+    records 17
 }
 
 source ".akr/records/exprim/papercuts.akr" {
-    hash "sha256:5d7e7e0d197cde178a76f894e854779b05396e59c30d3af860a282dca07c100e"
-    records 10
+    hash "sha256:d3573444e8ee20b71fa6e76f7f981755db161935db5d654b46e4ed7d5b224d7c"
+    records 11
 }
 
 source ".akr/records/exprim/policies.akr" {
@@ -44,8 +44,8 @@ source ".akr/records/exprim/questions.akr" {
 }
 
 source ".akr/records/exprim/work.akr" {
-    hash "sha256:1a6a118b623b24d5f80cbe698867f9e125e33d9a672db5fb8b876aac01913b40"
-    records 13
+    hash "sha256:5aadaea7402ecaf5487c94694c4ad5a6de25115d2ede238cca41fd538b7931a3"
+    records 14
 }
 
 resolution @exprim.jbig2.ffi-facade/1 {
@@ -254,6 +254,16 @@ seal @exprim.corpus.benchmark-20261109/2 {
     hash "sha256:c7c569fb1d784ad06e01cef47f9ff6a6264d4ae38632a8b0aef59d1e9f2651da"
 }
 
+seal @exprim.evidence.covered-text-false-positive-sweep-20261201/1 {
+    state verified
+    hash "sha256:32b79d4d2ec40b93f1e36fa4e2f149be5b449ceed7b67c97f65911f322ad8462"
+}
+
+seal @exprim.evidence.mcp-ocr-turned-tilted-scans-20261201/1 {
+    state verified
+    hash "sha256:e3ad53bd4c8352360fd04dc76a4945cc558c536eab3b2b330ab905526e96c16b"
+}
+
 seal @exprim.jp2.buffer-pool-20261127/1 {
     state superseded
     hash "sha256:49bb4916ac2d9966d7e6729820f20935f0a4f674daa0e4bb339fd0339c523a9c"
@@ -309,6 +319,11 @@ seal @exprim.observation.xref-rebuild-touches-whole-mmap/2 {
     hash "sha256:6689b0d41fcc3ea644d681272353845c082c1324892cf1fd300f56ab91a32ad7"
 }
 
+seal @exprim.ocr.winrt-orientation-tolerance/1 {
+    state verified
+    hash "sha256:928262a45e4d938096dfbca57c4d0d00c8e9ec207dd6a71703db8359b4392179"
+}
+
 seal @exprim.papercut.akr-change-begin-related-decision-rejects-non/1 {
     state verified
     hash "sha256:7a28e55dc91bd18e0a66a70707652fae7ed96dd7c904734ad74b60220eb6cf96"
@@ -357,6 +372,11 @@ seal @exprim.papercut.ran-akr-context-goal-key-paths-a-b-and-got-akr/1 {
 seal @exprim.papercut.ran-akr-explain-plan-after-reading-agents-md/1 {
     state verified
     hash "sha256:256734cbbd3995c718444931cb921e6d578196df0fd759c36858deada75dfca7"
+}
+
+seal @exprim.papercut.running-cargo-clippy-all-targets-in-agent-on/1 {
+    state verified
+    hash "sha256:7cce876055d3ec94c87e46c98e0a6fc586f387f93e5a417218ddba13d1faa916"
 }
 
 seal @exprim.privacy.residual-document-mentions/1 {
