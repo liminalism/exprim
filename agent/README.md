@@ -200,7 +200,16 @@ scanned or low-trust pages; `always` renders and OCRs every selected page.
 Every page reports `provenance`: where the text came from, the page kind, how
 many images the page has, and the OCR engine and language when used. OCR
 gives plain, physical, word and block output; character geometry from OCR
-fails explicitly instead of pretending to be precise.
+fails explicitly instead of pretending to be precise. A scan turned sideways
+or upside down is found from its connected components and recognised upright
+(the boxes still lie on the page as scanned); `provenance.ocr_frame` gives the
+quarter turns and the tilt found. Tilt is levelled out first only for engines
+that need it: WinRT OCR reads tilted lines as they are.
+
+Native text that later opaque paint covers (a box or image drawn over it, as
+in a failed redaction, or an annotation's appearance) still extracts; a page
+warning names it and its box. A scan's page image over its own OCR text, and
+text in an invisible render mode, are not reported.
 
 ### search
 
@@ -263,6 +272,8 @@ errors, or warnings with `--strict`.
 | `page-failed`, `page-degraded` | a page cannot be read, or part of it cannot be drawn |
 | `no-text-layer` | pages that are images only: not searchable without OCR |
 | `unmapped-text`, `word-spacing-lost`, `text-outside-page` | text that will not copy, search or show correctly |
+| `text-covered`, `annotation-covers-text` | text in the text layer that an opaque box, image or annotation drawn later hides; each with its box (`boxes`) |
+| `text-under-page-image` | a scan's page image drawn over its own OCR text: normal for some OCR tools |
 | `font-not-embedded` | text drawn with whatever the viewer substitutes |
 | `low-resolution-image` | images below `--min-dpi` (default 100) on the page |
 | `blank-page`, `mixed-page-sizes`, `no-title` | things worth knowing before printing or publishing |

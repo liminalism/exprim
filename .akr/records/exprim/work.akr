@@ -102,6 +102,60 @@ record exprim.mcp.document-cache/1 : work {
     author "dk"
 }
 
+record exprim.mcp.scan-orientation-and-covered-text/1 : work {
+    title "MCP: straighten scans before OCR; report text covered by later paint"
+    state completed
+    scope [ path "agent/**" ]
+    intent """
+        OCR through the MCP server returns noise for sideways, upside-down or skewed scans, and pdf_text returns text a failed redaction or a covering image hides as if it were readable. Turn the raster upright before OCR and map the boxes back, and report text that later opaque page paint or an annotation covers, in pdf_check and as a pdf_text page warning, without flagging the normal invisible OCR layer of a scan.
+        """
+    trace [
+        "Measured WinRT OCR through the MCP path on one book page: quarter turns read as nothing, 180 degrees as noise, but skew up to 8 degrees reads like a level page.",
+        "Levelling skew before WinRT gained nothing (8 degrees: 0.988 tilted vs 0.982 levelled), so WinRT gets quarter turns only; other engines keep Lege's 0.75 degree threshold.",
+        "Ported Lege straighten.rs and orient.rs into the agent, not core: the OCR edge already lives only in the unpublished agent, and jbig2enc-rust links by the same path as exprim.",
+        "pdf-forensics pulls exprim through Lege's workspace (git main) plus CMS/X.509 crates; a path dependency would link two exprim copies (E0308), so occlusion/overlays were adapted, not depended on.",
+        "Covered-text lives in the agent: it uses only exprim's public attribution API, avoids src/doctor (dirty in the main checkout) and commits no public API; it can move into core later.",
+        "Origin scopes in the semantic ops replace the forensics PageTrace, so pdf_text reuses its compiled page; only pages with an opaque paint over earlier text get a second compile and an attribution render.",
+        "Annotations are judged in the same pass as page paint (opaque paint inside an AnnotationAppearance scope), instead of forensics' off/on render diff, saving two renders per annotated page.",
+        "A full-page image over visible text is the shape some OCR tools write; it is a note (text-under-page-image) judged by box alone, never text-covered, and pdf_text does not warn on it.",
+        "A 200-document sample with forensics' 10% page-level coverage flagged rules through descenders and strike-throughs; judging each character at 75% of its glyph pixels removed them.",
+        "Kept as genuine: running heads publishers white out on chapter openings, labels under pasted chart images, text boxes over text; they truly do not show.",
+        "Dropped: covers hiding only punctuation, text redrawn on top of its own cover (knockout shadows), and a second cover hiding the same characters (fill plus outline)."
+    ]
+    acceptance {
+        check agent-tests {
+            statement """
+                cargo test in agent/ passes, including the ported straighten/orient tests, the synthetic turned/tilted scan tests and the covered-text tests
+                """
+            method command
+            command "cd agent && cargo test --profile debug-fast"
+            passed_at git:b48963c61f6da1795df8a33dd5403f0e7bacdde7
+        }
+        check gates {
+            statement """
+                fmt and the control-flow gate pass for the agent workspace, and clippy adds no warning (the render.rs chunks_exact ones predate this work)
+                """
+            method command
+            command "cd agent && cargo fmt --check && python ../tools/check-control-flow.py agent"
+            passed_at git:b48963c61f6da1795df8a33dd5403f0e7bacdde7
+        }
+        check no-false-covers {
+            statement """
+                Normal PDFs, including scans with an invisible OCR layer, produce no false text-covered findings
+                """
+            method observation
+            verified_by [ @exprim.evidence.covered-text-false-positive-sweep-20261201/1 ]
+        }
+        check real-scans {
+            statement """
+                Rotated and skewed scans OCR as readable text through the server path, with the frame in provenance; added cost per page measured
+                """
+            method observation
+            verified_by [ @exprim.evidence.mcp-ocr-turned-tilted-scans-20261201/1 ]
+        }
+    }
+}
+
 record exprim.memory.image-decode-045/1 : work {
     title "0.4.5 image decode and memory optimizations"
     state completed

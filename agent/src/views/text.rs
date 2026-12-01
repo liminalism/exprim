@@ -15,6 +15,22 @@ pub struct TextProvenance {
     pub ocr_engine: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ocr_language: Option<String>,
+    /// How OCR found the scan's text to sit, when it was not upright and level.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ocr_frame: Option<OcrFrameView>,
+}
+
+/// The orientation of a scan's text as OCR found it.
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct OcrFrameView {
+    /// Quarter turns clockwise that make the text upright (0-3); the page
+    /// image was turned this way for recognition.
+    pub quarter_turns: u8,
+    /// Tilt of the text lines in degrees, positive when they descend to the right.
+    pub skew_degrees: f64,
+    /// Whether the tilt was levelled out of the page image before recognition;
+    /// false when the engine reads it as well as it stands.
+    pub skew_levelled: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]

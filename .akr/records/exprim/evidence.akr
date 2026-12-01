@@ -1,6 +1,30 @@
 akr 0.1
 project exprim
 
+record exprim.evidence.covered-text-false-positive-sweep-20261201/1 : evidence {
+    title "pdf_check covered-text sweep over local corpora: no false text-covered findings after per-glyph judging"
+    state verified
+    result pass
+    method observation
+    observed_at git:5f683be7434a741477808a04cbbafdcb297e95d5
+    summary """
+        pdf_check over MCP on 15 test PDFs and 35 public archive scans (invisible OCR layers): no hidden-text findings. On a random sample of 200 local PDFs: 17 documents report findings, all checked to be text that does not show: publisher running heads whited out on chapter openings, footnote numbers under white boxes, chart labels under pasted images, an old table column under a newer one, a map's letters under symbols; 3 scans with visible-mode OCR under the page image report only the text-under-page-image note. An earlier draft using forensics' 10% page-level coverage also flagged rules through descenders, strike-throughs and redrawn knockout text (65 findings); judging each character at 75%, dropping punctuation-only and redrawn covers left 49 genuine ones. Cost: pages without a candidate cover add nothing measurable; a page with one adds 8-16 ms (second compile plus attribution render at 1.5 px/pt); pdf_check on books with such pages +10-15%.
+        """
+    author "dk"
+}
+
+record exprim.evidence.mcp-ocr-turned-tilted-scans-20261201/1 : evidence {
+    title "MCP pdf_text OCR of a book page scanned turned and tilted, before and after straightening"
+    state verified
+    result pass
+    method observation
+    observed_at git:5f683be7434a741477808a04cbbafdcb297e95d5
+    summary """
+        One printed book page from a public scan, rendered to 200 dpi grey and wrapped as single-image PDFs turned 90/180/270 degrees and tilted -40..30 degrees; pdf_text ocr=always over MCP (WinRT OCR), word similarity to the level page's OCR. Before: 90 and 270 returned 0 words, 180 returned 253 words of noise (0.003); tilts 0.895-0.992. After: 90 0.990, 180 0.986, 270 0.993, 90 plus 3 degrees 0.992, provenance.ocr_frame gives the turns and tilt (e.g. 3.08 for 3); tilts unchanged since WinRT keeps them. Cost: detection +14 ms on a 2048x3300 raster (level page 159 -> 173 ms median); a turned page 213 ms. The synthetic Rust tests detect 1-3 turns and -2..4 degree tilts within 0.2 degrees, and a sideways scan reads >= 10 of 12 test words with its word boxes on the page as scanned.
+        """
+    author "dk"
+}
+
 record exprim.renderer.g1-exact-speedups-ab/1 : evidence {
     title "Nine-round paired release A/B of the three exact G1 changes"
     state verified

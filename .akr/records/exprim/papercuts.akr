@@ -110,3 +110,14 @@ record exprim.papercut.ran-akr-explain-plan-after-reading-agents-md/1 : papercut
     author "antigravity"
     created_at 2026-11-24
 }
+
+record exprim.papercut.running-cargo-clippy-all-targets-in-agent-on/1 : papercut {
+    title "Running cargo clippy --all-targets in agent/ on the current toolchain…"
+    state verified
+    statement """
+        Running cargo clippy --all-targets in agent/ on the current toolchain (clippy 1.99) reports 10 pre-existing chunks_exact_to_as_chunks warnings in agent/src/commands/render.rs, which bury any new warning in a change; they predate this branch.
+        """
+    observed_at git:5f683be7434a741477808a04cbbafdcb297e95d5
+    author "claude"
+    created_at 2026-12-01
+}
