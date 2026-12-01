@@ -1,6 +1,62 @@
 akr 0.1
 project exprim
 
+record exprim.evidence.mcp-vision-dewarp-looked-at/1 : evidence {
+    title "Dewarp on local PDFs and on synthetic curved pages, before and after"
+    state verified
+    result pass
+    method manual
+    observed_at git:900ba8b4fc906210fa6b9bdd7e316460d85d3b69
+    summary """
+        No photographed curved page exists among the local test PDFs. The
+        flattener's gate left 77 of 78 sampled pages (first and middle page of
+        39 PDFs, scans and born-digital) untouched; the one it flattened was a
+        flat illustrated paperback cover, which it distorted (the known failure
+        on pages without text lines), so dewarp stays off by default. A
+        synthetic curved page (a book page bent and keystoned onto a table)
+        came out with straight lines and square margins, and WinRT OCR of it
+        went from dropped and interleaved lines to near-clean text. A synthetic
+        spread was cut into two pages with straight lines; its gutter cut drifted
+        into the left page (the synthetic gutter is not physical).
+        """
+    author "dk"
+}
+
+record exprim.evidence.mcp-vision-gates/1 : evidence {
+    title "Agent tests, clippy and the control-flow gate pass with the vision tools"
+    state verified
+    result pass
+    method command
+    observed_at git:900ba8b4fc906210fa6b9bdd7e316460d85d3b69
+    command "cd agent && cargo test --profile debug-fast && cargo clippy --all-targets && cargo fmt --check && python tools/check-control-flow.py agent"
+    summary """
+        All agent suites pass, including the six vision_tools tests with the GPU
+        tests run on an RTX 4060 Laptop; with every adapter skipped
+        (WGPU_ADAPTER_SKIP) the three GPU tests print why and pass. Clippy has
+        no finding in the new code; the control-flow gate reports 0 findings.
+        """
+    author "dk"
+}
+
+record exprim.evidence.mcp-vision-layout-looked-at/1 : evidence {
+    title "pdf_layout regions drawn on book pages and scans, judged by eye"
+    state verified
+    result pass
+    method manual
+    observed_at git:900ba8b4fc906210fa6b9bdd7e316460d85d3b69
+    summary """
+        Drawn pages (draw=true) of a born-digital history book and two
+        archive.org scans looked at: figures, captions, body paragraphs,
+        headings, odd-page running heads, page numbers and a vertical photo
+        credit (marginalia) labelled and boxed correctly. Misses: even-page
+        running heads came out as heading (0.62-0.80), and a caption title
+        as heading. Before the containment rule a two-line caption was also
+        reported as its two lines; after it, once. pdf_text layout=regions
+        read the book page as running-header then body paragraphs.
+        """
+    author "dk"
+}
+
 record exprim.renderer.g1-exact-speedups-ab/1 : evidence {
     title "Nine-round paired release A/B of the three exact G1 changes"
     state verified

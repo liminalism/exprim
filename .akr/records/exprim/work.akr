@@ -104,7 +104,7 @@ record exprim.mcp.document-cache/1 : work {
 
 record exprim.mcp.vision/1 : work {
     title "MCP vision: pdf_layout, text regions and dewarp on lege-gpu"
-    state proposed
+    state completed
     scope [
         path "agent/INSTALL-LINUX-MCP.md",
         path "agent/install-mcp.ps1",
@@ -131,7 +131,11 @@ record exprim.mcp.vision/1 : work {
         "Found no embedded doclayout in the agent: lege-gpu's layout-detection feature only compiles code; lege-ocr's paddle-ocr embeds PP-OCR det/rec, unreferenced on Windows (WinRT).",
         "Models load from files (EXPRIM_MODELS_DIR, models/ beside the exe, then the Lege checkout built against); never include_bytes: 80 MB and the user ruled runtime loading.",
         "Ported lege-process/dewarp (geom, imgops, passes) into agent/src/vision/dewarp: lege-process is the whole AGPL app crate; DewarpNet in lege-gpu only returns flow.",
-        "Added to Lege's layout post-processing: drop same-label boxes 85% inside a stronger one (captions reported whole and per line), furniture ordered first/last."
+        "Added to Lege's layout post-processing: drop same-label boxes 85% inside a stronger one (captions reported whole and per line), furniture ordered first/last.",
+        "dewarp defaults off: the gate left 77 of 78 local pages alone but distorted a flat illustrated cover; 'auto' only touches scanned pages and skips without GPU.",
+        "OCR regions group OCR lines on the raster OCR read, not mapped-back words: on a flattened page mapped words are curved and group_blocks scrambled them.",
+        "pdf_layout renders with two workers: one per core contended (page renders up to 744 ms) and was slower than one page per call.",
+        "Integrated GPU verified by skipping the NVIDIA adapter: lege-gpu picked Intel Iris Xe; only CPU-type adapters are refused. No Lege-ecosystem change was needed."
     ]
     author "dk"
 }
