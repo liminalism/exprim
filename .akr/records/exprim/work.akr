@@ -104,7 +104,7 @@ record exprim.mcp.document-cache/1 : work {
 
 record exprim.mcp.scan-orientation-and-covered-text/1 : work {
     title "MCP: straighten scans before OCR; report text covered by later paint"
-    state proposed
+    state completed
     scope [ path "agent/**" ]
     intent """
         OCR through the MCP server returns noise for sideways, upside-down or skewed scans, and pdf_text returns text a failed redaction or a covering image hides as if it were readable. Turn the raster upright before OCR and map the boxes back, and report text that later opaque page paint or an annotation covers, in pdf_check and as a pdf_text page warning, without flagging the normal invisible OCR layer of a scan.
@@ -129,6 +129,7 @@ record exprim.mcp.scan-orientation-and-covered-text/1 : work {
                 """
             method command
             command "cd agent && cargo test --profile debug-fast"
+            passed_at git:b48963c61f6da1795df8a33dd5403f0e7bacdde7
         }
         check gates {
             statement """
@@ -136,18 +137,21 @@ record exprim.mcp.scan-orientation-and-covered-text/1 : work {
                 """
             method command
             command "cd agent && cargo fmt --check && python ../tools/check-control-flow.py agent"
+            passed_at git:b48963c61f6da1795df8a33dd5403f0e7bacdde7
         }
         check no-false-covers {
             statement """
                 Normal PDFs, including scans with an invisible OCR layer, produce no false text-covered findings
                 """
             method observation
+            verified_by [ @exprim.evidence.covered-text-false-positive-sweep-20261201/1 ]
         }
         check real-scans {
             statement """
                 Rotated and skewed scans OCR as readable text through the server path, with the frame in provenance; added cost per page measured
                 """
             method observation
+            verified_by [ @exprim.evidence.mcp-ocr-turned-tilted-scans-20261201/1 ]
         }
     }
 }

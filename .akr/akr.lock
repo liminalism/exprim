@@ -5,7 +5,7 @@ build {
     tool "akr 0.8.1"
     grammar "0.1"
     vocabulary "0.3"
-    source_graph "sha256:d11ed17cf2336d8e9250e2e9ee2e8882d8f4d9267a21bcd2fe23ba94bcf099c5"
+    source_graph "sha256:9bc75c82d3aef5015939a845bd45ce76fc06359a7e0465850507419f1888a869"
 }
 
 source ".akr/project.akr" {
@@ -44,7 +44,7 @@ source ".akr/records/exprim/questions.akr" {
 }
 
 source ".akr/records/exprim/work.akr" {
-    hash "sha256:5aadaea7402ecaf5487c94694c4ad5a6de25115d2ede238cca41fd538b7931a3"
+    hash "sha256:1e709444cd26234f413d5051141a47467ce278a5ed55017a3e212ab2381ea8ed"
     records 14
 }
 
@@ -272,6 +272,11 @@ seal @exprim.jp2.buffer-pool-20261127/1 {
 seal @exprim.jp2.buffer-pool-20261127/2 {
     state verified
     hash "sha256:7e16b23a62f41fa6c2dcbec54f07a72a99ab9ff3cd8783040a661328ffb222b1"
+}
+
+seal @exprim.mcp.scan-orientation-and-covered-text/1 {
+    state completed
+    hash "sha256:6df27156540ee6bdd452d1c83ed07849142807ebab53f3db1fd951f36d41ee8b"
 }
 
 seal @exprim.memory.image-decode-045/1 {
