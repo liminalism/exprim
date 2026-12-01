@@ -104,7 +104,7 @@ record exprim.mcp.document-cache/1 : work {
 
 record exprim.mcp.furniture-outline/1 : work {
     title "MCP: running-furniture handling and inferred outline for PDFs without bookmarks"
-    state proposed
+    state completed
     scope [
         path "agent/src/analysis/**",
         path "agent/src/cache.rs",
@@ -138,6 +138,7 @@ record exprim.mcp.furniture-outline/1 : work {
                 """
             method command
             command "cd agent && cargo test --profile debug-fast"
+            passed_at git:5148ecf53d97dca7a3797924a29501ae1ce12552
         }
         check control-flow {
             statement """
@@ -145,6 +146,7 @@ record exprim.mcp.furniture-outline/1 : work {
                 """
             method command
             command "python tools/check-control-flow.py agent"
+            passed_at git:5148ecf53d97dca7a3797924a29501ae1ce12552
         }
     }
     author "dk"

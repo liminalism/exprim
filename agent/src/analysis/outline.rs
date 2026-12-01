@@ -549,10 +549,7 @@ fn score_all(
 /// (past a floor) is a specimen book, a catalogue or a noisy scan, not a
 /// chaptered text: keep the best-scoring ones, in page order. Headings with
 /// chapter-style numbering are evidence of structure and are not counted.
-fn cap_density(
-    mut scored: Vec<(f64, usize, Cand)>,
-    total_pages: usize,
-) -> Vec<(f64, usize, Cand)> {
+fn cap_density(mut scored: Vec<(f64, usize, Cand)>, total_pages: usize) -> Vec<(f64, usize, Cand)> {
     let allowed = (total_pages / MAX_PAGES_PER_ENTRY).max(MIN_ALLOWED);
     let mut plain: Vec<usize> = (0..scored.len())
         .filter(|at| !has_chapter_pattern(&scored[*at].2.text))
