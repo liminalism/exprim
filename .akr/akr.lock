@@ -5,6 +5,7 @@ build {
     tool "akr 0.8.1"
     grammar "0.1"
     vocabulary "0.3"
+    commit git:b5bbee3e8bce5e549ae2efb8e9d3dc932af18059
     source_graph "sha256:6b8056132485968c5b9a0490b48b78f630010711f0b553d99c69b1c403ed8f65"
 }
 
