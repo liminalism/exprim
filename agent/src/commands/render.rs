@@ -833,6 +833,27 @@ fn push_rgb(pixels: &mut Vec<u8>, row: &[u8]) {
     }
 }
 
+/// Encode an RGB image (a flattened page, a page with its layout drawn on
+/// it) the way `spec` asks: its format, quality and gray, and for an inline
+/// image whichever of PNG and JPEG is smaller.
+pub(crate) fn encode_rgb(spec: &RenderSpec, image: &image::RgbImage) -> Result<EncodedImage> {
+    let (width, height) = image.dimensions();
+    let packed = if spec.gray {
+        Packed {
+            pixels: image::DynamicImage::ImageRgb8(image.clone())
+                .into_luma8()
+                .into_raw(),
+            channels: 1,
+        }
+    } else {
+        Packed {
+            pixels: image.as_raw().clone(),
+            channels: 3,
+        }
+    };
+    spec.encode(packed, width, height)
+}
+
 /// Encode a rendered surface as `format`.
 pub(crate) fn encode(page: &HostPage, format: ImageFormat, quality: u8) -> Result<EncodedImage> {
     encode_packed(pack(page), page.width, page.height, format, quality)

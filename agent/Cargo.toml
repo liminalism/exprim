@@ -37,6 +37,12 @@ jbig2enc-rust = { path = "../codecs/jbig2enc-rust", default-features = false, fe
 # already prefers; Windows uses the system WinRT OCR. This crate only calls
 # `default_engine()`, so it never names a backend beyond `paddle-ocr`.
 lege-ocr = { path = "../../Lege-ecosystem/lege-ocr", features = ["paddle-ocr"] }
+# The vision tools (pdf_layout, layout=regions, dewarp) call lege-gpu's
+# LayoutDetector and DewarpNet directly; lege-ocr already links it with
+# `layout-detection`. lege-gpu embeds no model: the models are files found at
+# run time (src/vision/models.rs).
+lege-gpu = { path = "../../Lege-ecosystem/lege-gpu", features = ["layout-detection"] }
+rayon = "1.11"
 
 [dev-dependencies]
 tempfile = "3.27.0"

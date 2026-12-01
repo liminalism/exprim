@@ -24,6 +24,8 @@ const SERVER_INSTRUCTIONS: &str = r#"exprim reads local PDF files. Paths are res
 
 Usual order: pdf_inspect (pages, outline, metadata, whether there is a text layer) -> pdf_search or pdf_map to find the pages that matter -> pdf_text to read them -> pdf_render to look at a page or a region of one (figures, tables, formulas, scans, layout). pdf_tables, pdf_annotations (links, comments, form fields) and pdf_check (is this PDF sound) answer narrower questions.
 
+pdf_layout says what each region of a page is (text, heading, caption, footnote, table, figure, running header or footer, page number), with boxes, from a GPU layout model; pdf_text layout="regions" reads a page region by region under those labels. For a photographed, curved book page, pdf_render dewarp=true shows it flattened and pdf_text ocr="auto" dewarp="auto" flattens it before OCR. These need a GPU and the model files; without them the tool says so and the others work as before.
+
 Results are plain text; pass response_format="json" for structured data with geometry. Every result says what it covered: when a limit cuts it short, it names the limit and the pages (and start_char) to continue from, so read that line rather than assuming the whole document was returned. Boxes are [x0,y0,x1,y1] in PDF points with the origin at the bottom left; a box from pdf_search or pdf_text can be passed as crop to pdf_render or bbox to pdf_text. Pages reported as scanned-image have no text layer: pass ocr="auto"; a scan turned sideways or upside down is turned upright for OCR. Text the page does not show (painted over by a later box or image, as in a failed redaction) still extracts: pdf_text warns on that page, and pdf_check lists it.
 
 If a result is wrong or unusable (a tool error, a degraded render, text that is visibly on the page but missing, an unreadable reading order), use another PDF tool for that file, page and operation only, and report it: when the current repository has a .akr directory, run `akr papercut -m <your agent name> --about exprim "tool=<tool>; file=<basename>; page=<n>; observed=<what happened>; fallback=<what you used>"`; otherwise tell the user. Leave document contents, passwords and private paths out of the report. Do not re-check a result that looks right with another tool."#;
@@ -232,17 +234,24 @@ fn tools() -> Vec<Value> {
         json!({
             "name": "pdf_text",
             "title": "Read PDF text",
-            "description": "The text of one or more pages, in reading order, each page under a `--- page N ---` line. Returns up to max_chars characters; if cut, the first line says which pages (and start_char) to ask for next. layout=physical keeps columns and tables aligned on a character grid; layout=blocks groups paragraphs; words/chars return JSON with a box per word or character. Scanned pages need ocr=\"auto\". A page warning names any returned text that later paint covers, so it does not show on the page.",
+            "description": "The text of one or more pages, in reading order, each page under a `--- page N ---` line. Returns up to max_chars characters; if cut, the first line says which pages (and start_char) to ask for next. layout=physical keeps columns and tables aligned on a character grid; layout=blocks groups paragraphs; layout=regions reads the regions pdf_layout finds, in their reading order, each one but body text under a [label] line (running heads and page numbers included, marked as such; needs the GPU layout model); words/chars return JSON with a box per word or character. Scanned pages need ocr=\"auto\". A page warning names any returned text that later paint covers, so it does not show on the page.",
             "inputSchema": object_schema(
                 json!({
                     "path": path_schema(),
                     "pages": pages_schema("Pages to read. Default: from page 1 on, as far as max_chars reaches."),
-                    "layout": { "type": "string", "enum": ["plain", "physical", "blocks", "words", "chars"], "default": "plain" },
+                    "layout": { "type": "string", "enum": ["plain", "physical", "blocks", "regions", "words", "chars"], "default": "plain" },
                     "bbox": { "type": "string", "description": "Only text inside this PDF-space rectangle X0,Y0,X1,Y1." },
                     "max_chars": { "type": "integer", "minimum": 0, "default": 40000, "description": "Budget for the whole response in characters of text; 0 for none." },
                     "start_char": { "type": "integer", "minimum": 0, "default": 0, "description": "Skip this many characters of the first selected page: the continuation point a cut response reports." },
                     "ocr": ocr_schema(),
                     "ocr_language": ocr_language_schema(),
+                    "dewarp": {
+                        "description": "Flatten a photographed, curved page before OCR. \"auto\": scanned pages the flattener judges curved (it leaves flat scans alone); true: every page OCR reads that it judges curved. Word boxes on a flattened page are mapped back to the page and are approximate. Needs a GPU and the dewarp model. Default false.",
+                        "oneOf": [
+                            { "type": "boolean" },
+                            { "type": "string", "enum": ["auto"] }
+                        ]
+                    },
                     "password": password_schema(),
                     "response_format": response_format_schema()
                 }),
@@ -292,6 +301,7 @@ fn tools() -> Vec<Value> {
                     "quality": { "type": "integer", "minimum": 1, "maximum": 100, "default": 85, "description": "JPEG quality." },
                     "thumbnail": { "type": "boolean", "default": false, "description": "Draft at 72 dpi, longest edge at most 512 px." },
                     "output": { "type": "string", "description": "Write to this path instead of returning the image; prefer an absolute path. Supports {page}, {page_index} and {stem}, needed when several pages are written." },
+                    "dewarp": { "type": "boolean", "default": false, "description": "Flatten a photographed, curved book page (a two-page spread comes back as two images); a page that looks flat comes back as rendered. Whole pages only: PDF boxes do not apply to the flattened image. Needs a GPU and the dewarp model." },
                     "page": { "type": "integer", "minimum": 1, "description": "Deprecated: one page, same as pages." },
                     "password": password_schema(),
                     "response_format": response_format_schema()
@@ -299,6 +309,24 @@ fn tools() -> Vec<Value> {
                 &["path"]
             ),
             "annotations": writes
+        }),
+        json!({
+            "name": "pdf_layout",
+            "title": "Find the layout regions of PDF pages",
+            "description": "What each region of a page is, from a GPU layout model trained on books (Lege's RF-DETR-S): one line per region in reading order with its label, confidence, box and, when the page has a text layer, its first words. Labels: text, heading, caption, footnote, table, figure, marginalia, ornament, running-header, running-footer, page-number; tables of contents, reference lists and formulas come out as text. Boxes can be passed to pdf_render as crop or to pdf_text as bbox. draw=true also returns each page with its regions outlined and numbered. Up to 20 pages per call; works on scans too. Needs a GPU (an integrated one will do) and the model file: without them it says so.",
+            "inputSchema": object_schema(
+                json!({
+                    "path": path_schema(),
+                    "pages": pages_schema("Pages to look at. Default: all, up to 20 per call; the result says where to continue."),
+                    "min_confidence": { "type": "number", "minimum": 0.2, "maximum": 1, "default": 0.2, "description": "Leave out regions the model is less sure of." },
+                    "draw": { "type": "boolean", "default": false, "description": "Also return each page as an image with its regions outlined in a colour per label and numbered as listed. At most 6 pages." },
+                    "max_edge": { "type": "integer", "minimum": 1, "description": "Longest edge of a drawn page in pixels. Default 1568." },
+                    "password": password_schema(),
+                    "response_format": response_format_schema()
+                }),
+                &["path"]
+            ),
+            "annotations": read_only
         }),
         json!({
             "name": "pdf_tables",

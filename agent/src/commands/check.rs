@@ -214,7 +214,7 @@ pub fn check_document(
             || text::PageState::new(false),
             |state, page, warnings| {
                 let mut covers = Vec::new();
-                let extracted = text::extract_page_and_covers(
+                let extracted = text::extract_page_with(
                     snapshot,
                     &state.compiler,
                     page,
@@ -230,6 +230,7 @@ pub fn check_document(
                     warnings,
                     &mut state.ocr_backend,
                     &mut state.glyphs,
+                    crate::vision::DewarpMode::Never,
                     Some(&mut covers),
                 )?;
                 let crop = snapshot

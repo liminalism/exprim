@@ -351,6 +351,31 @@ record exprim.observation.defects-seen-in-flat-control-flow-review/1 : observati
     author "Claude"
 }
 
+record exprim.observation.mcp-vision-costs/1 : observation {
+    title "Layout and dewarp costs in the MCP server, discrete and integrated GPU"
+    state verified
+    statement """
+        Vision tool costs on an RTX 4060 Laptop (Vulkan; machine shared with
+        other builds, so batch numbers are noisy): the layout model loads in
+        0.59-0.97 s on the first call; one page per call takes about 120 ms
+        (render 43 ms at a 1600 px long edge, detect 63 ms including CPU pre- and
+        post-processing; Lege quotes 32 ms for the GPU graph). Twenty-page calls
+        with two render workers took 82-102 ms a page on a born-digital book and
+        154-185 ms on large archive scans; one worker per core was slower (page
+        renders contended, up to 744 ms each). Forced onto the Intel Iris Xe
+        (WGPU_ADAPTER_SKIP=NVIDIA): load 0.5 s, detect about 330 ms a page. The
+        dewarp models load in 0.47-0.96 s; the flat-page gate takes 23-300 ms a
+        page, a full flatten of a curved page 250-900 ms. The Windows debug-fast
+        binary grew from 12.2 MB to 18.9 MB: the lege-gpu runtime is now linked
+        (before, only WinRT OCR was reachable, so it was stripped); no model
+        bytes are in it, checked by searching the binary for each model.
+        """
+    observed_at git:900ba8b4fc906210fa6b9bdd7e316460d85d3b69
+    method instrumented
+    watches [ "agent/src/vision/**", "agent/src/commands/vision.rs" ]
+    author "dk"
+}
+
 record exprim.observation.xref-rebuild-touches-whole-mmap/1 : observation {
     title "Xref rebuild over an MmapSource pulls the whole file into the process working set"
     state superseded

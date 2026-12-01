@@ -40,6 +40,34 @@ record exprim.jp2.session-buffer-pool/1 : decision {
     author "dk"
 }
 
+record exprim.mcp.vision-models-at-runtime/1 : decision {
+    title "Vision models are runtime files found beside the exe or by EXPRIM_MODELS_DIR"
+    state proposed
+    scope [ path "agent/install-mcp.ps1", path "agent/src/vision/models.rs" ]
+    decision """
+        The MCP server's vision models (Lege's RF-DETR-S layout model and the two
+        Lege-Dewarp shapes) are files loaded at run time, never compiled into the
+        binary. The server looks in EXPRIM_MODELS_DIR when it is set and only
+        there, else in models/ beside the executable, else in the
+        Lege-ecosystem/lege-process/models directory of the checkout it was
+        built against. install-mcp.ps1 copies them beside the installed binary.
+        """
+    context """
+        About 80 MB of models (58 MB layout, 2 x 10.6 MB dewarp) in a
+        long-running server image was ruled out by the owner; Lege keeps them as
+        files and exprim's git holds no model binaries (no LFS). Embedding behind
+        a feature was rejected for the same reason. The build-checkout fallback
+        lets a dev build run from target/ with nothing copied.
+        """
+    consequences """
+        A missing or unreadable model is a tool error naming the file and the
+        directories searched, retried on the next call; the rest of the server
+        is unaffected. An installed binary still finds models through the build
+        checkout if models/ is absent, as long as that checkout exists.
+        """
+    author "dk"
+}
+
 record exprim.memory.chunked-lowering/1 : decision {
     title "A page is painted in chunks while it is lowered"
     state proposed

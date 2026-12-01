@@ -361,7 +361,7 @@ the shape is a single read-only `pdf_print_plan` method in
 
 ## MCP server
 
-`exprim mcp` is a newline-delimited JSON-RPC MCP server on stdio with ten
+`exprim mcp` is a newline-delimited JSON-RPC MCP server on stdio with eleven
 tools, listed in the order an agent meets a document:
 
 | Tool | Returns |
@@ -371,6 +371,7 @@ tools, listed in the order an agent meets a document:
 | `pdf_text` | page text under `--- page N ---` headers |
 | `pdf_search` | one line per match: page, box, context |
 | `pdf_render` | the page as an image in the result |
+| `pdf_layout` | one line per layout region: label, confidence, box (GPU) |
 | `pdf_tables` | each table as Markdown |
 | `pdf_annotations` | links, comments, form fields |
 | `pdf_check` | the preflight findings |
@@ -398,6 +399,34 @@ JPEG, at most six pages per call. `contact_sheet: true` puts up to 64 pages
 on one image. `crop` takes a box from `pdf_search` or `pdf_text` to look
 closely at a figure, a formula or a table. With `output` (a path template)
 the images are written to disk and only described.
+
+**Vision on the GPU.** `pdf_layout` runs Lege's book layout model
+(RF-DETR-S) over rendered pages and lists each region in reading order:
+`text`, `heading`, `caption`, `footnote`, `table`, `figure`, `marginalia`,
+`ornament`, `running-header`, `running-footer`, `page-number` (the model has
+no table-of-contents, reference or formula class; those come out as text),
+with `draw: true` returning the pages with the regions outlined.
+`pdf_text layout: "regions"` reads a page region by region under those
+labels. `pdf_render dewarp: true` flattens a photographed, curved book page
+with Lege-Dewarp (a spread becomes two images; a flat page comes back as
+rendered), and `pdf_text dewarp: "auto"` (or `true`) flattens a scanned page
+before OCR, mapping the word boxes back approximately. Dewarping is off by
+default: on a flat page with no text, such as an illustrated cover, the
+model can distort it.
+
+The models are files read at run time, never compiled in (about 80 MB):
+`layout-rfdetr-s.onnx`, `lege-dewarp-576x384.fp16.onnx` and
+`lege-dewarp-384x576.fp16.onnx` from `Lege-ecosystem/lege-process/models`.
+The server looks in `EXPRIM_MODELS_DIR` when it is set (and only there),
+else in `models/` beside the executable, else in the Lege checkout it was
+built from; `install-mcp.ps1` copies them beside the installed binary. The
+GPU device and each model are set up on first use, once per server process
+(about 0.6 s for the layout model on an RTX 4060 Laptop, 0.5 s on an Intel
+Iris Xe), and shared by later calls. lege-gpu prefers a discrete GPU and
+uses an integrated one when that is all there is; a software adapter is not
+used. Without a GPU or a model the tool that needs it says so (`layout
+unavailable: no GPU adapter`, or which file it looked for and where) and
+every other tool works as before.
 
 Register it with a client:
 

@@ -141,7 +141,7 @@ impl Reply {
 }
 
 /// Warnings first — they qualify everything below them — then the body.
-fn text_of(warnings: &[String], body: impl IntoIterator<Item = String>) -> String {
+pub(crate) fn text_of(warnings: &[String], body: impl IntoIterator<Item = String>) -> String {
     let mut lines: Vec<String> = warnings
         .iter()
         .map(|warning| format!("warning: {warning}"))
@@ -235,6 +235,7 @@ pub(crate) fn call_method(
                     "blocks" => text::TextLayout::Blocks,
                     "words" => text::TextLayout::Words,
                     "chars" => text::TextLayout::Chars,
+                    "regions" => text::TextLayout::Regions,
                     other => bail!("unknown layout {other:?}"),
                 },
                 bbox: param_str(params, "bbox").map(parse_bbox).transpose()?,
@@ -244,6 +245,7 @@ pub(crate) fn call_method(
                 bounds,
                 max_chars: param_u32(params, "max_chars").unwrap_or(DEFAULT_MAX_CHARS) as usize,
                 start_char: param_u32(params, "start_char").unwrap_or(0) as usize,
+                dewarp: param_dewarp(params)?,
             };
             // Without a selection: from the first page, as far as the
             // character budget reaches.
@@ -399,6 +401,29 @@ pub(crate) fn call_method(
                 content::content_value(snapshot, page, ops, resources, objects, false, bounds)?;
             Ok(Reply::json(with_warnings(data, warnings)))
         }
+        "pdf_layout" => {
+            let request = crate::commands::vision::LayoutRequest {
+                min_confidence: param_f64(params, "min_confidence")
+                    .map_or(crate::vision::layout::DEFAULT_MIN_CONFIDENCE, |value| {
+                        value as f32
+                    }),
+                draw: param_bool(params, "draw").unwrap_or(false),
+                spec: render::RenderSpec {
+                    max_edge: Some(
+                        param_u32(params, "max_edge")
+                            .map_or(INLINE_EDGE, |edge| edge.min(INLINE_MAX_EDGE)),
+                    ),
+                    prefer_small: true,
+                    ..render::RenderSpec::default()
+                },
+                inline_max_pages: INLINE_MAX_PAGES,
+                bounds,
+            };
+            if !inline && request.draw {
+                bail!("draw=true needs a transport that carries images");
+            }
+            crate::commands::vision::layout_reply(snapshot, pages, &request)
+        }
         "pdf_render" => {
             let output = param_str(params, "output");
             if output.is_none() && !inline {
@@ -427,6 +452,19 @@ pub(crate) fn call_method(
                 .file_stem()
                 .and_then(|s| s.to_str())
                 .unwrap_or("page");
+            if param_bool(params, "dewarp").unwrap_or(false) {
+                if param_bool(params, "contact_sheet").unwrap_or(false) {
+                    bail!("dewarp=true does not apply to a contact sheet");
+                }
+                return crate::commands::vision::dewarp_render(
+                    snapshot,
+                    Some(selected),
+                    &spec,
+                    output,
+                    stem,
+                    INLINE_MAX_PAGES,
+                );
+            }
 
             if param_bool(params, "contact_sheet").unwrap_or(false) {
                 let columns = param_u32(params, "columns").unwrap_or(0);
@@ -643,6 +681,7 @@ pub(crate) fn is_method(name: &str) -> bool {
             | "pdf_check"
             | "pdf_images"
             | "pdf_content"
+            | "pdf_layout"
     )
 }
 
@@ -664,6 +703,23 @@ fn param_ocr(params: &Value) -> Result<text::OcrMode> {
         "auto" => text::OcrMode::Auto,
         "always" => text::OcrMode::Always,
         other => bail!("unknown OCR mode {other:?}"),
+    })
+}
+
+/// `dewarp`: `false`/`"never"`, `"auto"`, or `true`/`"always"`.
+fn param_dewarp(params: &Value) -> Result<crate::vision::DewarpMode> {
+    use crate::vision::DewarpMode;
+    Ok(match params.get("dewarp") {
+        None | Some(Value::Null) => DewarpMode::Never,
+        Some(Value::Bool(false)) => DewarpMode::Never,
+        Some(Value::Bool(true)) => DewarpMode::Always,
+        Some(Value::String(mode)) => match mode.as_str() {
+            "never" | "false" => DewarpMode::Never,
+            "auto" => DewarpMode::Auto,
+            "always" | "true" => DewarpMode::Always,
+            other => bail!("unknown dewarp mode {other:?}: use true, false or \"auto\""),
+        },
+        Some(other) => bail!("dewarp must be true, false or \"auto\", not {other}"),
     })
 }
 

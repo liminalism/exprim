@@ -11,8 +11,13 @@
   claude.exe, lege-pdf.exe or exprim.exe is running, unless -Force.
 
   Steps: preflight -> build (debug-fast) -> smoke test the new binary ->
-  install -> re-register (remove lege-pdf, add exprim) -> retire
-  lege-pdf.exe as lege-pdf.exe.retired. Nothing is deleted.
+  install -> copy the vision models -> re-register (remove lege-pdf, add
+  exprim) -> retire lege-pdf.exe as lege-pdf.exe.retired. Nothing is deleted.
+
+  The vision tools (pdf_layout, pdf_text layout=regions, dewarp) read their
+  models at run time from a models directory beside the binary; the script
+  copies them there from Lege-ecosystem\lege-process\models. A missing model
+  is a warning here and a clear tool error later, never a failed install.
 
   New sessions see the tools as mcp__exprim__pdf_* (previously
   mcp__lege-pdf__pdf_*); the tool names themselves are unchanged.
@@ -37,6 +42,10 @@ $built = Join-Path $agentDir 'target\debug-fast\exprim.exe'
 $installed = Join-Path $BinDir 'exprim.exe'
 $oldExe = Join-Path $BinDir 'lege-pdf.exe'
 $fixture = Join-Path $exprimRoot 'chaos-tests\tests\fixtures\hello_world.pdf'
+$modelsSource = Join-Path (Split-Path $exprimRoot -Parent) 'Lege-ecosystem\lege-process\models'
+$modelsInstalled = Join-Path $BinDir 'models'
+# Read at run time by the vision tools; see agent/src/vision/models.rs.
+$models = @('layout-rfdetr-s.onnx', 'lege-dewarp-576x384.fp16.onnx', 'lege-dewarp-384x576.fp16.onnx')
 
 function Step($text) { Write-Host "==> $text" -ForegroundColor Cyan }
 function Fail($text) { Write-Host "error: $text" -ForegroundColor Red; exit 1 }
@@ -91,6 +100,21 @@ Run "copy $built to $installed" {
     if (Test-Path $installed) { Copy-Item $installed "$installed.bak" -Force }
     Copy-Item $built $installed -Force
     Write-Host "    installed $installed"
+}
+
+# --- Vision models --------------------------------------------------------------
+Step 'Copy the vision models'
+foreach ($model in $models) {
+    $source = Join-Path $modelsSource $model
+    if (-not (Test-Path $source)) {
+        Write-Host "    warning: $source not found; the vision tools will report it missing" -ForegroundColor Yellow
+        continue
+    }
+    Run "copy $model to $modelsInstalled" {
+        New-Item -ItemType Directory -Force $modelsInstalled | Out-Null
+        Copy-Item $source (Join-Path $modelsInstalled $model) -Force
+        Write-Host "    installed $(Join-Path $modelsInstalled $model)"
+    }
 }
 
 # --- Register -----------------------------------------------------------------

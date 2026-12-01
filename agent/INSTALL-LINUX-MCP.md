@@ -35,6 +35,19 @@ mkdir -p ~/.local/bin
 cp target/debug-fast/exprim ~/.local/bin/exprim
 ```
 
+### Vision models (optional)
+
+`pdf_layout`, `pdf_text layout=regions` and dewarping load three model files
+at run time from a `models/` directory beside the binary (or from the
+directory named by `EXPRIM_MODELS_DIR`). Without them those tools say which
+file is missing and the rest work as usual. They need a GPU with a Vulkan
+driver (an integrated one will do).
+
+```sh
+mkdir -p ~/.local/bin/models
+cp <your checkouts>/Lege-ecosystem/lege-process/models/{layout-rfdetr-s.onnx,lege-dewarp-576x384.fp16.onnx,lege-dewarp-384x576.fp16.onnx} ~/.local/bin/models/
+```
+
 ## 4. Register with Claude Code (user/global scope)
 
 ```sh
@@ -67,4 +80,4 @@ back:
 echo '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}' | ~/.local/bin/exprim mcp
 ```
 
-It should print one line of JSON listing ten tools, `pdf_inspect` first.
+It should print one line of JSON listing eleven tools, `pdf_inspect` first.

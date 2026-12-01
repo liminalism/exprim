@@ -30,6 +30,10 @@ pub enum TextLayout {
     Blocks,
     Words,
     Chars,
+    /// Layout regions found by the GPU layout model (headings, tables,
+    /// captions, footnotes, running heads...), each with its text, in
+    /// reading order.
+    Regions,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
@@ -105,7 +109,7 @@ pub fn run(args: TextArgs<'_>) -> Result<i32> {
         || PageState::new(system_fonts),
         |state, pz, warnings| {
             let mut covers = Vec::new();
-            let mut data = extract_page_and_covers(
+            let mut data = extract_page_with(
                 &snapshot,
                 &state.compiler,
                 pz,
@@ -118,6 +122,7 @@ pub fn run(args: TextArgs<'_>) -> Result<i32> {
                 warnings,
                 &mut state.ocr_backend,
                 &mut state.glyphs,
+                crate::vision::DewarpMode::Never,
                 Some(&mut covers),
             )?;
             warnings.extend(cover_warnings(&covers));
@@ -182,6 +187,8 @@ pub struct TextRequest<'a> {
     /// Characters of the first selected page to skip: where an earlier
     /// response that stopped inside that page left off.
     pub start_char: usize,
+    /// Whether OCR rasters are flattened first.
+    pub dewarp: crate::vision::DewarpMode,
 }
 
 /// The character budget of a text run, carried from page to page.
@@ -277,6 +284,16 @@ pub fn text_pages(
     if request.start_char > 0 && !text_only {
         bail!("start_char applies to the plain and physical layouts only");
     }
+    if request.layout == TextLayout::Regions {
+        // Load the model before the pages, so a missing GPU or model is
+        // one clear error rather than one per page.
+        crate::vision::layout_engine()?;
+    }
+    if request.dewarp == crate::vision::DewarpMode::Always && request.ocr != OcrMode::Never {
+        // Asked for outright, the flattener must be there; "auto" goes on
+        // without it.
+        crate::vision::flattener()?;
+    }
 
     let mut out: Vec<serde_json::Value> = Vec::new();
     let mut used_bytes = 0u64;
@@ -300,7 +317,7 @@ pub fn text_pages(
         || PageState::new(false),
         |state, page, warnings| {
             let mut covers = Vec::new();
-            let mut data = extract_page_and_covers(
+            let mut data = extract_page_with(
                 snapshot,
                 &state.compiler,
                 page,
@@ -313,6 +330,7 @@ pub fn text_pages(
                 warnings,
                 &mut state.ocr_backend,
                 &mut state.glyphs,
+                request.dewarp,
                 Some(&mut covers),
             )?;
             warnings.extend(cover_warnings(&covers));
@@ -648,7 +666,7 @@ pub(crate) fn extract_page(
     ocr_backend: &mut Option<CpuBackend>,
     glyphs: &mut GlyphCache,
 ) -> Result<TextPageData> {
-    extract_page_and_covers(
+    extract_page_with(
         snapshot,
         compiler,
         pz,
@@ -661,15 +679,16 @@ pub(crate) fn extract_page(
         warnings,
         ocr_backend,
         glyphs,
+        crate::vision::DewarpMode::Never,
         None,
     )
 }
 
-/// [`extract_page`], also collecting into `covers` (when given) the page's
-/// text that later opaque paint covers. Pages read by OCR have none: OCR
-/// reads what is visible.
+/// [`extract_page`], with whether an OCR raster is flattened first, and
+/// collecting into `covers` (when given) the page's text that later opaque
+/// paint covers. Pages read by OCR have none: OCR reads what is visible.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn extract_page_and_covers(
+pub(crate) fn extract_page_with(
     snapshot: &DocumentSnapshot,
     compiler: &exprim::content::PageCompiler,
     pz: PageZero,
@@ -682,6 +701,7 @@ pub(crate) fn extract_page_and_covers(
     warnings: &mut Vec<String>,
     ocr_backend: &mut Option<CpuBackend>,
     glyphs: &mut GlyphCache,
+    dewarp: crate::vision::DewarpMode,
     covers: Option<&mut Vec<Cover>>,
 ) -> Result<TextPageData> {
     let mut ctx = parse_context();
@@ -763,6 +783,7 @@ pub(crate) fn extract_page_and_covers(
             page.images.len(),
             warnings,
             backend,
+            dewarp,
         );
     }
 
@@ -785,6 +806,7 @@ pub(crate) fn extract_page_and_covers(
         words: None,
         chars: None,
         blocks: None,
+        regions: None,
         char_count: text_page.char_count(),
         provenance: TextProvenance {
             source: "native",
@@ -839,9 +861,84 @@ pub(crate) fn extract_page_and_covers(
             );
             data.blocks = Some(blocks);
         }
+        TextLayout::Regions => {
+            let backend =
+                ocr_backend.get_or_insert_with(|| CpuBackend::new(CpuBackendOptions::default()));
+            let regions = native_regions(
+                snapshot,
+                compiler,
+                pz,
+                collect_words(&text_page, rect),
+                backend,
+            )?;
+            let regions = bounds.truncate_items(regions, warnings, "regions");
+            data.text = Some(regions_text(&regions));
+            data.regions = Some(regions);
+        }
     }
 
     Ok(data)
+}
+
+/// Longest edge, in pixels, of the raster the layout model looks at on a
+/// page with a text layer. The model sees the page stretched to 640 x 640,
+/// so more would only cost rendering time.
+const LAYOUT_EDGE: u32 = 1600;
+
+/// A native page's words grouped into the regions the layout model finds on
+/// its render.
+fn native_regions(
+    snapshot: &DocumentSnapshot,
+    compiler: &exprim::content::PageCompiler,
+    pz: PageZero,
+    words: Vec<WordView>,
+    backend: &CpuBackend,
+) -> Result<Vec<crate::views::text::RegionView>> {
+    use crate::vision::{detect_pdf_regions, layout, layout_engine, regions, render_rgb};
+
+    let loaded = layout_engine()?;
+    let (image, device) = render_rgb(snapshot, compiler, pz, 300.0, LAYOUT_EDGE, backend)?;
+    let inverse = device
+        .invert()
+        .ok_or_else(|| anyhow::anyhow!("page transform is not invertible"))?;
+    let found = detect_pdf_regions(
+        &loaded.engine,
+        &image,
+        layout::DEFAULT_MIN_CONFIDENCE,
+        |bbox| regions::to_pixels(bbox, inverse),
+    )?;
+    Ok(regions::group(&found, words, device, image.dimensions()))
+}
+
+/// OCR lines grouped into the regions the layout model finds on the
+/// raster OCR read (flattened, when it was); `to_pdf` maps a box on that
+/// raster to PDF points.
+fn ocr_regions(
+    image: &image::GrayImage,
+    lines: &[(String, [u32; 4])],
+    to_pdf: impl Fn([u32; 4]) -> [f64; 4],
+) -> Result<Vec<crate::views::text::RegionView>> {
+    let loaded = crate::vision::layout_engine()?;
+    let rgb = image::DynamicImage::ImageLuma8(image.clone()).into_rgb8();
+    let (found, _) = loaded
+        .engine
+        .detect(&rgb, crate::vision::layout::DEFAULT_MIN_CONFIDENCE)?;
+    Ok(crate::vision::regions::group_ocr_lines(
+        &found,
+        lines,
+        to_pdf,
+        image.dimensions(),
+    ))
+}
+
+/// The page text of the regions layout: the regions in reading order, a
+/// blank line apart, each under its `[label]` line.
+fn regions_text(regions: &[crate::views::text::RegionView]) -> String {
+    regions
+        .iter()
+        .map(crate::vision::regions::region_block)
+        .collect::<Vec<_>>()
+        .join("\n\n")
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -859,6 +956,7 @@ fn extract_ocr_page(
     image_count: usize,
     warnings: &mut Vec<String>,
     backend: &CpuBackend,
+    dewarp: crate::vision::DewarpMode,
 ) -> Result<TextPageData> {
     if layout == TextLayout::Chars {
         bail!(
@@ -878,6 +976,18 @@ fn extract_ocr_page(
     let inverse = device
         .invert()
         .ok_or_else(|| anyhow::anyhow!("OCR page transform is not invertible"))?;
+    // A curved page is flattened first; its boxes are then mapped back
+    // through the flattening onto the raster as rendered.
+    let (image, unwarp) = match crate::vision::dewarp_for_ocr(
+        &image,
+        dewarp,
+        page_content_kind == "scanned-image",
+        warnings,
+    )? {
+        Some((flat, unwarp)) => (flat, Some(unwarp)),
+        None => (image, None),
+    };
+    let to_raster = |bbox: [u32; 4]| unwarp.as_ref().map_or(bbox, |u| u.source_box(bbox));
     let engine = lege_ocr::engine::default_engine();
     let engine_name = engine.name();
     // A sideways, upside-down or (for some engines) tilted scan reads as
@@ -892,6 +1002,8 @@ fn extract_ocr_page(
 
     let mut words = Vec::new();
     let mut line_text = Vec::new();
+    // Each line's text and box on the OCR raster, for the regions layout.
+    let mut ocr_lines = Vec::new();
     let mut first_char = 0usize;
     for line in lines {
         let trimmed = line.text.trim();
@@ -899,13 +1011,14 @@ fn extract_ocr_page(
             continue;
         }
         line_text.push(trimmed.to_owned());
+        ocr_lines.push((trimmed.to_owned(), line.bbox_highres));
         let line_start = first_char;
         let mut search_byte = 0usize;
         for word in line.words {
             let [line_x, line_y, _, _] = line.bbox_highres;
             let [x0, y0, x1, y1] = word.bbox_crop_local;
             let bbox = device_box_to_pdf(
-                [line_x + x0, line_y + y0, line_x + x1, line_y + y1],
+                to_raster([line_x + x0, line_y + y0, line_x + x1, line_y + y1]),
                 inverse,
             );
             let char_count = word.text.chars().count();
@@ -941,6 +1054,7 @@ fn extract_ocr_page(
     };
     let mut blocks = None;
     let mut output_words = None;
+    let mut regions = None;
     match layout {
         TextLayout::Plain => {}
         TextLayout::Physical => text = physical_text(words),
@@ -954,6 +1068,26 @@ fn extract_ocr_page(
                 .join("\n\n");
             blocks = Some(grouped);
         }
+        TextLayout::Regions => {
+            // Lines, not words: the engine's own line order survives, and on
+            // a flattened page the lines are straight only on the raster OCR
+            // read, not once mapped back onto the curved page.
+            let selected: Vec<_> = ocr_lines
+                .into_iter()
+                .filter(|(_, bbox)| {
+                    rect.is_none_or(|selection| {
+                        intersects_arr(device_box_to_pdf(to_raster(*bbox), inverse), selection)
+                    })
+                })
+                .collect();
+            drop(words);
+            let grouped = ocr_regions(&image, &selected, |bbox| {
+                device_box_to_pdf(to_raster(bbox), inverse)
+            })?;
+            let grouped = bounds.truncate_items(grouped, warnings, "regions");
+            text = regions_text(&grouped);
+            regions = Some(grouped);
+        }
         TextLayout::Chars => unreachable!("rejected above"),
     }
     let char_count = text.chars().count();
@@ -964,6 +1098,7 @@ fn extract_ocr_page(
         words: output_words,
         chars: None,
         blocks,
+        regions,
         char_count,
         provenance: TextProvenance {
             source: "ocr",
@@ -982,7 +1117,7 @@ fn extract_ocr_page(
     })
 }
 
-fn device_box_to_pdf(bbox: [u32; 4], inverse: exprim::page_ir::Matrix) -> [f64; 4] {
+pub(crate) fn device_box_to_pdf(bbox: [u32; 4], inverse: exprim::page_ir::Matrix) -> [f64; 4] {
     let points = [
         inverse.apply(Point {
             x: f64::from(bbox[0]),
@@ -1171,7 +1306,7 @@ const MAX_REGION_DEPTH: usize = 16;
 /// A gap that separates short cells rather than running text (a glossary, a
 /// table, a contents line and its page number) is not a gutter, so those
 /// rows stay whole.
-fn group_blocks(words: Vec<WordView>) -> Vec<BlockView> {
+pub(crate) fn group_blocks(words: Vec<WordView>) -> Vec<BlockView> {
     if words.is_empty() {
         return Vec::new();
     }
@@ -2003,6 +2138,7 @@ mod tests {
             words: Some(words),
             chars: None,
             blocks: None,
+            regions: None,
             char_count: 2000,
             provenance: TextProvenance {
                 source: "native",

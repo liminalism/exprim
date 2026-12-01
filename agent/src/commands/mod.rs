@@ -13,6 +13,7 @@ pub mod search;
 pub mod serve;
 pub mod tables;
 pub mod text;
+pub mod vision;
 
 use std::path::Path;
 use std::sync::Arc;

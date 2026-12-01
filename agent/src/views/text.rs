@@ -44,6 +44,10 @@ pub struct TextPageData {
     pub chars: Option<Vec<CharView>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub blocks: Option<Vec<BlockView>>,
+    /// `layout=regions`: the page's layout regions in reading order, each
+    /// with the words that fall in it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub regions: Option<Vec<RegionView>>,
     pub char_count: usize,
     pub provenance: TextProvenance,
 }
@@ -92,4 +96,20 @@ pub struct LineView {
     #[serde(serialize_with = "super::rounded_box")]
     pub bbox: [f64; 4],
     pub words: Vec<WordView>,
+}
+
+/// One layout region of a page and the text that falls in it.
+#[derive(Debug, Clone, Serialize)]
+pub struct RegionView {
+    /// What the layout model called it (`text`, `heading`, `table`,
+    /// `running-header`, ...), or `unlabelled` for text outside every region.
+    pub label: &'static str,
+    /// The model's confidence; absent for `unlabelled` text.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub confidence: Option<f64>,
+    #[serde(serialize_with = "super::rounded_box")]
+    pub bbox: [f64; 4],
+    /// Running header, running footer or page number: not running text.
+    pub furniture: bool,
+    pub text: String,
 }
