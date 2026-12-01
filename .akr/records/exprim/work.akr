@@ -102,6 +102,40 @@ record exprim.mcp.document-cache/1 : work {
     author "dk"
 }
 
+record exprim.mcp.vision/1 : work {
+    title "MCP vision: pdf_layout, text regions and dewarp on lege-gpu"
+    state proposed
+    scope [
+        path "agent/INSTALL-LINUX-MCP.md",
+        path "agent/install-mcp.ps1",
+        path "agent/src/commands/mcp.rs",
+        path "agent/src/commands/render.rs",
+        path "agent/src/commands/serve.rs",
+        path "agent/src/commands/text.rs",
+        path "agent/src/vision/**",
+        path "agent/tests/**"
+    ]
+    intent """
+        Agents reading scans, books and photographed pages through the MCP server
+        need to know what a region of a page is (body text, table, figure,
+        caption, footnote, running head) and to read photographed curved pages.
+        Lege already has the GPU models for both: its RF-DETR-S book layout model
+        and the Lege-Dewarp flattener on lege-gpu. This exposes them as a
+        pdf_layout tool, a regions layout for pdf_text, and dewarping for
+        pdf_render and OCR, with the models loaded at run time from a models
+        directory (never embedded), the GPU initialised once per server process,
+        and a clear error instead of a failure when there is no GPU or no model.
+        """
+    trace [
+        "Coordinator corrected the model: Lege's current layout model is RF-DETR-S (layout-rfdetr-s.onnx), a drop-in for the PP-DocLayout slot with the same 23 class ids; doclayout dropped.",
+        "Found no embedded doclayout in the agent: lege-gpu's layout-detection feature only compiles code; lege-ocr's paddle-ocr embeds PP-OCR det/rec, unreferenced on Windows (WinRT).",
+        "Models load from files (EXPRIM_MODELS_DIR, models/ beside the exe, then the Lege checkout built against); never include_bytes: 80 MB and the user ruled runtime loading.",
+        "Ported lege-process/dewarp (geom, imgops, passes) into agent/src/vision/dewarp: lege-process is the whole AGPL app crate; DewarpNet in lege-gpu only returns flow.",
+        "Added to Lege's layout post-processing: drop same-label boxes 85% inside a stronger one (captions reported whole and per line), furniture ordered first/last."
+    ]
+    author "dk"
+}
+
 record exprim.memory.image-decode-045/1 : work {
     title "0.4.5 image decode and memory optimizations"
     state completed

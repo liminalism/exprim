@@ -97,6 +97,7 @@ fn initialize_and_list_tools() {
             "pdf_text",
             "pdf_search",
             "pdf_render",
+            "pdf_layout",
             "pdf_tables",
             "pdf_annotations",
             "pdf_check",

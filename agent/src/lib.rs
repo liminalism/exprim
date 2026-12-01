@@ -11,6 +11,7 @@ pub mod pages;
 pub mod parallel;
 pub mod schema;
 pub mod views;
+pub mod vision;
 
 pub use bounds::Bounds;
 pub use cache::SnapshotCache;
