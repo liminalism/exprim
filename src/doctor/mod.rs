@@ -789,9 +789,11 @@ fn read_identity(snapshot: &DocumentSnapshot, ctx: &mut ParseContext) -> Documen
                 continue;
             };
             let key = String::from_utf8_lossy(&names.resolve(key)).into_owned();
+            // A text string: PDFDocEncoding, or UTF-16 behind a BOM. Read as
+            // UTF-8 it turned "Mediæval" into "Medi\u{fffd}val".
             identity
                 .info
-                .insert(key, String::from_utf8_lossy(text.as_bytes()).into_owned());
+                .insert(key, crate::object::decode_text_string_lossy(text.as_bytes()));
         }
     }
 
