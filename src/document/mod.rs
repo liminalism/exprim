@@ -632,8 +632,11 @@ impl DocumentSnapshot {
             ocg::OcgConfig,
             pages::WalkStats,
         );
+        // `catalogless` skips the catalog walk and gathers pages from the
+        // scanned `/Type /Page` objects (see `pages::recover_orphan_pages`).
         let build_parts = |structure: &DocumentStructure,
-                           ctx: &mut ParseContext|
+                           ctx: &mut ParseContext,
+                           catalogless: bool|
          -> Result<Parts, DocumentError> {
             let security = {
                 let plain = Resolver {
@@ -652,7 +655,17 @@ impl DocumentSnapshot {
                 limits: &limits,
                 security: security.as_ref(),
             };
-            let (pages, stats) = pages::build_page_tree(&resolver, ctx)?;
+            let (pages, stats) = if catalogless {
+                let pages = pages::recover_orphan_pages(&resolver, ctx);
+                let real_pages = pages.page_count() as usize;
+                let stats = pages::WalkStats {
+                    real_pages,
+                    lost_subtrees: 0,
+                };
+                (pages, stats)
+            } else {
+                pages::build_page_tree(&resolver, ctx)?
+            };
             let ocg = ocg::parse_ocproperties(&resolver, ctx);
             Ok((security, pages, ocg, stats))
         };
@@ -664,11 +677,26 @@ impl DocumentSnapshot {
         let try_build = |structure: DocumentStructure|
          -> Result<(DocumentStructure, ParseContext, Parts), DocumentError> {
             let mut ctx = ParseContext::new();
-            let parts = build_parts(&structure, &mut ctx)?;
+            let parts = build_parts(&structure, &mut ctx, false)?;
             Ok((structure, ctx, parts))
         };
         let rebuild =
             || crate::structure::load_structure_rebuilt(source.as_ref(), &names, &structure_limits);
+
+        // The last resort: no `/Root`, or a catalog with no usable `/Pages`.
+        // Succeeds only when the scan finds at least one page object, so a
+        // file with none still reports the original error.
+        let recover_catalogless = || {
+            let structure = crate::structure::load_structure_catalogless(
+                source.as_ref(),
+                &names,
+                &structure_limits,
+            )
+            .ok()?;
+            let mut ctx = ParseContext::new();
+            let parts = build_parts(&structure, &mut ctx, true).ok()?;
+            (parts.3.real_pages > 0).then_some((structure, ctx, parts))
+        };
 
         // Load the xref chain and build. If *either* step fails structurally —
         // an unfindable `/Root` (leading garbage before `%PDF`, a truncated
@@ -688,7 +716,20 @@ impl DocumentSnapshot {
             Ok((s, c, p)) => (s, c, p, false),
             Err(first_err) => match rebuild().ok().and_then(|r| try_build(r).ok()) {
                 Some((s, c, p)) => (s, c, p, true),
-                None => return Err(first_err),
+                // No catalog or page tree survives (a truncated download).
+                // Gather the pages the scan can still see.
+                // Limit and security failures are not a missing catalog and
+                // must surface as themselves.
+                None => match recover_catalogless().filter(|_| {
+                    matches!(
+                        first_err,
+                        DocumentError::Structure(StructureError::NoCatalog)
+                            | DocumentError::Object(_)
+                    )
+                }) {
+                    Some((s, c, p)) => (s, c, p, true),
+                    None => return Err(first_err),
+                },
             },
         };
 
@@ -702,7 +743,7 @@ impl DocumentSnapshot {
             && let Ok(rebuilt) = rebuild()
         {
             let mut ctx2 = ParseContext::new();
-            if let Ok((sec2, pages2, ocg2, stats2)) = build_parts(&rebuilt, &mut ctx2) {
+            if let Ok((sec2, pages2, ocg2, stats2)) = build_parts(&rebuilt, &mut ctx2, false) {
                 let resolver = Resolver {
                     source: source.as_ref(),
                     structure: &rebuilt,

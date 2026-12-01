@@ -319,6 +319,18 @@ record exprim.memory.real-documents-20261120/1 : observation {
     author "dk"
 }
 
+record exprim.obs.truncated-scan-no-catalog/1 : observation {
+    title "Truncated scans failed with NoCatalog although the orphan-page recovery already existed"
+    state verified
+    statement """
+        Three archive.org PDFs cut off mid-download (413, 60 and 10 pages) failed to open with NoCatalog. The page objects (image, content, resources, page, /Parent 1 0 R) survive intact, but the Pages node, catalog, xref and trailer sit at the end of the file and are missing. The rebuild scan indexed all objects; the failure was load_structure_rebuilt demanding a /Root, so the existing recover_orphan_pages (used for a catalog whose Kids was lost) was never reached. Not a scan or parse problem: after the fix the 267 MB file opens in about 0.25 s through the same single rebuild scan, and pages 1 and last render.
+        """
+    observed_at git:af8e803bba03c9582f4927ab3b49c1097d13152f
+    method manual
+    confidence high
+    author "dk"
+}
+
 record exprim.observation.defects-seen-in-flat-control-flow-review/1 : observation {
     title "Pre-existing defects seen during the flat-control-flow review, kept as they were"
     state verified

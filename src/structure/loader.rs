@@ -210,6 +210,19 @@ pub fn load_structure_rebuilt(
     names: &NameTable,
     limits: &StructureLimits,
 ) -> Result<DocumentStructure, StructureError> {
+    load_rebuilt(source, names, limits, false)
+}
+
+/// The single scan behind both rebuild entry points. `catalogless` decides
+/// what a scan that finds no `/Root` yields: `NoCatalog` (the strict
+/// [`load_structure_rebuilt`]) or a placeholder trailer (see
+/// [`load_structure_catalogless`]).
+fn load_rebuilt(
+    source: &dyn PdfSource,
+    names: &NameTable,
+    limits: &StructureLimits,
+    catalogless: bool,
+) -> Result<DocumentStructure, StructureError> {
     let len = source.len();
     let bytes: Cow<'_, [u8]> = source.read_range(0..len)?;
     let bytes: &[u8] = &bytes;
@@ -235,7 +248,17 @@ pub fn load_structure_rebuilt(
     if loader.entries.is_empty() {
         return Err(StructureError::NoUsableXref);
     }
-    let trailer = loader.resolve_trailer().ok_or(StructureError::NoCatalog)?;
+    let trailer = match loader.resolve_trailer() {
+        Some(trailer) => trailer,
+        None if catalogless => Trailer {
+            dict: Arc::new(Dictionary::new()),
+            root: ObjectId::new(0, 0),
+            info: None,
+            encrypt: None,
+            file_id: None,
+        },
+        None => return Err(StructureError::NoCatalog),
+    };
     let xref = loader.build_xref_map(&trailer);
     Ok(DocumentStructure {
         version,
@@ -245,6 +268,26 @@ pub fn load_structure_rebuilt(
         sections: loader.sections.into_boxed_slice(),
         recovery: loader.recovery.into_boxed_slice(),
     })
+}
+
+/// Like [`load_structure_rebuilt`], but for a file with **no usable catalog**:
+/// a download cut off before its page tree, catalog, xref and trailer were
+/// written. The object scan still indexes every intact object, so the result
+/// carries that index with a placeholder trailer whose `/Root` is object 0
+/// (always free, so it never resolves). The caller must not walk a page tree
+/// from it; it rebuilds pages from the scanned `/Type /Page` objects instead
+/// (`pages::recover_orphan_pages`). A real `/Root` found by the scan is kept,
+/// so a catalog whose `/Pages` is unusable is recovered the same way.
+///
+/// This is MuPDF's repair behaviour (`pdf_repair_xref` records every object,
+/// and a document with no `/Root` is still opened from its `/Page` objects)
+/// and PDFium's `RebuildCrossRef` completed with the page-leaf scan.
+pub fn load_structure_catalogless(
+    source: &dyn PdfSource,
+    names: &NameTable,
+    limits: &StructureLimits,
+) -> Result<DocumentStructure, StructureError> {
+    load_rebuilt(source, names, limits, true)
 }
 
 /// Find `%PDF` within the first `MAX_HEADER_GARBAGE` bytes.

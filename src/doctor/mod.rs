@@ -623,6 +623,9 @@ fn describe_recovery(event: &RecoveryEvent) -> String {
             )
         }
         RecoveryEvent::XrefRebuilt => "cross-reference table rebuilt by full object scan".into(),
+        RecoveryEvent::CatalogRecovered { pages } => format!(
+            "no usable catalog or page tree; {pages} page objects gathered into a synthetic page tree"
+        ),
         RecoveryEvent::SizeRepaired { declared, actual } => {
             format!("trailer /Size {declared} wrong; actual {actual}")
         }

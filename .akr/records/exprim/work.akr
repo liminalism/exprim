@@ -481,3 +481,24 @@ record exprim.work.flat-control-flow-review/1 : work {
     ]
     author "Claude"
 }
+
+record exprim.work.recover-truncated-catalog/1 : work {
+    title "Recover a page tree from scanned Page objects when the catalog was never written"
+    state completed
+    scope [
+        path "src/doctor/**",
+        path "src/document/**",
+        path "src/structure/**",
+        path "tests/document_direct_page_leaf.rs",
+        path "tests/document_truncated_catalog.rs"
+    ]
+    intent """
+        Truncated downloads (archive.org scans cut off mid-body) keep every page object but lose the page-tree root, catalog, xref and trailer, so the whole document was refused although its pages were intact. When no usable catalog exists, open should gather the scanned page objects into a flat tree and report that it did so as a repair; it refuses only when no page object exists. Rejected: a bolt-on parser separate from the existing rebuild scan and orphan-page recovery.
+        """
+    trace [
+        "Root cause: the rebuild required a /Root, so the existing orphan-page recovery was unreachable; reused it, adding a placeholder-trailer structure rather than a new parser.",
+        "Kept object-number order (the xref's order, matches file order for these scans). The new fallback must not mask limit or security errors: a max_pages test caught that.",
+        "Real files: 413/60/10 pages recovered; 267 MB opens in 0.25 s. Last-page image cut off means its page object is absent, so that page is dropped."
+    ]
+    author "dk"
+}

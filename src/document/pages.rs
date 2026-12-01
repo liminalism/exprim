@@ -394,6 +394,13 @@ fn append_blank_pages(
 /// found no real pages: inspect every live xref object for orphan `/Type /Page`
 /// dictionaries and synthesize a deterministic index in object-number order.
 ///
+/// Object-number order rather than file-offset order: it is what the xref
+/// already iterates, it is stable across rebuilds, and writers that append
+/// pages (including the truncated scans this was extended for) number objects
+/// in reading order, so the two agree there. A page is only listed when its
+/// own dictionary parses; its content or image is not read here, so a page
+/// whose body was cut off fails at render time, not at open.
+///
 /// This is deliberately narrower than the normal walk. It runs only after the
 /// caller has tried both the loaded and fully rebuilt structures, so explicit
 /// `/Type /Page` is required and ordinary documents never pay for the scan.
@@ -484,10 +491,8 @@ pub(crate) fn recover_orphan_pages(
     }
 
     if !pages.is_empty() {
-        ctx.recovery.push(RecoveryEvent::Other(format!(
-            "page tree remained empty after xref rebuild; recovered {} orphan /Type/Page objects in object-number order",
-            pages.len()
-        )));
+        ctx.recovery
+            .push(RecoveryEvent::CatalogRecovered { pages: pages.len() });
     }
     PageTreeIndex::from_pages(pages.into_boxed_slice())
 }

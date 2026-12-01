@@ -14,7 +14,10 @@ mod loader;
 pub mod objstm;
 pub mod predictor;
 
-pub use loader::{StructureLimits, load_structure, load_structure_rebuilt, scan_for_object_header};
+pub use loader::{
+    StructureLimits, load_structure, load_structure_catalogless, load_structure_rebuilt,
+    scan_for_object_header,
+};
 
 /// Where an object's bytes can be found, after all revisions are merged.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -242,6 +245,15 @@ pub enum RecoveryEvent {
     /// Full-file reconstruction: xref unusable, objects indexed by scanning
     /// for `N G obj` headers (PDFium's `RebuildCrossRef` equivalent).
     XrefRebuilt,
+    /// The file has no usable catalog or page tree (typically a download cut
+    /// off before the end of the body, so `/Pages`, the catalog, the xref and
+    /// the trailer were never written). `pages` page objects found by the
+    /// object scan were gathered into a synthetic flat page tree, in object-number
+    /// order, with inheritable attributes taken through each page's `/Parent`
+    /// chain where that still resolves. A caller can tell a document was
+    /// recovered this way by finding this variant in
+    /// `DocumentSnapshot::recovery_events`.
+    CatalogRecovered { pages: usize },
     /// Trailer /Size disagreed with actual entries.
     SizeRepaired { declared: i64, actual: u32 },
     /// Other tolerated deviation, described for logs.

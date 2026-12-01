@@ -88,8 +88,7 @@ fn orphan_page_is_recovered_after_rebuilt_tree_remains_empty() {
     assert!(
         snap.recovery_events().iter().any(|event| matches!(
             event,
-            exprim::structure::RecoveryEvent::Other(note)
-                if note.contains("orphan /Type/Page")
+            exprim::structure::RecoveryEvent::CatalogRecovered { pages: 1 }
         )),
         "the heuristic recovery must be observable"
     );
