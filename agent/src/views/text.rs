@@ -30,6 +30,10 @@ pub struct TextPageData {
     pub blocks: Option<Vec<BlockView>>,
     pub char_count: usize,
     pub provenance: TextProvenance,
+    /// Running headers, footers and page numbers found on the page, when
+    /// the request asked for them to be marked or omitted.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub furniture: Option<Vec<crate::analysis::FurnitureLine>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -64,6 +68,9 @@ pub struct CharView {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct BlockView {
+    /// Set on a block that is running furniture (`furniture="mark"`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub furniture: Option<crate::analysis::Role>,
     pub text: String,
     #[serde(serialize_with = "super::rounded_box")]
     pub bbox: [f64; 4],

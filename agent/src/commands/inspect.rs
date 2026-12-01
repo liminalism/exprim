@@ -269,6 +269,9 @@ fn build_data(
         outline_item_count: summary.outline_item_count,
         outline: summary.outline,
         outline_truncated: summary.outline_truncated,
+        inferred_outline: Vec::new(),
+        inferred_outline_note: None,
+        suggested_title: None,
         metadata,
         page_sizes: summary.page_sizes,
         page_labels: summary.page_labels,
@@ -597,6 +600,22 @@ pub(crate) fn lines(data: &InspectData) -> Vec<String> {
         out.push(format!(
             "  … {} more (--outline-limit 0 for all)",
             data.outline_item_count - data.outline.len()
+        ));
+    }
+    if let Some(note) = &data.inferred_outline_note {
+        out.push(format!("inferred_outline: {note}"));
+    }
+    for item in &data.inferred_outline {
+        out.push(format!(
+            "  {}{} (p.{})",
+            "  ".repeat(usize::from(item.depth)),
+            item.title,
+            item.page.unwrap_or_default()
+        ));
+    }
+    if let Some(title) = &data.suggested_title {
+        out.push(format!(
+            "suggested_title (inferred, metadata has none): {title}"
         ));
     }
     out.push(format!("annotations: {}", data.annotations.total));

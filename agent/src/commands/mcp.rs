@@ -22,9 +22,9 @@ use super::serve;
 const DEFAULT_PROTOCOL_VERSION: &str = "2025-11-25";
 const SERVER_INSTRUCTIONS: &str = r#"exprim reads local PDF files. Paths are resolved on this host; page numbers are one-based.
 
-Usual order: pdf_inspect (pages, outline, metadata, whether there is a text layer) -> pdf_search or pdf_map to find the pages that matter -> pdf_text to read them -> pdf_render to look at a page or a region of one (figures, tables, formulas, scans, layout). pdf_tables, pdf_annotations (links, comments, form fields) and pdf_check (is this PDF sound) answer narrower questions.
+Usual order: pdf_inspect (pages, outline, metadata, whether there is a text layer; a PDF without bookmarks gets an inferred_outline, labelled as a guess from type size and numbering) -> pdf_search or pdf_map to find the pages that matter -> pdf_text to read them -> pdf_render to look at a page or a region of one (figures, tables, formulas, scans, layout). pdf_tables, pdf_annotations (links, comments, form fields) and pdf_check (is this PDF sound) answer narrower questions.
 
-Results are plain text; pass response_format="json" for structured data with geometry. Every result says what it covered: when a limit cuts it short, it names the limit and the pages (and start_char) to continue from, so read that line rather than assuming the whole document was returned. Boxes are [x0,y0,x1,y1] in PDF points with the origin at the bottom left; a box from pdf_search or pdf_text can be passed as crop to pdf_render or bbox to pdf_text. Pages reported as scanned-image have no text layer: pass ocr="auto".
+Results are plain text; pass response_format="json" for structured data with geometry. Every result says what it covered: when a limit cuts it short, it names the limit and the pages (and start_char) to continue from, so read that line rather than assuming the whole document was returned. Boxes are [x0,y0,x1,y1] in PDF points with the origin at the bottom left; a box from pdf_search or pdf_text can be passed as crop to pdf_render or bbox to pdf_text. Pages reported as scanned-image have no text layer: pass ocr="auto". Running headers, footers and page numbers repeat on every page and read as body text: pdf_text furniture="omit" leaves them out ("mark" labels them), and pdf_map lists a page's running head apart from its first line.
 
 If a result is wrong or unusable (a tool error, a degraded render, text that is visibly on the page but missing, an unreadable reading order), use another PDF tool for that file, page and operation only, and report it: when the current repository has a .akr directory, run `akr papercut -m <your agent name> --about exprim "tool=<tool>; file=<basename>; page=<n>; observed=<what happened>; fallback=<what you used>"`; otherwise tell the user. Leave document contents, passwords and private paths out of the report. Do not re-check a result that looks right with another tool."#;
 
@@ -201,12 +201,13 @@ fn tools() -> Vec<Value> {
         json!({
             "name": "pdf_inspect",
             "title": "Inspect PDF",
-            "description": "What a PDF is, in one call: page count, metadata, page sizes, printed page numbering, outline (bookmarks) with page numbers, whether pages have a text layer or are scans, encryption, forms, and file damage. Start here. Pass pages to also get boxes and render status for specific pages.",
+            "description": "What a PDF is, in one call: page count, metadata, page sizes, printed page numbering, outline (bookmarks) with page numbers, whether pages have a text layer or are scans, encryption, forms, and file damage. A PDF without bookmarks also gets inferred_outline (title, level, page) guessed from type size, weight and numbering, clearly labelled as inferred, and a suggested_title when the metadata has none. Start here. Pass pages to also get boxes and render status for specific pages.",
             "inputSchema": object_schema(
                 json!({
                     "path": path_schema(),
                     "pages": pages_schema("Pages to report in detail (boxes, rotation, whether each draws cleanly). Omit for the document summary alone."),
-                    "outline_limit": { "type": "integer", "minimum": 0, "default": 200, "description": "Outline items listed; 0 lists all." },
+                    "outline_limit": { "type": "integer", "minimum": 0, "default": 200, "description": "Outline items listed (bookmarks and inferred alike); 0 lists all." },
+                    "outline": { "type": "string", "enum": ["auto", "inferred", "bookmarks"], "default": "auto", "description": "auto infers an outline only when there are no bookmarks; inferred also infers one beside existing bookmarks; bookmarks never infers." },
                     "password": password_schema(),
                     "response_format": response_format_schema()
                 }),
@@ -217,7 +218,7 @@ fn tools() -> Vec<Value> {
         json!({
             "name": "pdf_map",
             "title": "Map PDF pages",
-            "description": "One line per page: size, printed page number, kind (native-text, hybrid, scanned-image needing OCR, render-required, blank), how much text, how many images, and the first line of text. Use it to find chapters, figures-heavy or scanned pages before reading. Covers every selected page.",
+            "description": "One line per page: size, printed page number, kind (native-text, hybrid, scanned-image needing OCR, render-required, blank), how much text, how many images, the first line of text and the running head, if the page has one (the head is not taken for the first line). Use it to find chapters, figures-heavy or scanned pages before reading. Covers every selected page.",
             "inputSchema": object_schema(
                 json!({
                     "path": path_schema(),
@@ -232,13 +233,14 @@ fn tools() -> Vec<Value> {
         json!({
             "name": "pdf_text",
             "title": "Read PDF text",
-            "description": "The text of one or more pages, in reading order, each page under a `--- page N ---` line. Returns up to max_chars characters; if cut, the first line says which pages (and start_char) to ask for next. layout=physical keeps columns and tables aligned on a character grid; layout=blocks groups paragraphs; words/chars return JSON with a box per word or character. Scanned pages need ocr=\"auto\".",
+            "description": "The text of one or more pages, in reading order, each page under a `--- page N ---` line. Returns up to max_chars characters; if cut, the first line says which pages (and start_char) to ask for next. layout=physical keeps columns and tables aligned on a character grid; layout=blocks groups paragraphs; words/chars return JSON with a box per word or character. furniture=omit drops running headers, footers and page numbers (found by what repeats across pages) and names what it dropped; furniture=mark keeps them, labelled and set apart. Scanned pages need ocr=\"auto\".",
             "inputSchema": object_schema(
                 json!({
                     "path": path_schema(),
                     "pages": pages_schema("Pages to read. Default: from page 1 on, as far as max_chars reaches."),
                     "layout": { "type": "string", "enum": ["plain", "physical", "blocks", "words", "chars"], "default": "plain" },
                     "bbox": { "type": "string", "description": "Only text inside this PDF-space rectangle X0,Y0,X1,Y1." },
+                    "furniture": { "type": "string", "enum": ["keep", "mark", "omit"], "default": "keep", "description": "Running headers, footers and page numbers: keep leaves the page as it is; mark labels them ([running head] ...) and moves them before or after the body; omit leaves them out. Not applied with bbox, ocr pages or layout=chars." },
                     "max_chars": { "type": "integer", "minimum": 0, "default": 40000, "description": "Budget for the whole response in characters of text; 0 for none." },
                     "start_char": { "type": "integer", "minimum": 0, "default": 0, "description": "Skip this many characters of the first selected page: the continuation point a cut response reports." },
                     "ocr": ocr_schema(),

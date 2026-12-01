@@ -7,7 +7,9 @@ use exprim::page_ir::{Point, Rect};
 use exprim::render_cpu::{CpuBackend, CpuBackendOptions};
 use exprim::text::{CharInfo, CharType, GlyphCache, TextPage, TextPageOptions};
 
+use crate::analysis;
 use crate::bounds::Bounds;
+use crate::commands::furnish::{self, Furnish, FurnitureMode};
 use crate::commands::{
     PageRun, default_annotations, page_compiler, parse_context, resolve_snapshot, run_pages,
 };
@@ -176,6 +178,9 @@ pub struct TextRequest<'a> {
     /// Characters of the first selected page to skip: where an earlier
     /// response that stopped inside that page left off.
     pub start_char: usize,
+    /// Running headers, footers and page numbers: marked or left out of the
+    /// text. `None` returns pages as they are.
+    pub furnish: Option<Furnish<'a>>,
 }
 
 /// The character budget of a text run, carried from page to page.
@@ -271,6 +276,9 @@ pub fn text_pages(
     if request.start_char > 0 && !text_only {
         bail!("start_char applies to the plain and physical layouts only");
     }
+    if request.layout == TextLayout::Chars && request.furnish.is_some() {
+        bail!("furniture applies to the plain, physical, blocks and words layouts");
+    }
 
     let mut out: Vec<serde_json::Value> = Vec::new();
     let mut used_bytes = 0u64;
@@ -293,7 +301,7 @@ pub fn text_pages(
         },
         || PageState::new(false),
         |state, page, warnings| {
-            let mut data = extract_page(
+            let mut data = extract_page_furnished(
                 snapshot,
                 &state.compiler,
                 page,
@@ -306,6 +314,7 @@ pub fn text_pages(
                 warnings,
                 &mut state.ocr_backend,
                 &mut state.glyphs,
+                request.furnish,
             )?;
             warnings.extend(fit_to_budget(&mut data, bounds.max_bytes)?);
             Ok(data)
@@ -398,7 +407,30 @@ pub fn text_pages(
     }
     result["pages"] = serde_json::Value::Array(out);
     result["warnings"] = serde_json::json!(warnings);
+    if let Some(furnish) = request.furnish {
+        result["furniture_mode"] = serde_json::json!(furnish.mode.name());
+    }
     Ok(result)
+}
+
+/// What the furniture of a page did to its text, for the page's header line.
+fn furniture_note(furniture: &serde_json::Value, mode: &str) -> String {
+    let Some(hits) = furniture.as_array().filter(|hits| !hits.is_empty()) else {
+        return String::new();
+    };
+    let mut roles: Vec<&str> = Vec::new();
+    for hit in hits {
+        let role = match hit["role"].as_str() {
+            Some("header") => "running head",
+            Some("footer") => "running foot",
+            _ => "page number",
+        };
+        if !roles.contains(&role) {
+            roles.push(role);
+        }
+    }
+    let verb = if mode == "omit" { "left out" } else { "marked" };
+    format!(", {verb}: {}", roles.join(", "))
 }
 
 /// A [`text_pages`] result as text to be read: what it covered and any
@@ -439,6 +471,10 @@ pub(crate) fn pages_text(result: &serde_json::Value) -> String {
                 ", text layer looks unreliable: compare with a render or pass ocr=\"auto\"",
             );
         }
+        header.push_str(&furniture_note(
+            &data["furniture"],
+            result["furniture_mode"].as_str().unwrap_or_default(),
+        ));
         out.push_str(&header);
         out.push_str(" ---\n");
         if let Some(error) = entry["error"].as_str() {
@@ -596,6 +632,40 @@ pub(crate) fn extract_page(
     ocr_backend: &mut Option<CpuBackend>,
     glyphs: &mut GlyphCache,
 ) -> Result<TextPageData> {
+    extract_page_furnished(
+        snapshot,
+        compiler,
+        pz,
+        options,
+        layout,
+        bbox,
+        ocr,
+        ocr_language,
+        bounds,
+        warnings,
+        ocr_backend,
+        glyphs,
+        None,
+    )
+}
+
+/// [`extract_page`] with the furniture of the page marked or left out.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn extract_page_furnished(
+    snapshot: &DocumentSnapshot,
+    compiler: &exprim::content::PageCompiler,
+    pz: PageZero,
+    options: &TextPageOptions,
+    layout: TextLayout,
+    bbox: Option<[f64; 4]>,
+    ocr: OcrMode,
+    ocr_language: &str,
+    bounds: &Bounds,
+    warnings: &mut Vec<String>,
+    ocr_backend: &mut Option<CpuBackend>,
+    glyphs: &mut GlyphCache,
+    furnish: Option<Furnish<'_>>,
+) -> Result<TextPageData> {
     let mut ctx = parse_context();
     let page = compiler.compile_semantic(snapshot, PageIndex(pz.0), &mut ctx)?;
     let text_page = TextPage::build_with_cache(&page, options, glyphs);
@@ -695,25 +765,65 @@ pub(crate) fn extract_page(
             ocr_engine: None,
             ocr_language: None,
         },
+        furniture: None,
+    };
+
+    // Furniture applies to whole pages: a rectangle asks for exactly what is in it.
+    let furnish = furnish.filter(|f| f.mode != FurnitureMode::Keep);
+    if furnish.is_some() && rect.is_some() {
+        warnings.push("furniture is not applied to a bbox request".to_owned());
+    }
+    let hits = match furnish {
+        Some(f) if rect.is_none() => f
+            .index
+            .classify(&analysis::lines::page_lines(&page, &text_page)),
+        _ => Vec::new(),
+    };
+    let mode = furnish.map_or(FurnitureMode::Keep, |f| f.mode);
+    let furnished = !hits.is_empty();
+    if furnished {
+        data.furniture = Some(hits.clone());
+    }
+    // The text of the page as a plain read gives it, with the furniture
+    // marked or left out.
+    let flowed = |text: String| -> String {
+        if !furnished {
+            return text;
+        }
+        let words = collect_words(&text_page, None);
+        let body = furnish::plain_without(text_page.all_text_utf16(), &words, &hits);
+        match mode {
+            FurnitureMode::Mark => furnish::with_marks(body, &hits),
+            _ => body,
+        }
     };
 
     match layout {
         TextLayout::Plain => {
             data.text = Some(match rect {
                 Some(r) => text_page.text_in_rect(r),
-                None => native_text,
+                None => flowed(native_text),
             });
         }
         TextLayout::Physical => {
-            data.text = Some(physical_text(collect_words(&text_page, rect)));
+            let words = collect_words(&text_page, rect);
+            let text = physical_text(furnish::body_words(words, &hits));
+            data.text = Some(if mode == FurnitureMode::Mark && furnished {
+                furnish::with_marks(text, &hits)
+            } else {
+                text
+            });
         }
         TextLayout::Words => {
             let mut words = collect_words(&text_page, rect);
+            if mode == FurnitureMode::Omit {
+                words = furnish::body_words(words, &hits);
+            }
             words = bounds.truncate_items(words, warnings, "words");
             data.words = Some(words);
             data.text = Some(match rect {
                 Some(r) => text_page.text_in_rect(r),
-                None => native_text,
+                None => flowed(native_text),
             });
         }
         TextLayout::Chars => {
@@ -727,12 +837,15 @@ pub(crate) fn extract_page(
         }
         TextLayout::Blocks => {
             let words = collect_words(&text_page, rect);
-            let mut blocks = group_blocks(words);
+            let mut blocks = furnished_blocks(words, &hits, mode);
             blocks = bounds.truncate_items(blocks, warnings, "blocks");
             data.text = Some(
                 blocks
                     .iter()
-                    .map(|block| block.text.as_str())
+                    .map(|block| match block.furniture {
+                        Some(role) => format!("[{}] {}", furnish::label(role), block.text),
+                        None => block.text.clone(),
+                    })
                     .collect::<Vec<_>>()
                     .join("\n\n"),
             );
@@ -865,6 +978,7 @@ fn extract_ocr_page(
             ocr_engine: Some(engine_name),
             ocr_language: Some(language.to_owned()),
         },
+        furniture: None,
     })
 }
 
@@ -1057,6 +1171,37 @@ const MAX_REGION_DEPTH: usize = 16;
 /// A gap that separates short cells rather than running text (a glossary, a
 /// table, a contents line and its page number) is not a gutter, so those
 /// rows stay whole.
+/// Blocks of a page whose furniture is kept, marked (set apart and tagged,
+/// top ones first and bottom ones last) or omitted.
+fn furnished_blocks(
+    words: Vec<WordView>,
+    hits: &[analysis::FurnitureLine],
+    mode: FurnitureMode,
+) -> Vec<BlockView> {
+    if hits.is_empty() || mode == FurnitureMode::Keep {
+        return group_blocks(words);
+    }
+    let by_hit = furnish::words_by_hit(&words, hits);
+    let body = group_blocks(furnish::body_words(words, hits));
+    if mode == FurnitureMode::Omit {
+        return body;
+    }
+    let mut top = Vec::new();
+    let mut bottom = Vec::new();
+    for (hit, hit_words) in hits.iter().zip(by_hit) {
+        for mut block in group_blocks(hit_words) {
+            block.furniture = Some(hit.role);
+            match hit.position {
+                analysis::Position::Top => top.push(block),
+                analysis::Position::Bottom => bottom.push(block),
+            }
+        }
+    }
+    top.extend(body);
+    top.extend(bottom);
+    top
+}
+
 fn group_blocks(words: Vec<WordView>) -> Vec<BlockView> {
     if words.is_empty() {
         return Vec::new();
@@ -1579,7 +1724,12 @@ fn finish_block(lines: Vec<LineView>) -> BlockView {
         .collect::<Vec<_>>()
         .join("\n");
     let bbox = union_boxes(lines.iter().map(|l| l.bbox));
-    BlockView { text, bbox, lines }
+    BlockView {
+        furniture: None,
+        text,
+        bbox,
+        lines,
+    }
 }
 
 pub(crate) fn union_boxes(iter: impl Iterator<Item = [f64; 4]>) -> [f64; 4] {
@@ -1899,6 +2049,7 @@ mod tests {
                 ocr_engine: None,
                 ocr_language: None,
             },
+            furniture: None,
         };
         assert!(fit_to_budget(&mut data.clone(), 0).unwrap().is_none());
         assert!(fit_to_budget(&mut data.clone(), 1 << 20).unwrap().is_none());
