@@ -392,6 +392,20 @@ the next call picks up at that character. `pdf_search` stops at
 `max_matches` (default 50) and names the page to resume from. A page limit,
 the byte budget and the time budget report the same way.
 
+**Running furniture and inferred outlines (MCP/serve only).** Running heads,
+footers and page numbers are the lines a page repeats from its neighbours.
+`pdf_text furniture="omit"` leaves them out and names what it left out,
+`"mark"` keeps them as `[running head] ...` lines before or after the body,
+and the default `"keep"` returns the page unchanged. `pdf_map` lists a page's
+running head and printed folio beside its first line instead of using the head
+as the first line. A PDF without bookmarks gets an `inferred_outline` in
+`pdf_inspect` (type size, weight, numbering, the printed contents page; at
+most one heading per four pages, nothing when the evidence is thin), labelled
+as inferred, plus a `suggested_title` when the metadata has none;
+`outline="inferred"` asks for it beside existing bookmarks, `"bookmarks"`
+never. Both analyses are computed once per cached document, from a sample of
+48 pages (furniture) or up to 800 pages (outline), and dropped with it.
+
 **`pdf_render` returns the image itself** when no `output` path is given:
 sized for reading (longest edge 1568 pixels by default, `max_edge` up to
 4096), PNG unless the page is a scan or photograph that is much smaller as

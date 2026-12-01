@@ -232,6 +232,7 @@ pub fn check_document(
                     &mut state.glyphs,
                     crate::vision::DewarpMode::Never,
                     Some(&mut covers),
+                    None,
                 )?;
                 let crop = snapshot
                     .page(PageIndex(page.0))

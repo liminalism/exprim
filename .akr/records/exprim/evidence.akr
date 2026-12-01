@@ -101,3 +101,15 @@ record exprim.evidence.mcp-vision-layout-looked-at/1 : evidence {
         """
     author "dk"
 }
+
+record exprim.evidence.furniture-outline-measures/1 : evidence {
+    title "Furniture and inferred outline: cost and quality on real documents"
+    state verified
+    result pass
+    method observation
+    observed_at git:5f683be7434a741477808a04cbbafdcb297e95d5
+    summary """
+        Measured through the MCP tool path on a debug-fast build (release profile, no LTO), multi-threaded. First furniture=omit call on 300 to 800 page documents: 24 to 36 ms for the 48-page sample; cached calls 1 to 2 ms. First pdf_inspect that infers an outline: 147 ms (392 pages), 167 ms (356), 252 ms (632), 576 ms (792 pages, scanned type specimen); cached 5 to 22 ms. Quality: on a 164-page standard with bookmarks the inferred outline covered 30 of 41 bookmarked pages with 134 entries (it adds a third level); on two novels with bookmarks 19 of 23 and 36 of 47 bookmarked pages, entries one for one by title and page for most; on a scanned physics problem book with OCR text 12 of 68 (OCR text layers carry no font names and unreliable sizes). Furniture across 80 test files: 5 files flagged only for boilerplate repeated on every page (a phone number footer, a print date header); no running line of body prose removed after a lowercase-start guard was added.
+        """
+    author "dk"
+}

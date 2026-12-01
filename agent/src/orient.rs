@@ -543,6 +543,7 @@ mod tests {
                 max_chars: 0,
                 start_char: 0,
                 dewarp: crate::vision::DewarpMode::Never,
+                furnish: None,
             };
             let result = text_pages(&snapshot, Some("1"), &request).unwrap();
             let data = &result["pages"][0]["data"];

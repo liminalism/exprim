@@ -15,7 +15,9 @@ use exprim::document::{DocumentSnapshot, PageIndex};
 use exprim::text::TextPageOptions;
 use serde::Serialize;
 
+use crate::analysis::Role;
 use crate::bounds::Bounds;
+use crate::commands::furnish::{Furnish, FurnitureMode};
 use crate::commands::text::{self, OcrMode, TextLayout};
 use crate::commands::{PageOutcome, for_pages, resolve_snapshot};
 use crate::objects;
@@ -58,6 +60,12 @@ pub struct MapPage {
     /// The first line of text on the page, shortened.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub first_line: String,
+    /// The running head on the page, which `first_line` leaves out.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub running_head: Option<String>,
+    /// The page number found printed on the page, when it is not a label.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub folio: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
@@ -119,6 +127,18 @@ pub fn map_document(
     system_fonts: bool,
     bounds: &Bounds,
 ) -> Result<(MapData, Vec<String>)> {
+    map_document_furnished(snapshot, pages, system_fonts, bounds, None)
+}
+
+/// [`map_document`] that passes over running heads and page numbers when it
+/// picks a page's first line, and reports them beside it.
+pub fn map_document_furnished(
+    snapshot: &DocumentSnapshot,
+    pages: Option<&str>,
+    system_fonts: bool,
+    bounds: &Bounds,
+    furniture: Option<&crate::analysis::FurnitureIndex>,
+) -> Result<(MapData, Vec<String>)> {
     let scan = parse_scan_range(pages, snapshot.page_count(), bounds.scan_pages)?;
     let (selection, mut warnings) = (scan.pages, scan.warnings);
     let labels = objects::page_labels(snapshot);
@@ -138,7 +158,7 @@ pub fn map_document(
         bounds.threads,
         || text::PageState::new(system_fonts),
         |state, page, warnings| {
-            let extracted = text::extract_page(
+            let extracted = text::extract_page_with(
                 snapshot,
                 &state.compiler,
                 page,
@@ -155,15 +175,31 @@ pub fn map_document(
                 warnings,
                 &mut state.ocr_backend,
                 &mut state.glyphs,
+                crate::vision::DewarpMode::Never,
+                None,
+                furniture.map(|index| Furnish {
+                    mode: FurnitureMode::Omit,
+                    index,
+                }),
             )?;
             // Trust warnings are what `kind` already says.
             warnings.clear();
+            let found = |role: Role| {
+                extracted
+                    .furniture
+                    .iter()
+                    .flatten()
+                    .find(|line| line.role == role)
+                    .map(|line| shorten(&line.text))
+            };
             Ok((
                 extracted.provenance.page_content_kind,
                 extracted.provenance.native_char_count,
-                extracted.words.map_or(0, |words| words.len()),
+                extracted.words.as_ref().map_or(0, |words| words.len()),
                 extracted.provenance.image_count,
                 first_line(extracted.text.as_deref().unwrap_or_default()),
+                found(Role::Header),
+                found(Role::PageNumber),
             ))
         },
         |index, page, outcome, _| {
@@ -179,6 +215,8 @@ pub fn map_document(
                 words: 0,
                 images: 0,
                 first_line: String::new(),
+                running_head: None,
+                folio: None,
                 error: None,
             };
             match outcome {
@@ -194,7 +232,9 @@ pub fn map_document(
                     return ControlFlow::Break(());
                 }
                 PageOutcome::Failed(error) => entry.error = Some(format!("{error:#}")),
-                PageOutcome::Done((kind, chars, words, images, first_line)) => {
+                PageOutcome::Done((kind, chars, words, images, first_line, head, folio)) => {
+                    entry.running_head = head;
+                    entry.folio = folio;
                     entry.kind = kind;
                     entry.chars = chars;
                     entry.words = words;
@@ -270,6 +310,12 @@ pub(crate) fn page_line(page: &MapPage) -> String {
     if !page.first_line.is_empty() {
         line.push_str(&format!(" | {}", page.first_line));
     }
+    if let Some(head) = &page.running_head {
+        line.push_str(&format!(" [running head: {head}]"));
+    }
+    if let Some(folio) = &page.folio {
+        line.push_str(&format!(" [folio: {folio}]"));
+    }
     line
 }
 
@@ -321,6 +367,8 @@ mod tests {
             words: 400,
             images: 3,
             first_line: "Contents".into(),
+            running_head: None,
+            folio: None,
             error: None,
         };
         assert_eq!(

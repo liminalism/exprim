@@ -11,7 +11,8 @@ use serde_json::Value;
 use crate::bounds::Bounds;
 use crate::cache::SnapshotCache;
 use crate::commands::{
-    annotations, check, content, images, inspect, map, matching, render, search, tables, text,
+    annotations, check, content, furnish, images, inferred, inspect, map, matching, render, search,
+    tables, text,
 };
 use crate::pages::{parse_bbox, parse_page_range, parse_scan_range};
 
@@ -194,6 +195,7 @@ pub(crate) fn call_method(
     let path = param_path(params)?;
     let password = param_str(params, "password");
     let (identity, snapshot) = cache.get_or_open(&path, password)?;
+    let derived = cache.derived(&identity);
     let snapshot = snapshot.as_ref();
     let pages = param_page_selection(params, "pages")?;
     let pages = pages.as_deref();
@@ -201,8 +203,20 @@ pub(crate) fn call_method(
     match method {
         "pdf_inspect" => {
             let outline_limit = param_u32(params, "outline_limit").unwrap_or(DEFAULT_OUTLINE);
-            let (data, warnings) =
+            let (mut data, warnings) =
                 inspect::inspect_data(snapshot, pages, outline_limit as usize, bounds)?;
+            let outline_mode = match param_str(params, "outline").unwrap_or("auto") {
+                mode @ ("auto" | "inferred" | "bookmarks") => mode,
+                other => bail!("unknown outline {other:?}: use auto, inferred or bookmarks"),
+            };
+            inferred::add_to_inspect(
+                &mut data,
+                &derived,
+                snapshot,
+                outline_mode,
+                outline_limit as usize,
+                &bounds,
+            );
             let text = text_of(&warnings, inspect::lines(&data));
             Ok(Reply::new(
                 with_warnings(serde_json::to_value(&data)?, warnings),
@@ -210,7 +224,11 @@ pub(crate) fn call_method(
             ))
         }
         "pdf_map" => {
-            let (data, warnings) = map::map_document(snapshot, pages, false, &bounds)?;
+            // Running heads and folios are marked, and never taken for a
+            // page's first line.
+            let furniture = derived.furniture(snapshot, &bounds);
+            let (data, warnings) =
+                map::map_document_furnished(snapshot, pages, false, &bounds, Some(&furniture))?;
             let listed = data.pages.len().min(MAP_LINES);
             let mut lines = vec![map::summary_line(&data)];
             lines.extend(data.pages[..listed].iter().map(map::page_line));
@@ -228,6 +246,15 @@ pub(crate) fn call_method(
             ))
         }
         "pdf_text" => {
+            let furniture_mode = match param_str(params, "furniture") {
+                None => furnish::FurnitureMode::Keep,
+                Some(name) => furnish::FurnitureMode::parse(name).with_context(|| {
+                    format!("unknown furniture {name:?}: use keep, mark or omit")
+                })?,
+            };
+            // Statistics over a sample of pages, computed once per document.
+            let furniture = (furniture_mode != furnish::FurnitureMode::Keep)
+                .then(|| derived.furniture(snapshot, &bounds));
             let request = text::TextRequest {
                 layout: match param_str(params, "layout").unwrap_or("plain") {
                     "plain" => text::TextLayout::Plain,
@@ -246,10 +273,24 @@ pub(crate) fn call_method(
                 max_chars: param_u32(params, "max_chars").unwrap_or(DEFAULT_MAX_CHARS) as usize,
                 start_char: param_u32(params, "start_char").unwrap_or(0) as usize,
                 dewarp: param_dewarp(params)?,
+                furnish: furniture.as_deref().map(|index| furnish::Furnish {
+                    mode: furniture_mode,
+                    index,
+                }),
             };
             // Without a selection: from the first page, as far as the
             // character budget reaches.
-            let value = text::text_pages(snapshot, pages, &request)?;
+            let mut value = text::text_pages(snapshot, pages, &request)?;
+            if let Some(index) = furniture.as_deref().filter(|index| index.is_empty()) {
+                let note = format!(
+                    "furniture={}: no running headers, footers or page numbers found in {} sampled pages",
+                    furniture_mode.name(),
+                    index.sampled_pages
+                );
+                if let Some(warnings) = value["warnings"].as_array_mut() {
+                    warnings.push(Value::String(note));
+                }
+            }
             Ok(
                 if matches!(
                     request.layout,

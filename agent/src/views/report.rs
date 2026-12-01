@@ -14,6 +14,18 @@ pub struct InspectData {
     pub outline: Vec<OutlineItemView>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub outline_truncated: bool,
+    /// Headings inferred from font sizes and numbering, for a document
+    /// without bookmarks (or when asked for): NOT the document's own
+    /// outline. Capped like `outline`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub inferred_outline: Vec<OutlineItemView>,
+    /// Says that `inferred_outline` is inferred, what it covered, or why
+    /// there is none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub inferred_outline_note: Option<String>,
+    /// A title read off the first pages, when the metadata has none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub suggested_title: Option<String>,
     pub metadata: MetadataView,
     /// Displayed page sizes in points, most common first.
     pub page_sizes: Vec<PageSizeView>,

@@ -618,3 +618,53 @@ record exprim.mcp.vision/1 : work {
     ]
     author "dk"
 }
+
+record exprim.mcp.furniture-outline/1 : work {
+    title "MCP: running-furniture handling and inferred outline for PDFs without bookmarks"
+    state completed
+    scope [
+        path "agent/src/analysis/**",
+        path "agent/src/cache.rs",
+        path "agent/src/commands/inspect.rs",
+        path "agent/src/commands/map.rs",
+        path "agent/src/commands/mcp.rs",
+        path "agent/src/commands/text.rs"
+    ]
+    intent """
+        Let an agent read a book without its running heads and page numbers, and
+        navigate a PDF that has no bookmarks. pdf_text gains furniture=keep|mark|omit
+        (running headers, footers and folios found by a cross-page repeat test),
+        pdf_map names the running head instead of reporting it as a page's first
+        line, and pdf_inspect returns an inferred outline (font size, numbering,
+        printed contents) when the document has no bookmarks, clearly labelled as
+        inferred. Both derived analyses are computed once per cached document.
+        """
+    trace [
+        "Ported Lege heuristics onto exprim native text, not its Detection/hOCR types: lines come from TextPage words, font size from run.font_size times matrix scale, bold from BaseFont name.",
+        "Derived analysis lives in agent crate (needs bounds, deadline, page loop), cached in the SnapshotCache entry so file change or eviction drops it; exprim core keeps no document-level heuristics.",
+        "pdf_text default stays furniture=keep: dropping text silently is the worse failure, and every existing caller expects the page as it was. mark and omit are opt-in.",
+        "Lege's whole-page repeat rule missed chapter-title heads and scans: added digit-normalised segment keys plus an outermost-row slot test relative to body size, since scan heads wander by a line.",
+        "Outline: Lege's one-per-page and 3-page proximity filters were dropped; dotted numbers and headings split by tab needed joining. Unnumbered headings are capped at pages/4 to reject specimen books.",
+        "Statistics come from at most 48 evenly spread pages and the outline scan from at most 800; partial or timed-out passes are never cached, so the next call retries.",
+        "Not done: CLI flags for furniture and outline, OCR pages (furniture ignored there), and bold from scans, whose text layers carry no font names."
+    ]
+    acceptance {
+        check agent-tests {
+            statement """
+                The agent crate's unit and protocol tests pass, including the furniture and inferred-outline suites.
+                """
+            method command
+            command "cd agent && cargo test --profile debug-fast"
+            passed_at git:5148ecf53d97dca7a3797924a29501ae1ce12552
+        }
+        check control-flow {
+            statement """
+                The agent crate passes the flat-control-flow gate.
+                """
+            method command
+            command "python tools/check-control-flow.py agent"
+            passed_at git:5148ecf53d97dca7a3797924a29501ae1ce12552
+        }
+    }
+    author "dk"
+}

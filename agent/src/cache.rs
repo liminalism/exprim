@@ -39,6 +39,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Result, anyhow};
 use exprim::document::DocumentSnapshot;
 
+use crate::analysis::Derived;
 use crate::open::{self, DocumentIdentity};
 
 /// File bytes the cache may hold before it evicts the least recently used.
@@ -68,6 +69,9 @@ struct Entry {
     opened: Opened,
     last_used: Instant,
     password: Option<Secret>,
+    /// Analysis computed from this snapshot (furniture, inferred outline).
+    /// Dropped with the entry, so it is as fresh as the bytes it read.
+    derived: Arc<Derived>,
 }
 
 impl Entry {
@@ -166,10 +170,24 @@ impl SnapshotCache {
             opened,
             last_used: Instant::now(),
             password: password.map(|text| Secret(text.to_owned())),
+            derived: Arc::new(Derived::default()),
         };
         self.make_room(entry.held_bytes());
         self.entries.insert(key, entry);
         result
+    }
+
+    /// What was derived from the cached snapshot of `identity`, to be filled
+    /// in on first use. A document that is not cached (it was evicted by its
+    /// own size, or this is not a cached call) gets a fresh, unshared one.
+    pub fn derived(&self, identity: &DocumentIdentity) -> Arc<Derived> {
+        self.entries
+            .get(&identity.display_path())
+            .filter(|entry| entry.identity == *identity)
+            .map_or_else(
+                || Arc::new(Derived::default()),
+                |entry| Arc::clone(&entry.derived),
+            )
     }
 
     pub fn len(&self) -> usize {

@@ -1,6 +1,7 @@
 //! Agent-facing structured PDF service used by the `exprim` binary and
 //! `exprim serve --stdio`.
 
+pub mod analysis;
 pub mod bounds;
 pub mod cache;
 pub mod commands;

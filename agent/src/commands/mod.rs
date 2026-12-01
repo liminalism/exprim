@@ -1,7 +1,9 @@
 pub mod annotations;
 pub mod check;
 pub mod content;
+pub mod furnish;
 pub mod images;
+pub mod inferred;
 pub mod inspect;
 pub mod map;
 pub mod matching;

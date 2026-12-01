@@ -5,8 +5,7 @@ build {
     tool "akr 0.8.1"
     grammar "0.1"
     vocabulary "0.3"
-    commit git:906027ec64f4a810696e8bb832f938c310c0dc9d
-    source_graph "sha256:b04e6f9094ef47a5de1eb6aad4c0b27247d943eb21dbd586fd1dc3a0c329d694"
+    source_graph "sha256:6b8056132485968c5b9a0490b48b78f630010711f0b553d99c69b1c403ed8f65"
 }
 
 source ".akr/project.akr" {
@@ -20,8 +19,8 @@ source ".akr/records/exprim/decisions.akr" {
 }
 
 source ".akr/records/exprim/evidence.akr" {
-    hash "sha256:607c65c3f53892157851ac363aacb7567660867c7b631ba08d5f178503c2d43a"
-    records 6
+    hash "sha256:c9125fc2fb06a18fd3d688eed227ac27ed8041b1a5568690f44eec30393b542b"
+    records 7
 }
 
 source ".akr/records/exprim/observations.akr" {
@@ -45,8 +44,8 @@ source ".akr/records/exprim/questions.akr" {
 }
 
 source ".akr/records/exprim/work.akr" {
-    hash "sha256:95f4d43ca6f97e32588c959999d221359ec8b0eb5cf853159554f101e2e1ec2e"
-    records 15
+    hash "sha256:14269ce2355884ae041127795f5b98a713239b7d7925603550bfa6898ad526d3"
+    records 16
 }
 
 resolution @exprim.jbig2.ffi-facade/1 {
@@ -260,6 +259,11 @@ seal @exprim.evidence.covered-text-false-positive-sweep-20261201/1 {
     hash "sha256:32b79d4d2ec40b93f1e36fa4e2f149be5b449ceed7b67c97f65911f322ad8462"
 }
 
+seal @exprim.evidence.furniture-outline-measures/1 {
+    state verified
+    hash "sha256:9e01b699f5f82d6a43e2973f305f9f95f49dc70e00e98d5d2e143aa31ab8b248"
+}
+
 seal @exprim.evidence.mcp-ocr-turned-tilted-scans-20261201/1 {
     state verified
     hash "sha256:e3ad53bd4c8352360fd04dc76a4945cc558c536eab3b2b330ab905526e96c16b"
@@ -288,6 +292,11 @@ seal @exprim.jp2.buffer-pool-20261127/1 {
 seal @exprim.jp2.buffer-pool-20261127/2 {
     state verified
     hash "sha256:7e16b23a62f41fa6c2dcbec54f07a72a99ab9ff3cd8783040a661328ffb222b1"
+}
+
+seal @exprim.mcp.furniture-outline/1 {
+    state completed
+    hash "sha256:ca5d8f40027bb7b1881b2d9200bcba6e4a14b5a4cf1c38eaea8e4cb8649cc668"
 }
 
 seal @exprim.mcp.scan-orientation-and-covered-text/1 {
