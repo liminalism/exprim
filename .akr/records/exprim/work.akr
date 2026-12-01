@@ -78,6 +78,30 @@ record exprim.jp2.plane-pool/1 : work {
     author "dk"
 }
 
+record exprim.mcp.document-cache/1 : work {
+    title "MCP and serve keep damaged documents open across tool calls"
+    state proposed
+    scope [
+        path "agent/src/cache.rs",
+        path "agent/src/open.rs",
+        path "agent/tests/document_cache.rs"
+    ]
+    intent """
+        Tool calls on a damaged PDF should repair it once, not once per call. The
+        stdio services already cached opened snapshots; this makes the cache
+        safe to rely on: a byte budget so a long session over large scans stays
+        bounded, remembered open failures, a redacted password, and a test that
+        pins reuse and invalidation through the tool path.
+        """
+    trace [
+        "Premise only half true: SnapshotCache already served mcp and serve; a 500 MB truncated scan opened 0.24 s first call, 0.001 s after. No repeated rebuild reproduced.",
+        "Cache held whole files with only a count bound (4 x 700 MB possible) and kept the password in a Debug-derived struct; added byte budget and Secret wrapper.",
+        "Kept fs::read, not mmap, for cached sources: a held mapping blocks overwrite or delete on Windows. Budget bounds the memory instead.",
+        "Remember failed parses (not read errors) under the same key so a wrong-password retry after a rebuild scan does not rescan. No lock: the stdio loop is single-threaded."
+    ]
+    author "dk"
+}
+
 record exprim.memory.image-decode-045/1 : work {
     title "0.4.5 image decode and memory optimizations"
     state completed

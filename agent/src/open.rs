@@ -121,15 +121,21 @@ fn one_shot_source(identity: &DocumentIdentity) -> Result<Arc<dyn PdfSource>> {
     Ok(Arc::new(OwnedBytesSource::new(bytes)))
 }
 
+/// Read the whole file for a long-lived service. Never memory-mapped: a
+/// mapping held across requests would stop the user replacing or deleting the
+/// file on Windows, and fault if it were truncated underneath the server.
+pub fn read_source(identity: &DocumentIdentity) -> Result<Arc<dyn PdfSource>> {
+    let bytes = std::fs::read(&identity.path)
+        .with_context(|| format!("reading {}", identity.path.display()))?;
+    Ok(Arc::new(OwnedBytesSource::new(bytes)))
+}
+
 /// Open from already-known identity (serve cache miss path).
 pub fn open_with_identity(
     identity: &DocumentIdentity,
     password: Option<&str>,
 ) -> Result<DocumentSnapshot> {
-    let bytes = std::fs::read(&identity.path)
-        .with_context(|| format!("reading {}", identity.path.display()))?;
-    let source: Arc<dyn PdfSource> = Arc::new(OwnedBytesSource::new(bytes));
-    open_from_source(identity, source, password)
+    open_from_source(identity, read_source(identity)?, password)
 }
 
 /// Load a document's bytes for a one-shot command, without parsing them.

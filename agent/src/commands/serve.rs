@@ -184,6 +184,7 @@ pub(crate) fn call_method(
         return Ok(Reply::json(serde_json::json!({
             "pong": true,
             "cache_open": cache.len(),
+            "cache_opens": cache.opens(),
             "schema": crate::schema::SCHEMA_ID,
         })));
     }
