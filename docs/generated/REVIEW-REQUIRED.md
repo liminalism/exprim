@@ -55,7 +55,7 @@ What should not be trusted without re-checking: records the build flagged `stale
 
 `verified` · `@exprim.ocr.winrt-orientation-tolerance/1` · observation · **stale** · [WinRT OCR reads tilted scans but not turned ones; levelling tilt does not help it](CURRENT-STATE.md#winrt-ocr-reads-tilted-scans-but-not-turned-ones-levelling-tilt-does-not-help-it)
 
-**Cause** — `watches "agent/src/orient.rs"` was matched by `b48963c6`, which touched `agent/src/orient.rs`.
+**Cause** — `watches "agent/src/orient.rs"` was matched by `906027ec`, which touched `agent/src/orient.rs`.
 
 ## At risk (15)
 

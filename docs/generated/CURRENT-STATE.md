@@ -223,7 +223,7 @@ At rev 1671fdd, opening a 781 MB PDF with a wrong startxref (rebuilt by full obj
 
 Through the MCP pdf_text path (ocr=always, 300 dpi grey render), one printed book page scanned level and then turned or tilted synthetically, scored as word-sequence similarity to the level page's OCR: tilts of 1, -2, 3 and 8 degrees read at 0.988-0.992, 15 degrees 0.957, 30 degrees 0.923, -40 degrees 0.895 (part of the loss is corners cut off by the same-size canvas). A quarter turn either way returned no words and 180 degrees returned 253 words of noise (similarity 0.003). After connected-component orientation detection and an upright raster, 90/180/270 read at 0.986-0.993. Levelling the tilt before WinRT gained nothing (8 degrees: 0.982 levelled vs 0.988 as scanned; 15: 0.950 vs 0.957), so for winocr only quarter turns are corrected. Detection costs about 10-20 ms on a 2048x3300 raster; the WinRT read itself is about 180 ms.
 
-> **Stale** — `watches "agent/src/orient.rs"` was matched by `b48963c6`, which touched `agent/src/orient.rs`. See [REVIEW-REQUIRED.md](REVIEW-REQUIRED.md#winrt-ocr-reads-tilted-scans-but-not-turned-ones-levelling-tilt-does-not-help-it).
+> **Stale** — `watches "agent/src/orient.rs"` was matched by `906027ec`, which touched `agent/src/orient.rs`. See [REVIEW-REQUIRED.md](REVIEW-REQUIRED.md#winrt-ocr-reads-tilted-scans-but-not-turned-ones-levelling-tilt-does-not-help-it).
 
 ### Where CPU render time goes on dense vectors, tables and text (G0)
 
