@@ -9,6 +9,12 @@ What should not be trusted without re-checking: records the build flagged `stale
 
 ## Stale (9)
 
+### Tint alternate resolution reset the colour-space recursion budget
+
+`verified` · `@exprim.observation.tint-alternate-recursion-budget-reset/1` · observation · **stale** · [Tint alternate resolution reset the colour-space recursion budget](CURRENT-STATE.md#tint-alternate-resolution-reset-the-colour-space-recursion-budget)
+
+**Cause** — `watches "src/content/interpret.rs"` was matched by `030cc142`, which touched `src/content/interpret.rs`.
+
 ### Peak memory after the 2026-11-20 fixes, same fixtures and method as the audit
 
 `verified` · `@exprim.memory.peak-after-20261120/1` · observation · **stale** · [Peak memory after the 2026-11-20 fixes, same fixtures and method as the audit](CURRENT-STATE.md#peak-memory-after-the-2026-11-20-fixes-same-fixtures-and-method-as-the-audit)
@@ -50,12 +56,6 @@ What should not be trusted without re-checking: records the build flagged `stale
 `verified` · `@exprim.jp2.buffer-pool-20261127/2` · observation · **stale** · [Byte-capped JP2 plane pooling cuts colour scan decode time 22-34% and grayscale up to 50%](CURRENT-STATE.md#byte-capped-jp2-plane-pooling-cuts-colour-scan-decode-time-22-34-and-grayscale-up-to-50)
 
 **Cause** — `watches "codecs/jp2lam/src/decode/reconstruct.rs"` was matched by `77e50a19`, which touched `codecs/jp2lam/src/decode/reconstruct.rs`.
-
-### Tint alternate resolution reset the colour-space recursion budget
-
-`verified` · `@exprim.observation.tint-alternate-recursion-budget-reset/1` · observation · **stale** · [Tint alternate resolution reset the colour-space recursion budget](CURRENT-STATE.md#tint-alternate-resolution-reset-the-colour-space-recursion-budget)
-
-**Cause** — `watches "src/content/interpret.rs"` was matched by `89047c71`, which touched `src/content/interpret.rs`.
 
 ### WinRT OCR reads tilted scans but not turned ones; levelling tilt does not help it
 

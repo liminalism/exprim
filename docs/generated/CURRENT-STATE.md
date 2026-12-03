@@ -213,7 +213,7 @@ bytes are in it, checked by searching the binary for each model.
 
 Baseline display compilation overflowed the stack on a circular named spot alternate. Tint-space construction called the top-level image colour resolver for its alternate, which restarted depth accounting; the image resolver could call tint construction again. The paired print regression exercises baseline compilation first and then checks that inspection reports a bounded metadata error.
 
-> **Stale** — `watches "src/content/interpret.rs"` was matched by `89047c71`, which touched `src/content/interpret.rs`. See [REVIEW-REQUIRED.md](REVIEW-REQUIRED.md#tint-alternate-resolution-reset-the-colour-space-recursion-budget).
+> **Stale** — `watches "src/content/interpret.rs"` was matched by `030cc142`, which touched `src/content/interpret.rs`. See [REVIEW-REQUIRED.md](REVIEW-REQUIRED.md#tint-alternate-resolution-reset-the-colour-space-recursion-budget).
 
 ### Xref rebuild over an MmapSource pulled the whole file into the working set (fixed upstream by 72357682)
 
