@@ -6,7 +6,7 @@ use crate::object::{ObjectId, PdfObject};
 use crate::page_ir::{CompiledPage, DeviceSize, Matrix};
 use crate::print_ir::{
     PdfRenderingIntent, PrintDrawKind, PrintInspectionError, PrintRetentionLimits,
-    inspect_document_print, inspect_page_print,
+    capture_page_print, inspect_document_print, inspect_page_print,
 };
 use crate::render_api::{
     AnnotationMode, Background, OutputFormat, OutputResidency, PageTransform, RenderColorPolicy,
@@ -15,6 +15,72 @@ use crate::render_api::{
 use crate::render_cpu::CpuBackend;
 use crate::source::OwnedBytesSource;
 use crate::test_support::{builder::PdfBuilder, page_content_hash};
+
+#[test]
+fn paired_print_capture_addresses_geometry_through_repeated_forms()
+-> Result<(), Box<dyn std::error::Error>> {
+    use crate::content::SemanticOp;
+
+    let mut pdf = PdfBuilder::new();
+    pdf.add_object(1, "<< /Type /Catalog /Pages 2 0 R >>");
+    pdf.add_object(2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    pdf.add_object(3, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << /XObject << /Form 5 0 R >> >> /Contents 4 0 R >>");
+    pdf.add_stream(4, "", b"q 1 0 0 1 5 5 cm /Form Do Q 0 .5 0 0 k 0 0 0 1 K 20 20 10 10 re B q 1 0 0 1 45 45 cm /Form Do Q");
+    pdf.add_stream(
+        5,
+        "/Type /XObject /Subtype /Form /BBox [0 0 10 10]",
+        b".25 0 0 0 k 0 0 8 8 re f",
+    );
+    pdf.finish_classic_xref("/Root 1 0 R");
+    let doc = DocumentSnapshot::open(
+        Arc::new(OwnedBytesSource::new(pdf.into_bytes())),
+        DocumentLimits::default(),
+    )?;
+    let page = PageIndex(0);
+    let ordinary = PageCompiler::new().compile_semantic(&doc, page, &mut ParseContext::new())?;
+    let paired = capture_page_print(
+        &doc,
+        page,
+        &mut ParseContext::new(),
+        &PrintRetentionLimits::default(),
+    )?;
+    assert_eq!(ordinary, paired.semantic);
+    assert!(paired.semantic.ops.len() > 3);
+    let authored: Vec<_> = paired
+        .semantic
+        .ops
+        .iter()
+        .enumerate()
+        .filter_map(|(index, op)| {
+            matches!(op, SemanticOp::Fill { .. } | SemanticOp::FillStroke { .. }).then_some(index)
+        })
+        .collect();
+    assert_eq!(authored.len(), 3);
+    let draws = paired.retained.draws();
+    assert_eq!(draws.len(), 3);
+    for ((draw, op_index), expected_ink) in draws.iter().zip(authored).zip([
+        [0.25, 0.0, 0.0, 0.0],
+        [0.0, 0.5, 0.0, 0.0],
+        [0.25, 0.0, 0.0, 0.0],
+    ]) {
+        assert_eq!(draw.operation().page_index(), Some(op_index));
+        assert_eq!(draw.operation().pattern_index(), None);
+        let paint = draw
+            .fill
+            .and_then(|id| paired.retained.paint(id))
+            .ok_or("missing fill")?;
+        assert_eq!(paint.components.as_ref(), &expected_ink);
+    }
+    assert_eq!(draws[0].stream_object, draws[2].stream_object);
+    assert_ne!(draws[0].operation(), draws[2].operation());
+    assert_eq!(draws[0].stream_object, Some(ObjectId::new(5, 0)));
+    let stroke = draws[1]
+        .stroke
+        .and_then(|id| paired.retained.paint(id))
+        .ok_or("missing stroke")?;
+    assert_eq!(stroke.components.as_ref(), &[0.0, 0.0, 0.0, 1.0]);
+    Ok(())
+}
 
 #[test]
 fn print_capture_preserves_rendering_across_fixture_corpus()
@@ -192,6 +258,24 @@ fn print_capture_retains_patterns_in_separate_cells_with_shared_limits()
     };
     assert_eq!(*step, [10.0, 10.0]);
     assert_eq!(cell.len(), 2);
+    let cell_semantic = &captured
+        .tilings
+        .first()
+        .ok_or("missing semantic tiling")?
+        .cell;
+    let cell_fills: Vec<_> = cell_semantic
+        .ops
+        .iter()
+        .enumerate()
+        .filter_map(|(index, op)| {
+            matches!(op, crate::content::SemanticOp::Fill { .. }).then_some(index)
+        })
+        .collect();
+    assert_eq!(cell_fills.len(), 2);
+    for (draw, index) in cell.iter().zip(cell_fills) {
+        assert_eq!(draw.operation().page_index(), None);
+        assert_eq!(draw.operation().pattern_index(), Some(index));
+    }
     assert_eq!(
         cell[0].origin,
         crate::page_ir::PaintOrigin::TilingPatternCell

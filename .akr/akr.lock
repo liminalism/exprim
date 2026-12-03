@@ -5,7 +5,7 @@ build {
     tool "akr 0.8.2"
     grammar "0.1"
     vocabulary "0.3"
-    source_graph "sha256:daa4a2a5549c0439059d46897d9acb7efed74d5a38f4295e957d027a1ed878a1"
+    source_graph "sha256:b909534fbe7675ce0b3ed2c37a14b6677662768a64e01f462da8e16f849e6ff4"
 }
 
 source ".akr/project.akr" {
@@ -44,8 +44,8 @@ source ".akr/records/exprim/questions.akr" {
 }
 
 source ".akr/records/exprim/work.akr" {
-    hash "sha256:3d148bfcc1704a58b941b9c4066acb373187794aeffedf5a454d731d15d06948"
-    records 24
+    hash "sha256:6ccf113e0f7f7f287e941a3d74029a34f3c88fcfafd6fce635a0f9e15cb2345d"
+    records 25
 }
 
 resolution @exprim.jbig2.ffi-facade/1 {
@@ -452,6 +452,16 @@ seal @exprim.papercut.ran-akr-explain-plan-after-reading-agents-md/1 {
 seal @exprim.papercut.running-cargo-clippy-all-targets-in-agent-on/1 {
     state verified
     hash "sha256:7cce876055d3ec94c87e46c98e0a6fc586f387f93e5a417218ddba13d1faa916"
+}
+
+seal @exprim.print.paired-geometry-capture/1 {
+    state superseded
+    hash "sha256:d561a4d04745e6b7cfd076d81a355c133731aecf6e163e6e620164f4d8b8a0b2"
+}
+
+seal @exprim.print.paired-geometry-capture/2 {
+    state completed
+    hash "sha256:53f0086a62d486e0e4dbe087c1a76c5f1b3c03990daaac0b008d1ff8ec3ff43f"
 }
 
 seal @exprim.print.retain-semantic-colour/1 {

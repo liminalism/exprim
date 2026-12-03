@@ -596,7 +596,7 @@ record exprim.memory.strip-rendering/1 : work {
 
 record exprim.print.paired-geometry-capture/1 : work {
     title "Expose paired authored print and semantic geometry"
-    state proposed
+    state superseded
     scope [
         path "src/content/interpret.rs",
         path "src/content/print_tests.rs",
@@ -606,9 +606,30 @@ record exprim.print.paired-geometry-capture/1 : work {
         Expose the opted-in print sidecar and display semantic page from the same interpretation with explicit draw-to-geometry references. Keep page and tiling cell operation scopes distinct and preserve render parity.
         """
     trace [
-        "Both representations already exit the same print interpreter. A checked scope-local reference at emission lets the compositor select authored geometry without relying on the draw ordinal."
+        "Both representations already exit the same print interpreter. A checked scope-local reference at emission lets the compositor select authored geometry without relying on the draw ordinal.",
+        "Paired capture now identifies fills and strokes across repeated Forms and tiling cells. Ten capture tests passed, including unchanged display pixels and retained memory limits."
     ]
     after [ @exprim.print.retain-semantic-colour/3 ]
+    author "dk"
+}
+
+record exprim.print.paired-geometry-capture/2 : work {
+    title "Expose paired authored print and semantic geometry"
+    state completed
+    scope [
+        path "src/content/interpret.rs",
+        path "src/content/print_tests.rs",
+        path "src/print_ir.rs"
+    ]
+    intent """
+        Expose the opted-in print sidecar and display semantic page from the same interpretation with explicit draw-to-geometry references. Keep page and tiling cell operation scopes distinct and preserve render parity.
+        """
+    trace [
+        "Both representations already exit the same print interpreter. A checked scope-local reference at emission lets the compositor select authored geometry without relying on the draw ordinal.",
+        "Paired capture now identifies fills and strokes across repeated Forms and tiling cells. Ten capture tests passed, including unchanged display pixels and retained memory limits."
+    ]
+    after [ @exprim.print.retain-semantic-colour/3 ]
+    supersedes [ @exprim.print.paired-geometry-capture/1 ]
     author "dk"
 }
 

@@ -2413,8 +2413,24 @@ impl<'a> Interpreter<'a> {
         } else {
             self.trace_stream
         };
+        let pattern_scope = self
+            .trace_stack
+            .iter()
+            .any(|frame| matches!(frame.kind, TraceFrameKind::TilingPattern));
+        let operation = match crate::print_ir::PrintOperationRef::new(pattern_scope, self.ops.len())
+        {
+            Ok(operation) => operation,
+            Err(error) => {
+                if let Some(print) = &mut self.print_record {
+                    print.error = Some(error);
+                }
+                return;
+            }
+        };
         if let Some(print) = &mut self.print_record {
-            print.error = print.draw(draw, (stream, origin), source, geometry).err();
+            print.error = print
+                .draw(draw, (stream, origin), operation, source, geometry)
+                .err();
         }
     }
 

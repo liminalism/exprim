@@ -937,6 +937,43 @@ impl ImagePrintMetadata {
     }
 }
 
+/// Compact operation reference for one retained print draw.
+///
+/// The high bit selects the owning tiling cell's local operation array; the
+/// remaining bits are an index into that array. Without the bit the index
+/// addresses the top-level semantic page's operations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PrintOperationRef(u32);
+
+impl PrintOperationRef {
+    /// Set when the index addresses a tiling cell's local operation array.
+    const PATTERN_SCOPE_BIT: u32 = 1 << 31;
+    const INDEX_MASK: u32 = !Self::PATTERN_SCOPE_BIT;
+
+    pub(crate) fn new(pattern_scope: bool, index: usize) -> Result<Self, PrintInspectionError> {
+        let index = u32::try_from(index)
+            .map_err(|_| PrintInspectionError::Limit("operation references"))?;
+        if index > Self::INDEX_MASK {
+            return Err(PrintInspectionError::Limit("operation references"));
+        }
+        Ok(Self(if pattern_scope {
+            index | Self::PATTERN_SCOPE_BIT
+        } else {
+            index
+        }))
+    }
+
+    /// Index into the top-level semantic page's operation array.
+    pub fn page_index(self) -> Option<usize> {
+        (self.0 & Self::PATTERN_SCOPE_BIT == 0).then(|| (self.0 & Self::INDEX_MASK) as usize)
+    }
+
+    /// Index into the owning tiling cell's local operation array.
+    pub fn pattern_index(self) -> Option<usize> {
+        (self.0 & Self::PATTERN_SCOPE_BIT != 0).then(|| (self.0 & Self::INDEX_MASK) as usize)
+    }
+}
+
 /// Retained print facts for one draw in painter order.
 #[derive(Debug, Clone)]
 pub struct PrintDraw {
@@ -969,6 +1006,14 @@ pub struct PrintDraw {
     pub resource_object: Option<ObjectId>,
     /// Original definition of a standalone shading, where available.
     pub shading: Option<ShadingPrintId>,
+    operation: PrintOperationRef,
+}
+
+impl PrintDraw {
+    /// Semantic operation associated with this draw.
+    pub fn operation(&self) -> PrintOperationRef {
+        self.operation
+    }
 }
 
 /// Page print metadata, draws and their shared tables.
@@ -1086,6 +1131,35 @@ impl RetainedPagePrint {
     }
 }
 
+/// Paired semantic page and retained print report from one inspection pass.
+#[derive(Debug)]
+pub struct PrintPageCapture {
+    /// Display semantic page produced by the same interpretation pass.
+    pub semantic: crate::content::SemanticPage,
+    /// Retained print facts for the page.
+    pub retained: RetainedPagePrint,
+}
+
+/// Capture both the display semantic page and retained print report for one
+/// PDF page. The display compilation path is unchanged; this is the print
+/// sidecar paired with the semantic page from the same pass.
+pub fn capture_page_print(
+    document: &DocumentSnapshot,
+    page: PageIndex,
+    ctx: &mut ParseContext,
+    limits: &PrintRetentionLimits,
+) -> Result<PrintPageCapture, PrintInspectionError> {
+    let metadata = inspect_page_print_metadata(document, page, ctx)?;
+    let (semantic, recorder) = crate::content::PageCompiler::new().compile_print_sidecar(
+        document,
+        page,
+        ctx,
+        limits.clone(),
+    )?;
+    let retained = recorder.finish(document, ctx, metadata)?;
+    Ok(PrintPageCapture { semantic, retained })
+}
+
 /// Inspect the drawn content of one PDF page using the same interpreter as
 /// display compilation. All retained data is owned by the returned sidecar.
 pub fn inspect_page_print(
@@ -1094,14 +1168,7 @@ pub fn inspect_page_print(
     ctx: &mut ParseContext,
     limits: &PrintRetentionLimits,
 ) -> Result<RetainedPagePrint, PrintInspectionError> {
-    let metadata = inspect_page_print_metadata(document, page, ctx)?;
-    let (_, recorder) = crate::content::PageCompiler::new().compile_print_sidecar(
-        document,
-        page,
-        ctx,
-        limits.clone(),
-    )?;
-    recorder.finish(document, ctx, metadata)
+    capture_page_print(document, page, ctx, limits).map(|capture| capture.retained)
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1463,6 +1530,7 @@ impl PrintRecorder {
         &mut self,
         (kind, fill, stroke): (PrintDrawKind, bool, bool),
         (stream, origin): (Option<ObjectId>, crate::page_ir::PaintOrigin),
+        operation: PrintOperationRef,
         source: DrawResource,
         geometry: DrawGeometry,
     ) -> Result<(), PrintInspectionError> {
@@ -1520,6 +1588,7 @@ impl PrintRecorder {
             image,
             resource_object: source.object,
             shading,
+            operation,
         });
         self.draw_count += 1;
         Ok(())
