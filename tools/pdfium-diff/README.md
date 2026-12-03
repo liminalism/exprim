@@ -46,7 +46,16 @@ cargo run --release --features all-renderers -- \
 # Any subset is valid:
 cargo run --release --features renderer-hayro,renderer-mupdf -- \
   render file.pdf --pages 0,2-4 --reference hayro,mupdf --out renderer-diff-out
+
+# Use MuPDF as an independent colour comparison.
+cargo run --release --features renderer-mupdf -- \
+  render file.pdf --pages 0 --reference mupdf --de00 --out renderer-diff-out
 ```
+
+The optional `--de00` report compares equal-sized pages in display sRGB and
+includes mean, p95, p99, maximum with pixel coordinates, and the fraction
+above 2 ΔE00. Use MuPDF for independent colour comparisons and PDFium for
+renderer compatibility checks.
 
 The tool records dimensions rather than resizing a renderer to agree with
 another. Contact sheets white-pad smaller rasters at the same pixel scale.

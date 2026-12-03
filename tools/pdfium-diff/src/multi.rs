@@ -33,6 +33,7 @@ struct Options {
     out: Option<PathBuf>,
     dump: bool,
     attribution: bool,
+    de00: bool,
     timing_sample: Option<usize>,
     positional: Vec<PathBuf>,
 }
@@ -101,6 +102,10 @@ fn parse_options(command: &str, args: &[String]) -> Result<Options, String> {
             }
             "--attribution" => {
                 result.attribution = true;
+                i += 1;
+            }
+            "--de00" if command == "render" => {
+                result.de00 = true;
                 i += 1;
             }
             "--timing-sample" | "--samples" => {
@@ -236,9 +241,50 @@ fn targeted(options: Options, renderers: &[ProcessRenderer]) -> Result<(), Strin
         }
     }
     for (page, renders) in groups {
+        if options.de00 {
+            report_de00(page, &renders)?;
+        }
         let path = out.join(format!("{}-p{page}-comparison.png", safe_stem(pdf)));
         write_contact_sheet(&path, &renders)?;
         println!("{}", path.display());
+    }
+    Ok(())
+}
+
+fn report_de00(page: u32, renders: &[(String, RenderedPage)]) -> Result<(), String> {
+    let Some(((_, baseline), references)) = renders.split_first() else {
+        return Ok(());
+    };
+    let (width, height, ours) = decode_rgba(&baseline.png)?;
+    for (name, reference) in references {
+        let (ref_width, ref_height, mut pixels) = decode_rgba(&reference.png)?;
+        if (width, height) != (ref_width, ref_height) {
+            println!(
+                "{name} page {page} ΔE00 unavailable: {width}x{height} vs {ref_width}x{ref_height}"
+            );
+            continue;
+        }
+        for pixel in pixels.chunks_exact_mut(4) {
+            pixel.swap(0, 2);
+        }
+        let stats = color_core::raster::compare_rgba_bgra(
+            &ours,
+            &pixels,
+            width as usize,
+            height as usize,
+            2.0,
+        )
+        .map_err(|err| format!("{name} page {page}: {err}"))?;
+        println!(
+            "{name} page {page} ΔE00 mean {:.6} p95 {:.6} p99 {:.6} max {:.6} at ({}, {}) fraction above 2 {:.6}",
+            stats.mean,
+            stats.p95,
+            stats.p99,
+            stats.maximum,
+            stats.position.0,
+            stats.position.1,
+            stats.fraction_above,
+        );
     }
     Ok(())
 }

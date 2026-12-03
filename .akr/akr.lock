@@ -5,7 +5,7 @@ build {
     tool "akr 0.8.2"
     grammar "0.1"
     vocabulary "0.3"
-    source_graph "sha256:a55a6bb4129b8f3556cf3b92c6f178e41c350e271dfb955d28aab78d40436043"
+    source_graph "sha256:c5cdd3f2d842cc37c77e58535fc1c29f4f0cfc64f17fd48c84b39cb0011462e3"
 }
 
 source ".akr/project.akr" {
@@ -44,8 +44,8 @@ source ".akr/records/exprim/questions.akr" {
 }
 
 source ".akr/records/exprim/work.akr" {
-    hash "sha256:6c2f384a5c9719b6d83a96b8d26f7c80608c70478c5cf63e7431e6969e44be4b"
-    records 21
+    hash "sha256:872f6da7c303e708a63fd6d957fac458754dc4f68373ce627bcba4fd3814ed00"
+    records 22
 }
 
 resolution @exprim.jbig2.ffi-facade/1 {
@@ -497,6 +497,16 @@ seal @exprim.work.compile-without-reading-image-bytes/1 {
 seal @exprim.work.flat-control-flow-review/1 {
     state completed
     hash "sha256:73367da2a20f1233fe924bdb63e49afee8bbd41b679e4104e6c0e922cf200b8c"
+}
+
+seal @exprim.work.perceptual-pdfium-diff/1 {
+    state superseded
+    hash "sha256:0f76f7b24c9eacb97691e252f3e62f1c4cbe6aed0e7791cfd9f10a4c33be1aa7"
+}
+
+seal @exprim.work.perceptual-pdfium-diff/2 {
+    state completed
+    hash "sha256:49723e8cf31c4ccc875802c0f195ad92455f2ff63b894fd4273e9163de4c5d74"
 }
 
 seal @exprim.work.recover-truncated-catalog/1 {

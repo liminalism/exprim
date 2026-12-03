@@ -2123,6 +2123,16 @@ fn write_profile_row(
                 reference.width,
                 reference.height,
             );
+            let perceptual = color_core::raster::compare_rgba_bgra(
+                &host.pixels, &reference.bgra, reference.width as usize, reference.height as usize, 2.0,
+            );
+            if let Ok(stats) = perceptual {
+                let _ = write!(
+                    json,
+                    ",\"pdfium_de00_mean\":{},\"pdfium_de00_p95\":{},\"pdfium_de00_p99\":{},\"pdfium_de00_max\":{},\"pdfium_de00_max_xy\":[{},{}],\"pdfium_de00_fraction_above_2\":{}",
+                    stats.mean, stats.p95, stats.p99, stats.maximum, stats.position.0, stats.position.1, stats.fraction_above
+                );
+            }
             let _ = write!(
                 json,
                 ",\"pdfium_mean_abs\":{},\"pdfium_gross_frac\":{},\"pdfium_ours_ink\":{},\"pdfium_ref_ink\":{},\"pdfium_ours_continuous_ink\":{},\"pdfium_ref_continuous_ink\":{},\"pdfium_ink_delta\":{},\"pdfium_continuous_ink_delta\":{},\"pdfium_severity\":{}",

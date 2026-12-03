@@ -834,7 +834,7 @@ record exprim.work.flat-control-flow-review/1 : work {
 
 record exprim.work.perceptual-pdfium-diff/1 : work {
     title "Measure perceptual deltas in the PDFium comparison tool"
-    state proposed
+    state superseded
     scope [ path "tools/pdfium-diff/**" ]
     intent """
         Use the shared colour metric for aligned renderer outputs to distinguish perceptual differences from exact byte differences, while retaining the tool's existing raw comparison decisions.
@@ -848,6 +848,30 @@ record exprim.work.perceptual-pdfium-diff/1 : work {
             command "cargo test --manifest-path tools/pdfium-diff/Cargo.toml --locked"
         }
     }
+    author "dk"
+}
+
+record exprim.work.perceptual-pdfium-diff/2 : work {
+    title "Measure perceptual deltas in the PDFium comparison tool"
+    state completed
+    scope [ path "tools/pdfium-diff/**" ]
+    intent """
+        Use the shared colour metric for aligned renderer outputs to distinguish perceptual differences from exact byte differences, while retaining the tool's existing raw comparison decisions.
+        """
+    trace [
+        "Report perceptual differences using the shared reference metric while preserving the existing raw mismatch decision so historical comparison thresholds still apply."
+    ]
+    acceptance {
+        check diff-tool {
+            statement """
+                The PDFium comparison tool, including the perceptual result path, compiles and its tests pass.
+                """
+            method command
+            command "cargo test --manifest-path tools/pdfium-diff/Cargo.toml --locked"
+            passed_at git:89047c71dd7f91964ce5e666d8ce182564df93fc
+        }
+    }
+    supersedes [ @exprim.work.perceptual-pdfium-diff/1 ]
     author "dk"
 }
 
