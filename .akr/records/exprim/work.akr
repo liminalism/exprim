@@ -154,7 +154,7 @@ record exprim.mcp.furniture-outline/1 : work {
 
 record exprim.mcp.print-preflight/1 : work {
     title "Expose static print preflight to PDF agents"
-    state proposed
+    state superseded
     scope [ path "agent/**" ]
     intent """
         Expose the external print pipeline's declarative preflight through Exprim's MCP server. Reuse the bounded document cache and return actual PDF object, page and physical box provenance.
@@ -168,6 +168,30 @@ record exprim.mcp.print-preflight/1 : work {
             command "cargo test --manifest-path agent/Cargo.toml --locked --test mcp_protocol"
         }
     }
+    author "dk"
+}
+
+record exprim.mcp.print-preflight/2 : work {
+    title "Expose static print preflight to PDF agents"
+    state completed
+    scope [ path "agent/**" ]
+    intent """
+        Expose the external print pipeline's declarative preflight through Exprim's MCP server. Reuse the bounded document cache and return actual PDF object, page and physical box provenance.
+        """
+    trace [
+        "Reuse Exprim document access and request limits so MCP can serve the same stable finding schema as the print CLI."
+    ]
+    acceptance {
+        check mcp-protocol {
+            statement """
+                The MCP tool advertises its schema and a structured request reports stable PDF provenance.
+                """
+            method command
+            command "cargo test --manifest-path agent/Cargo.toml --locked --test mcp_protocol"
+            passed_at git:0fd1b30a0bc9f228c192560b4c4636c7db91a1cf
+        }
+    }
+    supersedes [ @exprim.mcp.print-preflight/1 ]
     author "dk"
 }
 

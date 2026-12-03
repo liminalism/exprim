@@ -419,6 +419,30 @@ pub(crate) fn call_method(
                 text,
             ))
         }
+        "pdf_print_preflight" => {
+            if pages.is_some() {
+                bail!("Print preflight requires the whole document");
+            }
+            let profile_toml =
+                param_str(params, "profile_toml").unwrap_or(print_pdf::DIGITAL_RGB_PROFILE);
+            let profile = print_pdf::PreflightProfile::from_toml(profile_toml)?;
+            let mut limits = print_pdf::InspectLimits {
+                cancellation: Some(crate::deadline::flag()),
+                ..print_pdf::InspectLimits::default()
+            };
+            if bounds.scan_pages > 0 {
+                limits.max_pages = limits.max_pages.min(bounds.scan_pages);
+            }
+            if bounds.max_items > 0 {
+                limits.max_findings = limits.max_findings.min(bounds.max_items as usize);
+            }
+            let report = print_pdf::preflight_document(snapshot, &profile, &limits)?;
+            let result = serde_json::to_value(&report)?;
+            if bounds.exceeds_bytes(serde_json::to_vec(&result)?.len()) {
+                bail!("Print preflight report exceeds max-bytes");
+            }
+            Ok(Reply::json(result))
+        }
         "pdf_images" => {
             let page = param_u32(params, "page").unwrap_or(1);
             let mode = match param_str(params, "mode").unwrap_or("inventory") {
@@ -720,6 +744,7 @@ pub(crate) fn is_method(name: &str) -> bool {
             | "pdf_tables"
             | "pdf_annotations"
             | "pdf_check"
+            | "pdf_print_preflight"
             | "pdf_images"
             | "pdf_content"
             | "pdf_layout"

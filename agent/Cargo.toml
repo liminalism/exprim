@@ -30,6 +30,7 @@ jpeg-encoder = { version = "=0.7.1", features = ["simd"] }
 base64 = "0.22"
 regex = "1"
 exprim = { path = "..", features = ["print"] }
+print-pdf = { path = "../../color-print-project/print-pdf" }
 # Connected components for finding how a scan's text sits before OCR; the same
 # path exprim links, so one copy of the codec is built.
 jbig2enc-rust = { path = "../codecs/jbig2enc-rust", default-features = false, features = ["symboldict"] }

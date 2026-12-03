@@ -183,6 +183,13 @@ fn validate_arguments(name: &str, arguments: &Value) -> std::result::Result<bool
     if object.get("path").and_then(Value::as_str).is_none() {
         return Err((-32602, "arguments.path must be a string".to_owned()));
     }
+    if name == "pdf_print_preflight"
+        && object
+            .get("profile_toml")
+            .is_some_and(|value| !value.is_string())
+    {
+        return Err((-32602, "arguments.profile_toml must be a string".to_owned()));
+    }
     if name == "pdf_search" && object.get("query").and_then(Value::as_str).is_none() {
         return Err((-32602, "arguments.query must be a string".to_owned()));
     }
@@ -374,6 +381,21 @@ fn tools() -> Vec<Value> {
                     "path": path_schema(),
                     "pages": pages_schema("Pages to check. Default: all."),
                     "min_dpi": { "type": "integer", "minimum": 1, "default": 100, "description": "Report images below this resolution on the page." },
+                    "password": password_schema(),
+                    "response_format": response_format_schema()
+                }),
+                &["path"]
+            ),
+            "annotations": read_only
+        }),
+        json!({
+            "name": "pdf_print_preflight",
+            "title": "Check a PDF for print production",
+            "description": "Check physical bleed and trim geometry, font embedding, effective image resolution, authored colour, overprint and predicted press shifts. Findings identify the PDF object, page and box. The default profile permits RGB for digital printing. Supply profile_toml to select different requirements.",
+            "inputSchema": object_schema(
+                json!({
+                    "path": path_schema(),
+                    "profile_toml": { "type": "string", "maxLength": 65536, "description": "Version 1 TOML print preflight profile." },
                     "password": password_schema(),
                     "response_format": response_format_schema()
                 }),

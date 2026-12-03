@@ -101,6 +101,7 @@ fn initialize_and_list_tools() {
             "pdf_tables",
             "pdf_annotations",
             "pdf_check",
+            "pdf_print_preflight",
             "pdf_images",
             "pdf_content"
         ]
@@ -122,6 +123,31 @@ fn initialize_and_list_tools() {
         responses[0]["result"]["instructions"]
             .as_str()
             .is_some_and(|instructions| instructions.contains("akr papercut"))
+    );
+}
+
+#[test]
+fn print_preflight_reports_catalog_provenance() {
+    let request = json!({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {
+            "name": "pdf_print_preflight",
+            "arguments": {
+                "path": fixture(),
+                "profile_toml": "schema_version = 1\nname = 'mcp fixture'\n[document]\nrequire_output_intent = true",
+                "response_format": "json"
+            }
+        }
+    });
+    let responses = run_mcp(&[request]);
+    let report = &responses[0]["result"]["structuredContent"];
+    assert_eq!(report["schema_version"], 1);
+    assert_eq!(report["findings"][0]["code"], "PF-DOC-001");
+    assert_eq!(report["findings"][0]["page"], 0);
+    assert!(
+        report["findings"][0]["obj_ref"]["number"]
+            .as_u64()
+            .is_some_and(|number| number > 0)
     );
 }
 
