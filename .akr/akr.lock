@@ -5,7 +5,7 @@ build {
     tool "akr 0.8.2"
     grammar "0.1"
     vocabulary "0.3"
-    source_graph "sha256:389439824875dd1c064f6871ba45385ee02ad921c5cc066aeefadcde24b2dd0e"
+    source_graph "sha256:daa4a2a5549c0439059d46897d9acb7efed74d5a38f4295e957d027a1ed878a1"
 }
 
 source ".akr/project.akr" {
@@ -44,8 +44,8 @@ source ".akr/records/exprim/questions.akr" {
 }
 
 source ".akr/records/exprim/work.akr" {
-    hash "sha256:fd436c1befd33b91242b0cdeb3f9f88176fd055a4ed54a32cc36acf8105acedb"
-    records 23
+    hash "sha256:3d148bfcc1704a58b941b9c4066acb373187794aeffedf5a454d731d15d06948"
+    records 24
 }
 
 resolution @exprim.jbig2.ffi-facade/1 {
