@@ -338,6 +338,8 @@ pub(crate) struct Interpreter<'a> {
     /// `None` when the next emission is synthesized (outside any operator).
     /// Saved across nested runs and cleared when each `run` returns.
     trace_current: Option<TraceCurrent>,
+    print_record: Option<Box<crate::print_ir::PrintRecorder>>,
+    print_fonts: Option<HashMap<FontId, bool>>,
 
     // --- interpreter state ---
     gs: GraphicsState,
@@ -498,7 +500,7 @@ impl<'a> Interpreter<'a> {
             type3_shape_only: self.type3_shape_only,
             type3_d_width: self.type3_d_width.take(),
         };
-        self.gs_stack.push(self.gs.clone());
+        self.save_graphics_frame();
         self.emit(SemanticOp::Save);
         self.gs_stack_floor = self.gs_stack.len();
         self.mc_stack_floor = self.mc_stack.len();
@@ -514,7 +516,7 @@ impl<'a> Interpreter<'a> {
     fn leave_nested_stream(&mut self, frame: NestedStreamFrame, end_group: bool) {
         // Close unbalanced saves while still inside the group's op scope.
         while self.gs_stack.len() > self.gs_stack_floor {
-            if let Some(gs) = self.gs_stack.pop() {
+            if let Some(gs) = self.pop_graphics_frame() {
                 self.gs = gs;
                 self.emit(SemanticOp::Restore);
             }
@@ -523,7 +525,7 @@ impl<'a> Interpreter<'a> {
             self.emit(SemanticOp::EndGroup);
         }
         self.gs_stack_floor = frame.graphics_floor;
-        if let Some(gs) = self.gs_stack.pop() {
+        if let Some(gs) = self.pop_graphics_frame() {
             self.gs = gs;
             self.emit(SemanticOp::Restore);
         }
@@ -626,6 +628,8 @@ impl<'a> Interpreter<'a> {
             trace_extra: None,
             trace_seq: 0,
             trace_current: None,
+            print_record: None,
+            print_fonts: None,
             gs: GraphicsState::default(),
             gs_stack: Vec::new(),
             gs_stack_floor: 0,
@@ -871,8 +875,9 @@ impl<'a> Interpreter<'a> {
             // --- graphics state ---
             b"q" | b"Q" | b"cm" | b"w" | b"J" | b"j" | b"M" => self.op_general_state(op),
             b"d" => self.op_dash(),
-            // Rendering intent and flatness carry no semantic geometry.
-            b"ri" | b"i" => {}
+            b"ri" => self.record_rendering_intent(),
+            // Flatness carries no semantic geometry.
+            b"i" => {}
             b"gs" => self.op_ext_gstate()?,
 
             // --- color ---
@@ -953,12 +958,12 @@ impl<'a> Interpreter<'a> {
     fn op_general_state(&mut self, op: &[u8]) {
         match op {
             b"q" => {
-                self.gs_stack.push(self.gs.clone());
+                self.save_graphics_frame();
                 self.emit(SemanticOp::Save);
             }
             b"Q" => {
                 if self.gs_stack.len() > self.gs_stack_floor
-                    && let Some(prev) = self.gs_stack.pop()
+                    && let Some(prev) = self.pop_graphics_frame()
                 {
                     self.gs = prev;
                     self.emit(SemanticOp::Restore);
@@ -1198,17 +1203,20 @@ impl<'a> Interpreter<'a> {
 
     fn set_device_gray(&mut self, stroke: bool) {
         let v = self.last_num().unwrap_or(0.0);
+        self.record_print_paint(stroke, Some(b"DeviceGray"), Some(&[v]), None);
         let color = SemColor::DeviceGray(v);
         self.set_color_and_space(stroke, ColorSpace::DeviceGray, color);
     }
 
     fn set_device_rgb(&mut self, stroke: bool) {
         let [r, g, b] = self.nums().unwrap_or([0.0; 3]);
+        self.record_print_paint(stroke, Some(b"DeviceRGB"), Some(&[r, g, b]), None);
         self.set_color_and_space(stroke, ColorSpace::DeviceRgb, SemColor::DeviceRgb(r, g, b));
     }
 
     fn set_device_cmyk(&mut self, stroke: bool) {
         let [c, m, y, k] = self.nums().unwrap_or([0.0; 4]);
+        self.record_print_paint(stroke, Some(b"DeviceCMYK"), Some(&[c, m, y, k]), None);
         // A resource `/DefaultCMYK` press profile substitutes for the device
         // space (§8.6.5.6): PDFium runs the `k`/`K` operands through it via
         // LittleCMS instead of its frozen table. Convert once, here, so the
@@ -1256,6 +1264,13 @@ impl<'a> Interpreter<'a> {
             return;
         };
         let space = self.resolve_color_space(&name);
+        let declared = match space {
+            ColorSpace::DeviceGray => b"DeviceGray".as_slice(),
+            ColorSpace::DeviceRgb => b"DeviceRGB".as_slice(),
+            ColorSpace::DeviceCmyk => b"DeviceCMYK".as_slice(),
+            _ => &name,
+        };
+        self.record_print_paint(stroke, Some(declared), None, None);
         // Separation/DeviceN start at 1.0 in every component — full colorant,
         // i.e. black-ish, not white (ISO 32000-1 §8.6.8). `eval_tint` applies
         // that default for an empty operand list.
@@ -1387,13 +1402,20 @@ impl<'a> Interpreter<'a> {
         let PdfObject::Array(items) = &*obj else {
             return None;
         };
-        self.build_tint_space_from_array(items)
+        self.build_tint_space_from_array(items, 0)
     }
 
     /// Build a [`TintSpace`] from a resolved `[/Separation …]` / `[/DeviceN …]`
     /// array (shared by the resource-named fill path and the image-colorspace
     /// path).
-    fn build_tint_space_from_array(&mut self, items: &[PdfObject]) -> Option<Arc<TintSpace>> {
+    fn build_tint_space_from_array(
+        &mut self,
+        items: &[PdfObject],
+        depth: u32,
+    ) -> Option<Arc<TintSpace>> {
+        if depth > self.limits.max_colorspace_depth {
+            return None;
+        }
         let head = items.first().and_then(PdfObject::as_name)?;
         let kind = self.names.resolve(head).to_vec();
 
@@ -1429,7 +1451,7 @@ impl<'a> Interpreter<'a> {
 
         let alt_arity = items
             .get(2)
-            .and_then(|alt| self.resolve_image_colorspace(alt))
+            .and_then(|alt| self.resolve_image_colorspace_depth(alt, depth.checked_add(1)?))
             .map(|cs| cs.components())
             .unwrap_or(1);
         // A CIE alternate (Lab/CalRGB/CalGray): the transform outputs land in
@@ -1744,12 +1766,11 @@ impl<'a> Interpreter<'a> {
             .rev()
             .find_map(Operand::as_name)
             .map(|b| self.intern(b));
-        if !matches!(space, ColorSpace::Pattern(_))
-            && let Some(name) = pattern_name
-        {
+        if let Some(name) = pattern_name {
             let color = self
                 .resolve_pattern(name, &nums)
                 .unwrap_or(SemColor::Pattern { name, under: None });
+            self.record_print_paint(stroke, None, Some(&nums), Some(name));
             if self.record_trace {
                 self.trace_extra = self.trace_pattern_frame(&color);
             }
@@ -1762,6 +1783,7 @@ impl<'a> Interpreter<'a> {
             }
             return;
         }
+        self.record_print_paint(stroke, None, Some(&nums), None);
         let color = match &space {
             ColorSpace::DeviceGray => SemColor::DeviceGray(nums.first().copied().unwrap_or(0.0)),
             ColorSpace::DeviceRgb => {
@@ -1819,28 +1841,7 @@ impl<'a> Interpreter<'a> {
                     }
                 }
             }
-            ColorSpace::Pattern(_) => {
-                let name = self
-                    .operands
-                    .iter()
-                    .rev()
-                    .find_map(Operand::as_name)
-                    .map(|b| self.intern(b));
-                // The numeric operands preceding the pattern name are the
-                // underlying color for an uncolored (PaintType 2) pattern.
-                match name {
-                    Some(name) => {
-                        let color = self
-                            .resolve_pattern(name, &nums)
-                            .unwrap_or(SemColor::Pattern { name, under: None });
-                        if self.record_trace {
-                            self.trace_extra = self.trace_pattern_frame(&color);
-                        }
-                        color
-                    }
-                    None => SemColor::DeviceGray(0.0),
-                }
-            }
+            ColorSpace::Pattern(_) => SemColor::DeviceGray(0.0),
         };
         if stroke {
             self.gs.stroke_color = color.clone();
@@ -2028,12 +2029,411 @@ impl<'a> Interpreter<'a> {
         }
     }
 
+    pub(crate) fn set_record_print(
+        &mut self,
+        segments: Vec<ContentSegment>,
+        limits: crate::print_ir::PrintRetentionLimits,
+    ) {
+        self.set_record_trace(segments);
+        self.print_record = Some(Box::new(crate::print_ir::PrintRecorder::new(limits)));
+        self.record_print_paint(false, Some(b"DeviceGray"), Some(&[0.0]), None);
+        self.record_print_paint(true, Some(b"DeviceGray"), Some(&[0.0]), None);
+    }
+
+    pub(crate) fn take_print(&mut self) -> Option<Box<crate::print_ir::PrintRecorder>> {
+        self.print_record.take()
+    }
+
+    fn save_graphics_frame(&mut self) {
+        self.gs_stack.push(self.gs.clone());
+        if let Some(print) = &mut self.print_record {
+            print.stack.push(print.frame.clone());
+        }
+    }
+
+    fn pop_graphics_frame(&mut self) -> Option<GraphicsState> {
+        let state = self.gs_stack.pop()?;
+        if let Some(print) = &mut self.print_record
+            && let Some(frame) = print.stack.pop()
+        {
+            print.frame = frame;
+        }
+        Some(state)
+    }
+
+    fn record_print_paint(
+        &mut self,
+        stroke: bool,
+        name: Option<&[u8]>,
+        components: Option<&[f64]>,
+        pattern: Option<NameId>,
+    ) {
+        if self.type3_shape_only {
+            return;
+        }
+        let resources = if self.print_record.is_some() {
+            self.print_color_resources()
+        } else {
+            return;
+        };
+        let Some(print) = &mut self.print_record else {
+            return;
+        };
+        if print.error.is_some() {
+            return;
+        }
+        let pattern = pattern.map(|name| {
+            (
+                self.names.resolve(name),
+                print.pattern_id(self.resources.as_ref(), name),
+            )
+        });
+        let result = (|| {
+            let space = if let Some(id) = name
+                .is_none()
+                .then(|| print.space_for_paint(stroke))
+                .flatten()
+            {
+                id
+            } else {
+                let name = self.names.intern(name.unwrap_or(b"DeviceGray"));
+                print.space(
+                    self.snapshot,
+                    self.ctx,
+                    resources,
+                    (
+                        &PdfObject::Name(name),
+                        Some(crate::print_ir::SpaceKey::Named(name)),
+                    ),
+                    self.limits.max_colorspace_depth,
+                )?
+            };
+            match components {
+                Some(values) => print.set_paint(stroke, space, values, pattern),
+                None => {
+                    let values = print.initial_components(space, self.snapshot, self.ctx)?;
+                    print.set_paint(stroke, space, &values, pattern)
+                }
+            }
+        })();
+        print.error = result.err();
+    }
+
+    fn record_rendering_intent(&mut self) {
+        let Some(print) = &mut self.print_record else {
+            return;
+        };
+        if let Some(name) = self.operands.last().and_then(Operand::as_name) {
+            print.frame.state.rendering_intent = self.names.resolve(self.names.intern(name)).into();
+            print.frame.state.intent_source = None;
+        }
+    }
+
+    fn record_print_ext_gstate(&mut self, dict: &Dictionary, object: Option<ObjectId>) {
+        if self.print_record.is_none() {
+            return;
+        }
+        let mut get = |key| {
+            let value = crate::print_ir::entry(self.snapshot, dict, key)?;
+            self.resolve_obj(value)
+        };
+        let op = get(b"OP").and_then(|value| match &*value {
+            PdfObject::Boolean(v) => Some(*v),
+            _ => None,
+        });
+        let fill = get(b"op").and_then(|value| match &*value {
+            PdfObject::Boolean(v) => Some(*v),
+            _ => None,
+        });
+        let mode = get(b"OPM")
+            .and_then(|v| v.as_int())
+            .filter(|v| matches!(v, 0 | 1));
+        let intent = get(b"RI").and_then(|v| v.as_name());
+        if let Some(print) = &mut self.print_record {
+            if let Some(stroke) = op {
+                print.frame.state.stroke_overprint = stroke;
+            }
+            // ISO 32000-1 Table 58: /OP supplies the fill value only if /op is absent.
+            if let Some(fill) = fill.or(op) {
+                print.frame.state.fill_overprint = fill;
+            }
+            if let Some(mode) = mode {
+                print.frame.state.overprint_mode = mode as u8;
+            }
+            if op.is_some() || fill.is_some() || mode.is_some() {
+                print.frame.state.overprint_source = object;
+            }
+            if let Some(intent) = intent {
+                print.frame.state.rendering_intent = self.names.resolve(intent).into();
+                print.frame.state.intent_source = object;
+            }
+        }
+    }
+
+    fn record_print_group(&mut self, dict: &Dictionary, object: Option<ObjectId>) {
+        let resources = if self.print_record.is_some() {
+            self.print_color_resources()
+        } else {
+            return;
+        };
+        if let Some(print) = &mut self.print_record
+            && print.error.is_none()
+            && let Some(value) = crate::print_ir::entry(self.snapshot, dict, b"Group")
+        {
+            print.error = print
+                .enter_group(self.snapshot, self.ctx, resources, value, object)
+                .err();
+        }
+    }
+
+    fn print_resource_space(
+        &mut self,
+        value: &PdfObject,
+        key: Option<crate::print_ir::SpaceKey>,
+    ) -> Option<crate::print_ir::ColorSpaceId> {
+        let resources = self.print_color_resources();
+        let print = self.print_record.as_mut()?;
+        if print.error.is_some() {
+            return None;
+        }
+        let key = match value.as_name() {
+            Some(name) => Some(crate::print_ir::SpaceKey::Named(name)),
+            None => key,
+        };
+        match print.space(
+            self.snapshot,
+            self.ctx,
+            resources,
+            (value, key),
+            self.limits.max_colorspace_depth,
+        ) {
+            Ok(id) => Some(id),
+            Err(error) => {
+                print.error = Some(error);
+                None
+            }
+        }
+    }
+
+    fn print_color_resources(&self) -> Option<Arc<PdfObject>> {
+        self.resources
+            .as_ref()
+            .filter(|res| {
+                res.as_dict()
+                    .is_some_and(|dict| dict.get(self.names.known.color_space).is_some())
+            })
+            .or(self.page_resources.as_ref())
+            .cloned()
+    }
+
+    fn emit_print_image(
+        &mut self,
+        id: ImageId,
+        dict: Option<&Dictionary>,
+        inline: Option<(Option<&Operand>, Option<&[u8]>)>,
+        original_samples: Option<Arc<[u8]>>,
+    ) {
+        let op = SemanticOp::DrawImage(id);
+        if self.print_record.is_none() {
+            self.emit(op);
+            return;
+        }
+        let image = &self.images[id.0 as usize];
+        let mut metadata = crate::print_ir::ImagePrintMetadata {
+            object: image.object,
+            color_space: None,
+            pixels: [image.width, image.height],
+            bits_per_component: image.bits_per_component,
+            is_mask: image.is_mask,
+            interpolate: image.interpolate,
+            smask_in_data: image.smask_in_data,
+            decode: image.decode.clone(),
+            original_samples,
+            encoded_samples: image
+                .codec
+                .zip(image.codec_data.as_ref())
+                .and_then(|(kind, data)| {
+                    matches!(
+                        kind,
+                        crate::page_ir::ImageCodecKind::Dct | crate::page_ir::ImageCodecKind::Jpx
+                    )
+                    .then(|| crate::print_ir::PrintImageEncoding {
+                        kind,
+                        data: data.clone(),
+                    })
+                }),
+            intent: None,
+            transform: self.gs.ctm,
+        };
+        if !metadata.is_mask {
+            let value = if let Some(dict) = dict {
+                crate::print_ir::entry(self.snapshot, dict, b"ColorSpace").cloned()
+            } else {
+                inline
+                    .and_then(|(space, _)| space)
+                    .map(|operand| self.operand_to_object(operand))
+            };
+            if let Some(value) = value {
+                metadata.color_space = self.print_resource_space(
+                    &value,
+                    metadata.object.map(crate::print_ir::SpaceKey::Image),
+                );
+            }
+        }
+        if let Some(dict) = dict {
+            metadata.intent = crate::print_ir::entry(self.snapshot, dict, b"Intent")
+                .and_then(|value| self.resolve_obj(value))
+                .and_then(|value| value.as_name())
+                .map(|name| self.names.resolve(name).into());
+            metadata.decode = self.read_decode_array(dict);
+        } else {
+            metadata.intent = inline
+                .and_then(|(_, intent)| intent)
+                .map(|name| crate::print_ir::PdfRenderingIntent::from(Arc::<[u8]>::from(name)));
+        }
+        self.emit_with_print_resource(
+            op,
+            crate::print_ir::DrawResource {
+                object: metadata.object,
+                image: Some(metadata),
+                shading: None,
+            },
+        );
+    }
+
+    fn record_print_draw(&mut self, op: &SemanticOp, mut source: crate::print_ir::DrawResource) {
+        use crate::print_ir::PrintDrawKind;
+        let Some(print) = &self.print_record else {
+            return;
+        };
+        if print.error.is_some() {
+            return;
+        }
+        let mut geometry = crate::print_ir::DrawGeometry::default();
+        let draw = match op {
+            SemanticOp::Fill { .. } => (PrintDrawKind::Path, true, false),
+            SemanticOp::Stroke { .. } => (PrintDrawKind::Path, false, true),
+            SemanticOp::FillStroke { .. } => (PrintDrawKind::Path, true, true),
+            SemanticOp::ShowText(id) => {
+                let Some(run) = self.text_runs.get(id.0 as usize).filter(|run| run.visible) else {
+                    return;
+                };
+                let matrix = run.text_matrix.then(self.gs.ctm);
+                let size = (run.font_size.abs() * matrix.c.hypot(matrix.d)) as f32;
+                geometry.font_size = size.is_finite().then_some(size);
+                source.object = self
+                    .fonts
+                    .get(run.font.index())
+                    .and_then(|font| font.object);
+                geometry.font_embedded = self
+                    .print_fonts
+                    .as_ref()
+                    .and_then(|fonts| fonts.get(&run.font))
+                    .copied();
+                match run.render_mode & 3 {
+                    0 => (PrintDrawKind::Text, true, false),
+                    1 => (PrintDrawKind::Text, false, true),
+                    2 => (PrintDrawKind::Text, true, true),
+                    _ => return,
+                }
+            }
+            SemanticOp::DrawImage(id) => (
+                PrintDrawKind::Image,
+                self.images
+                    .get(id.0 as usize)
+                    .is_some_and(|image| image.is_mask),
+                false,
+            ),
+            SemanticOp::PaintShading(_) => (PrintDrawKind::Shading, false, false),
+            _ => return,
+        };
+        if draw.2 {
+            let Matrix { a, b, c, d, .. } = self.gs.ctm;
+            let (x, y) = (a * a + b * b, c * c + d * d);
+            let stretch = ((x + y + (x - y).hypot(2.0 * (a * c + b * d))) * 0.5).sqrt();
+            let width = (self.gs.line_width.abs() * stretch) as f32;
+            geometry.stroke_width = width.is_finite().then_some(width);
+        }
+        let mapped = |rect| self.gs.ctm.transform_rect(rect);
+        geometry.bounds = match op {
+            SemanticOp::Fill { path, .. }
+            | SemanticOp::Stroke { path }
+            | SemanticOp::FillStroke { path, .. } => {
+                self.paths.get(path.0 as usize).and_then(|path| {
+                    path.points
+                        .iter()
+                        .map(|&point| self.gs.ctm.apply(point))
+                        .map(|point| Rect {
+                            x0: point.x,
+                            y0: point.y,
+                            x1: point.x,
+                            y1: point.y,
+                        })
+                        .reduce(Rect::union)
+                })
+            }
+            SemanticOp::DrawImage(_) => Some(mapped(Rect {
+                x0: 0.0,
+                y0: 0.0,
+                x1: 1.0,
+                y1: 1.0,
+            })),
+            SemanticOp::ShowText(id) => self
+                .text_runs
+                .get(id.0 as usize)
+                .and_then(|run| self.marked_run_box(run.font, &run.elements)),
+            SemanticOp::PaintShading(id) => self
+                .shadings
+                .get(id.0 as usize)
+                .and_then(|shading| shading.bbox)
+                .map(|[x0, y0, x1, y1]| {
+                    mapped(Rect {
+                        x0: x0.into(),
+                        y0: y0.into(),
+                        x1: x1.into(),
+                        y1: y1.into(),
+                    })
+                }),
+            _ => None,
+        }
+        .filter(|r| [r.x0, r.y0, r.x1, r.y1].into_iter().all(f64::is_finite));
+        let origin = self
+            .trace_stack
+            .iter()
+            .rev()
+            .find_map(|frame| match frame.kind {
+                TraceFrameKind::TilingPattern => Some(PaintOrigin::TilingPatternCell),
+                _ => frame.kind.paint_origin(),
+            })
+            .unwrap_or_default();
+        let stream = if self.trace_stack.is_empty() {
+            self.trace_current.as_ref().and_then(|current| {
+                segment_span(&self.trace_segments, current.span_start, current.span_end).0
+            })
+        } else {
+            self.trace_stream
+        };
+        if let Some(print) = &mut self.print_record {
+            print.error = print.draw(draw, (stream, origin), source, geometry).err();
+        }
+    }
+
     /// Push a semantic op, recording its [`OpTrace`] when
     /// [`Self::record_trace`] is set. Every `ops` push goes through here so
     /// the trace stays index-aligned with `ops` by construction; with
     /// recording off this is exactly a `Vec::push` plus one predictable
     /// branch.
     fn emit(&mut self, op: SemanticOp) {
+        self.emit_with_print_resource(op, crate::print_ir::DrawResource::default());
+    }
+
+    fn emit_with_print_resource(&mut self, op: SemanticOp, source: crate::print_ir::DrawResource) {
+        if self.print_record.is_some() {
+            self.record_print_draw(&op, source);
+            self.ops.push(op);
+            self.trace_extra = None;
+            return;
+        }
         let op_index = self.ops.len();
         // The one direct push left: this *is* the push path everything else
         // funnels through.
@@ -2326,6 +2726,23 @@ impl<'a> Interpreter<'a> {
             return;
         };
         let font = self.lookup_font(&name);
+        if self.print_record.is_some()
+            && !self
+                .print_fonts
+                .as_ref()
+                .is_some_and(|fonts| fonts.contains_key(&font))
+        {
+            let name = self.names.intern(&name);
+            let reference = self
+                .resource_subdict(self.names.known.font)
+                .and_then(|fonts| fonts.as_dict()?.get(name).cloned());
+            let embedded = reference.as_ref().is_some_and(|font| {
+                crate::doctor::font_dictionary_has_program(self.snapshot, font, self.ctx)
+            });
+            self.print_fonts
+                .get_or_insert_with(HashMap::new)
+                .insert(font, embedded);
+        }
         self.gs.font = Some(font);
         self.gs.font_size = size;
     }
@@ -3680,7 +4097,7 @@ impl<'a> Interpreter<'a> {
             let img = cached.clone();
             let id = ImageId(self.images.len() as u32);
             self.images.push(img);
-            self.emit(SemanticOp::DrawImage(id));
+            self.emit_print_image(id, Some(&stream.dict), None, None);
             return;
         }
         let dict = &stream.dict;
@@ -3761,6 +4178,7 @@ impl<'a> Interpreter<'a> {
         // conversion per sample, not an arity remap) and multi-input DeviceN
         // (needs the n-input tint transform, no 1-D LUT) — are converted to
         // plain RGB8 samples here, once, at compile time.
+        let original_samples = self.print_record.as_ref().and(samples.as_ref()).cloned();
         let (color_space, decode, samples, bpc) = if !is_mask
             && mask.is_none()
             && let Some(s) = &samples
@@ -3769,9 +4187,9 @@ impl<'a> Interpreter<'a> {
                 &cs_raw,
                 s,
                 bpc,
-                width,
-                height,
+                [width, height],
                 decode.as_deref(),
+                0,
             ) {
             (
                 Some(crate::page_ir::ImageColorSpace::Rgb),
@@ -3810,7 +4228,7 @@ impl<'a> Interpreter<'a> {
         }
         let id = ImageId(self.images.len() as u32);
         self.images.push(img);
-        self.emit(SemanticOp::DrawImage(id));
+        self.emit_print_image(id, Some(dict), None, original_samples);
     }
 
     /// Convert 8-bit image samples in a space the sampler cannot express to
@@ -3981,9 +4399,9 @@ impl<'a> Interpreter<'a> {
         cs_obj: &PdfObject,
         samples: &Arc<[u8]>,
         bpc: u8,
-        width: u32,
-        height: u32,
+        [width, height]: [u32; 2],
         decode: Option<&[[f32; 2]]>,
+        depth: u32,
     ) -> Option<Arc<[u8]>> {
         const MAX_PIXELS: usize = 64 * 1024 * 1024;
         if bpc != 8 {
@@ -4003,7 +4421,7 @@ impl<'a> Interpreter<'a> {
             // usual case stays a pass-through.
             b"ICCBased" => self.convert_iccbased_samples(items.get(1)?, samples, n_px, decode),
             b"Lab" => self.convert_lab_samples(&items, samples, n_px, decode),
-            b"DeviceN" => self.convert_devicen_samples(&items, samples, n_px, decode),
+            b"DeviceN" => self.convert_devicen_samples(&items, samples, n_px, decode, depth),
             _ => None,
         }
     }
@@ -4156,8 +4574,9 @@ impl<'a> Interpreter<'a> {
         samples: &Arc<[u8]>,
         n_px: usize,
         decode: Option<&[[f32; 2]]>,
+        depth: u32,
     ) -> Option<Arc<[u8]>> {
-        let space = self.build_tint_space_from_array(items)?;
+        let space = self.build_tint_space_from_array(items, depth)?;
         if space.inputs < 2 || space.func.is_none() {
             return None; // 1-input takes the TintLut path; no func → arity approx
         }
@@ -4315,16 +4734,22 @@ impl<'a> Interpreter<'a> {
                 // sampler then does a plain index→RGB fetch.
                 let entries = hival.saturating_add(1);
                 let palette: Arc<[u8]> = Arc::from(lookup.clone());
-                if let Some(rgb) =
-                    self.convert_special_image_samples(&base_obj, &palette, 8, entries, 1, None)
-                {
+                let child_depth = depth.checked_add(1)?;
+                if let Some(rgb) = self.convert_special_image_samples(
+                    &base_obj,
+                    &palette,
+                    8,
+                    [entries, 1],
+                    None,
+                    child_depth,
+                ) {
                     return Some(Cs::Indexed {
                         base: Box::new(Cs::Rgb),
                         hival,
                         lookup: rgb,
                     });
                 }
-                let base = self.resolve_image_colorspace_depth(&base_obj, depth + 1)?;
+                let base = self.resolve_image_colorspace_depth(&base_obj, child_depth)?;
                 Some(Cs::Indexed {
                     base: Box::new(base),
                     hival,
@@ -4338,7 +4763,7 @@ impl<'a> Interpreter<'a> {
             // near-black — the dominant residual over-ink class). Falls back to
             // the arity approximation only if the transform will not build.
             b"Separation" => self
-                .build_tint_image_lut(items)
+                .build_tint_image_lut(items, depth)
                 .map(|rgb| Cs::TintLut { rgb })
                 .or(Some(Cs::Gray)),
             b"DeviceN" => {
@@ -4350,7 +4775,7 @@ impl<'a> Interpreter<'a> {
                     })
                     .unwrap_or(1);
                 if names_len == 1
-                    && let Some(rgb) = self.build_tint_image_lut(items)
+                    && let Some(rgb) = self.build_tint_image_lut(items, depth)
                 {
                     return Some(Cs::TintLut { rgb });
                 }
@@ -4359,7 +4784,7 @@ impl<'a> Interpreter<'a> {
                 // table. The arity approximation would read one tint as
                 // DeviceGray and drop the other entirely.
                 if names_len == 2
-                    && let Some(rgb) = self.build_tint_image_lut2(items)
+                    && let Some(rgb) = self.build_tint_image_lut2(items, depth)
                 {
                     return Some(Cs::TintLut2 { rgb });
                 }
@@ -4381,8 +4806,8 @@ impl<'a> Interpreter<'a> {
     /// `pdf_color` conversions the fill path uses. `None` for a multi-input
     /// space (no 1-D LUT) or a transform that will not build — the caller then
     /// keeps the arity approximation.
-    fn build_tint_image_lut(&mut self, items: &[PdfObject]) -> Option<Arc<[u8]>> {
-        let space = self.build_tint_space_from_array(items)?;
+    fn build_tint_image_lut(&mut self, items: &[PdfObject], depth: u32) -> Option<Arc<[u8]>> {
+        let space = self.build_tint_space_from_array(items, depth)?;
         if space.inputs != 1 {
             return None;
         }
@@ -4423,8 +4848,8 @@ impl<'a> Interpreter<'a> {
     /// 65 536 evaluations of the tint function is the cost, paid once per image
     /// space; three inputs would be 16.7 M evaluations and a 48 MiB table, which
     /// is why this stops at two.
-    fn build_tint_image_lut2(&mut self, items: &[PdfObject]) -> Option<Arc<[u8]>> {
-        let space = self.build_tint_space_from_array(items)?;
+    fn build_tint_image_lut2(&mut self, items: &[PdfObject], depth: u32) -> Option<Arc<[u8]>> {
+        let space = self.build_tint_space_from_array(items, depth)?;
         if space.inputs != 2 || space.func.is_none() {
             return None;
         }
@@ -4724,6 +5149,7 @@ impl<'a> Interpreter<'a> {
         self.operands.clear();
 
         let frame = self.enter_nested_stream(form_res, matrix);
+        self.record_print_group(&stream.dict, obj_id);
         // 3. Clip to /BBox (in form space, i.e. after the Matrix concat).
         if let Some([x0, y0, x1, y1]) = bbox {
             let path = rect_path(x0, y0, x1 - x0, y1 - y0);
@@ -4791,7 +5217,7 @@ impl<'a> Interpreter<'a> {
         // Balance any un-restored `q` the page content left behind so the
         // annotations (and lowering's state stack) start clean; likewise any
         // dangling marked-content (OC) suppression.
-        while self.gs_stack.pop().is_some() {
+        while self.pop_graphics_frame().is_some() {
             self.emit(SemanticOp::Restore);
         }
         self.mc_stack.clear();
@@ -4844,12 +5270,17 @@ impl<'a> Interpreter<'a> {
         // Fresh per-annotation state (PDFium renders each annotation through
         // its own CPDF_RenderContext layer, not the page's ending state).
         self.gs = GraphicsState::default();
+        if let Some(print) = &mut self.print_record {
+            print.frame = Default::default();
+            self.record_print_paint(false, Some(b"DeviceGray"), Some(&[0.0]), None);
+            self.record_print_paint(true, Some(b"DeviceGray"), Some(&[0.0]), None);
+        }
         self.text = TextObjectState::Outside;
         self.path = PathBuilder::default();
         self.pending_clip = None;
         self.operands.clear();
 
-        self.gs_stack.push(self.gs.clone());
+        self.save_graphics_frame();
         self.emit(SemanticOp::Save);
         if fit != Matrix::IDENTITY {
             self.gs.ctm = fit.then(self.gs.ctm);
@@ -4857,7 +5288,7 @@ impl<'a> Interpreter<'a> {
         }
         let result =
             self.invoke_form_with_origin(stream_id, &stream, PaintOrigin::AnnotationAppearance);
-        if let Some(prev) = self.gs_stack.pop() {
+        if let Some(prev) = self.pop_graphics_frame() {
             self.gs = prev;
             self.emit(SemanticOp::Restore);
         }
@@ -5037,6 +5468,7 @@ impl<'a> Interpreter<'a> {
         let mut is_mask = false;
         let mut filters = Vec::new();
         let mut interpolate = false;
+        let mut intent = None;
         let mut cs: Option<Operand> = None;
         let mut decode: Option<Vec<[f32; 2]>> = None;
         // Inline images cannot reference a stream, so `/Mask` here is only ever
@@ -5053,6 +5485,7 @@ impl<'a> Interpreter<'a> {
                 b"IM" | b"ImageMask" => is_mask = matches!(value, Operand::Bool(true)),
                 b"F" | b"Filter" => filters = collect_filters(value),
                 b"I" | b"Interpolate" => interpolate = matches!(value, Operand::Bool(true)),
+                b"Intent" => intent = value.as_name(),
                 b"CS" | b"ColorSpace" => cs = Some(value.clone()),
                 b"D" | b"Decode" => {
                     if let Operand::Array(a) = value {
@@ -5114,7 +5547,12 @@ impl<'a> Interpreter<'a> {
         };
         let id = ImageId(self.images.len() as u32);
         self.images.push(img);
-        self.emit(SemanticOp::DrawImage(id));
+        let original_samples = self
+            .print_record
+            .as_ref()
+            .and(self.images[id.index()].samples.as_ref())
+            .cloned();
+        self.emit_print_image(id, None, Some((cs.as_ref(), intent)), original_samples);
     }
 
     /// Map an inline image's `/CS` (abbreviation or named resource) to a color
@@ -5279,6 +5717,7 @@ impl<'a> Interpreter<'a> {
                 self.uses_overprint = true;
             }
         }
+        self.record_print_ext_gstate(dict, entry.as_reference());
         if let Some(blend) = dict.get(self.intern(b"BM")) {
             // /BM may be a single name or an array (first recognized wins).
             let name = match blend {
@@ -5415,6 +5854,7 @@ impl<'a> Interpreter<'a> {
 
         self.emit(SemanticOp::BeginSoftMask { kind, transfer });
         let frame = self.enter_nested_stream(form_res, matrix);
+        self.record_print_group(&stream.dict, group_id);
         if let Some([x0, y0, x1, y1]) = bbox {
             let path = rect_path(x0, y0, x1 - x0, y1 - y0);
             let pid = self.intern_path(path);
@@ -5487,7 +5927,21 @@ impl<'a> Interpreter<'a> {
                 object: Some(object),
             });
         }
-        self.emit(SemanticOp::PaintShading(id));
+        let mut source = crate::print_ir::DrawResource::default();
+        if self.print_record.is_some() {
+            source.object = object;
+            let color_space = obj
+                .as_dict()
+                .and_then(|dict| crate::print_ir::entry(self.snapshot, dict, b"ColorSpace"))
+                .and_then(|value| {
+                    self.print_resource_space(value, object.map(crate::print_ir::SpaceKey::Shading))
+                });
+            source.shading = Some(crate::print_ir::PrintShading {
+                color_space,
+                definition: obj,
+            });
+        }
+        self.emit_with_print_resource(SemanticOp::PaintShading(id), source);
         Ok(())
     }
 
@@ -5598,7 +6052,8 @@ impl<'a> Interpreter<'a> {
         match pattern_type {
             2 => {
                 // Shading pattern: resolve its `/Shading` dictionary/stream.
-                let shading = self.resolve_obj(&dict.get(self.intern(b"Shading"))?.clone())?;
+                let source = dict.get(self.intern(b"Shading"))?;
+                let shading = self.resolve_obj(source)?;
                 let kind = self.build_shading(&shading);
                 if matches!(kind, SemShadingKind::Unsupported { .. }) {
                     return None;
@@ -5606,6 +6061,34 @@ impl<'a> Interpreter<'a> {
                 let bbox = self.shading_bbox(&shading);
                 let id = ShadingId(self.shadings.len() as u32);
                 self.shadings.push(SemShading { object, kind, bbox });
+                if self.print_record.is_some() {
+                    let shading_object = source.as_reference();
+                    let color_space = shading
+                        .as_dict()
+                        .and_then(|dict| crate::print_ir::entry(self.snapshot, dict, b"ColorSpace"))
+                        .and_then(|value| {
+                            self.print_resource_space(
+                                value,
+                                shading_object.map(crate::print_ir::SpaceKey::Shading),
+                            )
+                        });
+                    self.record_print_pattern(
+                        name,
+                        object,
+                        matrix,
+                        crate::print_ir::PrintPatternKind::Shading {
+                            object: shading_object,
+                            color_space,
+                            definition: shading,
+                            graphics_state: crate::print_ir::entry(
+                                self.snapshot,
+                                &dict,
+                                b"ExtGState",
+                            )
+                            .cloned(),
+                        },
+                    );
+                }
                 Some(SemColor::ShadingPattern {
                     shading: id,
                     matrix,
@@ -5616,12 +6099,47 @@ impl<'a> Interpreter<'a> {
                 let PdfObject::Stream(stream) = &*obj else {
                     return None;
                 };
-                let tiling = self.compile_tiling(object, &stream.clone(), &dict, under)?;
+                let (tiling, draws) = self.compile_tiling(object, stream, &dict, under)?;
+                if self.print_record.is_some() {
+                    self.record_print_pattern(
+                        name,
+                        object,
+                        matrix,
+                        crate::print_ir::PrintPatternKind::Tiling {
+                            bounds: tiling.bbox,
+                            step: [tiling.x_step, tiling.y_step],
+                            uncolored: tiling.uncolored,
+                            draws,
+                        },
+                    );
+                }
                 let id = TilingId(self.tilings.len() as u32);
                 self.tilings.push(tiling);
                 Some(SemColor::TilingPattern { tiling: id, matrix })
             }
             _ => None,
+        }
+    }
+
+    fn record_print_pattern(
+        &mut self,
+        name: NameId,
+        object: Option<ObjectId>,
+        transform: Matrix,
+        kind: crate::print_ir::PrintPatternKind,
+    ) {
+        if let Some(print) = &mut self.print_record
+            && print.error.is_none()
+        {
+            let pattern = crate::print_ir::PrintPattern {
+                name: self.names.resolve(name),
+                object,
+                transform,
+                kind,
+            };
+            print.error = print
+                .retain_pattern(self.resources.clone(), name, pattern)
+                .err();
         }
     }
 
@@ -5785,7 +6303,7 @@ impl<'a> Interpreter<'a> {
         let head = items.first().and_then(PdfObject::as_name)?;
         match self.names.resolve(head).as_ref() {
             b"Separation" | b"DeviceN" => self
-                .build_tint_space_from_array(&items)
+                .build_tint_space_from_array(&items, 0)
                 .map(ShadingCs::Tint),
             b"Lab" | b"CalRGB" | b"CalGray" => {
                 self.cie_space_from_items(&items).map(ShadingCs::Cie)
@@ -5995,7 +6513,11 @@ impl<'a> Interpreter<'a> {
     /// `Identity` on a malformed program). `depth` bounds Type 3 nesting so a
     /// cyclic `/Functions` reference cannot recurse without limit
     /// (malformed-resource guard).
-    fn build_function(&mut self, obj: &PdfObject, depth: u32) -> Option<crate::function::Function> {
+    pub(super) fn build_function(
+        &mut self,
+        obj: &PdfObject,
+        depth: u32,
+    ) -> Option<crate::function::Function> {
         if depth > self.limits.max_function_depth {
             return None;
         }
@@ -6177,7 +6699,7 @@ impl<'a> Interpreter<'a> {
         stream: &PdfStream,
         dict: &Dictionary,
         under: &[f64],
-    ) -> Option<SemTiling> {
+    ) -> Option<(SemTiling, Vec<crate::print_ir::PrintDraw>)> {
         if self.invoke_depth >= self.limits.max_invoke_depth {
             return None;
         }
@@ -6207,10 +6729,27 @@ impl<'a> Interpreter<'a> {
         // `/Resources` omits, exactly as a form does.
         sub.page_resources = self.page_resources.clone();
         sub.invoke_depth = self.invoke_depth + 1;
+        let capture = self.print_record.take().map(|mut print| {
+            let frame = print.enter_cell();
+            sub.print_record = Some(print);
+            sub.record_trace = true;
+            sub.trace_enter(TraceFrameKind::TilingPattern, object);
+            sub.record_print_paint(false, Some(b"DeviceGray"), Some(&[0.0]), None);
+            sub.record_print_paint(true, Some(b"DeviceGray"), Some(&[0.0]), None);
+            frame
+        });
         sub.ops
             .push(SemanticOp::BeginPaintOrigin(PaintOrigin::TilingPatternCell));
         let result = sub.run(&content);
         sub.ops.push(SemanticOp::EndPaintOrigin);
+        let draws = if let Some(frame) = capture {
+            let mut recorder = sub.take_print()?;
+            let draws = recorder.leave_cell(frame);
+            self.print_record = Some(recorder);
+            draws
+        } else {
+            Vec::new()
+        };
         if result.is_err() {
             return None;
         }
@@ -6223,15 +6762,18 @@ impl<'a> Interpreter<'a> {
             },
             rotate: 0,
         });
-        Some(SemTiling {
-            object,
-            uncolored,
-            under_color,
-            bbox,
-            x_step,
-            y_step,
-            cell: Arc::new(cell),
-        })
+        Some((
+            SemTiling {
+                object,
+                uncolored,
+                under_color,
+                bbox,
+                x_step,
+                y_step,
+                cell: Arc::new(cell),
+            },
+            draws,
+        ))
     }
 
     // --- resource resolution ----------------------------------------------

@@ -333,13 +333,21 @@ fn font_program_in_file(snapshot: &DocumentSnapshot, object: Option<ObjectId>) -
         return false;
     };
     let mut ctx = ParseContext::new();
-    let Some(dict_obj) = resolve_dict_obj(snapshot, &PdfObject::Reference(id), &mut ctx) else {
+    font_dictionary_has_program(snapshot, &PdfObject::Reference(id), &mut ctx)
+}
+
+pub(crate) fn font_dictionary_has_program(
+    snapshot: &DocumentSnapshot,
+    value: &PdfObject,
+    ctx: &mut ParseContext,
+) -> bool {
+    let Some(dict_obj) = resolve_dict_obj(snapshot, value, ctx) else {
         return false;
     };
     let Some(dict) = dict_obj.as_dict() else {
         return false;
     };
-    if descriptor_has_font_file(snapshot, dict, &mut ctx) {
+    if descriptor_has_font_file(snapshot, dict, ctx) {
         return true;
     }
     // Type 0: the program lives on the descendant CIDFont.
@@ -352,7 +360,7 @@ fn font_program_in_file(snapshot: &DocumentSnapshot, object: Option<ObjectId>) -
     };
     let first = match descendants {
         PdfObject::Array(items) => items.first().cloned(),
-        other => resolve_obj(snapshot, other, &mut ctx).and_then(|arr| match arr.as_ref() {
+        other => resolve_obj(snapshot, other, ctx).and_then(|arr| match arr.as_ref() {
             PdfObject::Array(items) => items.first().cloned(),
             _ => None,
         }),
@@ -360,13 +368,13 @@ fn font_program_in_file(snapshot: &DocumentSnapshot, object: Option<ObjectId>) -
     let Some(child) = first else {
         return false;
     };
-    let Some(child_obj) = resolve_dict_obj(snapshot, &child, &mut ctx) else {
+    let Some(child_obj) = resolve_dict_obj(snapshot, &child, ctx) else {
         return false;
     };
     let Some(child_dict) = child_obj.as_dict() else {
         return false;
     };
-    descriptor_has_font_file(snapshot, child_dict, &mut ctx)
+    descriptor_has_font_file(snapshot, child_dict, ctx)
 }
 
 fn descriptor_has_font_file(

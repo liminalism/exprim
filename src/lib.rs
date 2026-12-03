@@ -211,3 +211,4 @@ pub use reader::*;
 #[cfg(feature = "print")]
 #[cfg_attr(docsrs, doc(cfg(feature = "print")))]
 pub mod print;
+pub mod print_ir;

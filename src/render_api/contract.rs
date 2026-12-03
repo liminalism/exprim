@@ -83,11 +83,10 @@
 //! convention, shared by the CPU and future GPU backends, deterministic and
 //! profile-free.
 //!
-//! Separation/DeviceN evaluate their tint transform into an alternate device
-//! space and convert through this same policy. The remaining non-device spaces
-//! (ICC/Lab/CalRGB) are approximated by component arity (documented deferral)
-//! — never a per-backend choice. A real ICC path would be a separate,
-//! explicitly-selected policy.
+//! Display interpretation resolves Separation/DeviceN through their tint
+//! transforms, handles supported ICC and CIE conversions, and falls back to
+//! arity for unsupported profiles. [`crate::print_ir`] exposes authored
+//! print colour and overprint state for inspection.
 
 use crate::render_api::OutputFormat;
 

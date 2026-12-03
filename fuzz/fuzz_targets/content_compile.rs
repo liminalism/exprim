@@ -6,10 +6,11 @@
 
 use std::sync::Arc;
 
-use libfuzzer_sys::fuzz_target;
 use exprim::content::PageCompiler;
 use exprim::document::{DocumentLimits, DocumentSnapshot, PageIndex, ParseContext};
+use exprim::print_ir::{PrintRetentionLimits, inspect_page_print};
 use exprim::source::{OwnedBytesSource, PdfSource};
+use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|data: &[u8]| {
     let source: Arc<dyn PdfSource> = Arc::new(OwnedBytesSource::new(data.to_vec()));
@@ -29,4 +30,12 @@ fuzz_target!(|data: &[u8]| {
     }
     let mut ctx = ParseContext::new();
     let _ = PageCompiler::new().compile(&snapshot, PageIndex(0), &mut ctx);
+    let limits = PrintRetentionLimits {
+        max_draws: 4096,
+        max_states: 1024,
+        max_paints: 4096,
+        max_icc_bytes: 1 << 20,
+        ..PrintRetentionLimits::default()
+    };
+    let _ = inspect_page_print(&snapshot, PageIndex(0), &mut ParseContext::new(), &limits);
 });

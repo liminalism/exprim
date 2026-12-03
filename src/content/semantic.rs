@@ -3,10 +3,11 @@
 //! A `SemanticPage` holds **validated, resource-resolved PDF-level
 //! operations**, but deliberately *retains high-level PDF concepts* rather
 //! than flattening them: the graphics-state stack is still explicit
-//! (`Save`/`Restore`/`Concat`), colors keep their PDF color-space identity
-//! instead of being resolved to device RGBA, and geometry stays in its
+//! (`Save`/`Restore`/`Concat`), paints carry the interpreter's display
+//! colour, and geometry stays in its
 //! natural user/text space (the CTM context is carried by the surrounding
 //! `Concat` scope, not baked into points).
+//! Authored print colour is available through [`crate::print_ir`].
 //!
 //! Turning this into the fully-explicit, interned, backend-neutral
 //! [`crate::page_ir::CompiledPage`] — flattening transforms, resolving paints,
@@ -64,11 +65,9 @@ handle!(
     TilingId
 );
 
-/// A color with its PDF color-space identity retained. Device colors keep
-/// their components; parameterized spaces (ICC, Separation, CalRGB, Lab,
-/// Indexed, DeviceN) are recorded symbolically by resource name with their
-/// raw tint components — conversion to a device space is a Phase 3/6 concern
-/// so the semantic layer never bakes in a rendering intent.
+/// A paint for display lowering. The interpreter already converts supported
+/// parameterized spaces to a device colour. Inspect the authored values
+/// separately through [`crate::print_ir`].
 #[derive(Debug, Clone, PartialEq)]
 pub enum SemColor {
     DeviceGray(f64),
@@ -445,8 +444,8 @@ pub struct SemanticPage {
     pub fonts: Arc<[SemFont]>,
     pub shadings: Arc<[SemShading]>,
     pub tilings: Arc<[SemTiling]>,
-    /// The page referenced an `/ICCBased` colour space (feature flag only;
-    /// rendering keeps the arity approximation).
+    /// The page referenced an `/ICCBased` colour space. Supported profiles
+    /// can be applied during display interpretation or image sampling.
     pub uses_icc_color: bool,
     /// An ExtGState turned overprint on (`/OP` or `/op` true).
     pub uses_overprint: bool,

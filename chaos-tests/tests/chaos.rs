@@ -17,6 +17,7 @@ use std::sync::Arc;
 use exprim::content::PageCompiler;
 use exprim::document::{DocumentLimits, DocumentSnapshot, PageIndex, ParseContext};
 use exprim::page_ir::{DeviceSize, Matrix};
+use exprim::print_ir::{PrintRetentionLimits, inspect_document_print, inspect_page_print};
 use exprim::render_api::{
     AnnotationMode, Background, OutputFormat, OutputResidency, PageTransform, RenderLimits,
     RenderQuality, RenderRequest,
@@ -54,6 +55,20 @@ fn pipeline(bytes: &[u8], backend: &CpuBackend) {
         return;
     }
     let compiler = PageCompiler::new();
+    let print_limits = PrintRetentionLimits {
+        max_draws: 4096,
+        max_states: 1024,
+        max_paints: 4096,
+        max_icc_bytes: 1 << 20,
+        ..PrintRetentionLimits::default()
+    };
+    let _ = inspect_document_print(&snapshot, &mut ParseContext::new(), &print_limits);
+    let _ = inspect_page_print(
+        &snapshot,
+        PageIndex(0),
+        &mut ParseContext::new(),
+        &print_limits,
+    );
     let mut text_ctx = ParseContext::new();
     if let Ok(semantic) = compiler.compile_semantic(&snapshot, PageIndex(0), &mut text_ctx) {
         let _ = exprim::text::TextPage::build(&semantic, &exprim::text::TextPageOptions::default());

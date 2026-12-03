@@ -376,6 +376,18 @@ record exprim.observation.mcp-vision-costs/1 : observation {
     author "dk"
 }
 
+record exprim.observation.tint-alternate-recursion-budget-reset/1 : observation {
+    title "Tint alternate resolution reset the colour-space recursion budget"
+    state verified
+    statement """
+        Baseline display compilation overflowed the stack on a circular named spot alternate. Tint-space construction called the top-level image colour resolver for its alternate, which restarted depth accounting; the image resolver could call tint construction again. The paired print regression exercises baseline compilation first and then checks that inspection reports a bounded metadata error.
+        """
+    observed_at git:3657aaa799dc454e80cff7712664a278f6d5887f
+    method command
+    watches [ "src/content/interpret.rs" ]
+    author "dk"
+}
+
 record exprim.observation.xref-rebuild-touches-whole-mmap/1 : observation {
     title "Xref rebuild over an MmapSource pulls the whole file into the process working set"
     state superseded

@@ -13,6 +13,18 @@ record exprim.evidence.covered-text-false-positive-sweep-20261201/1 : evidence {
     author "dk"
 }
 
+record exprim.evidence.furniture-outline-measures/1 : evidence {
+    title "Furniture and inferred outline: cost and quality on real documents"
+    state verified
+    result pass
+    method observation
+    observed_at git:5f683be7434a741477808a04cbbafdcb297e95d5
+    summary """
+        Measured through the MCP tool path on a debug-fast build (release profile, no LTO), multi-threaded. First furniture=omit call on 300 to 800 page documents: 24 to 36 ms for the 48-page sample; cached calls 1 to 2 ms. First pdf_inspect that infers an outline: 147 ms (392 pages), 167 ms (356), 252 ms (632), 576 ms (792 pages, scanned type specimen); cached 5 to 22 ms. Quality: on a 164-page standard with bookmarks the inferred outline covered 30 of 41 bookmarked pages with 134 entries (it adds a third level); on two novels with bookmarks 19 of 23 and 36 of 47 bookmarked pages, entries one for one by title and page for most; on a scanned physics problem book with OCR text 12 of 68 (OCR text layers carry no font names and unreliable sizes). Furniture across 80 test files: 5 files flagged only for boilerplate repeated on every page (a phone number footer, a print date header); no running line of body prose removed after a lowercase-start guard was added.
+        """
+    author "dk"
+}
+
 record exprim.evidence.mcp-ocr-turned-tilted-scans-20261201/1 : evidence {
     title "MCP pdf_text OCR of a book page scanned turned and tilted, before and after straightening"
     state verified
@@ -21,27 +33,6 @@ record exprim.evidence.mcp-ocr-turned-tilted-scans-20261201/1 : evidence {
     observed_at git:5f683be7434a741477808a04cbbafdcb297e95d5
     summary """
         One printed book page from a public scan, rendered to 200 dpi grey and wrapped as single-image PDFs turned 90/180/270 degrees and tilted -40..30 degrees; pdf_text ocr=always over MCP (WinRT OCR), word similarity to the level page's OCR. Before: 90 and 270 returned 0 words, 180 returned 253 words of noise (0.003); tilts 0.895-0.992. After: 90 0.990, 180 0.986, 270 0.993, 90 plus 3 degrees 0.992, provenance.ocr_frame gives the turns and tilt (e.g. 3.08 for 3); tilts unchanged since WinRT keeps them. Cost: detection +14 ms on a 2048x3300 raster (level page 159 -> 173 ms median); a turned page 213 ms. The synthetic Rust tests detect 1-3 turns and -2..4 degree tilts within 0.2 degrees, and a sideways scan reads >= 10 of 12 test words with its word boxes on the page as scanned.
-        """
-    author "dk"
-}
-
-record exprim.renderer.g1-exact-speedups-ab/1 : evidence {
-    title "Nine-round paired release A/B of the three exact G1 changes"
-    state verified
-    result pass
-    method command
-    observed_at git:44e10bc513f951f0e59f887f73e59939d2975ae3
-    command "tools/render-probe/g0-ab.sh <baseline probe> <new probe> out 9 <id> <pdf> --scenario rerender --repeat 4 --warmup 1"
-    artifact "CHANGELOG.md"
-    summary """
-        Baseline 104f9d8 against c95ec54, release builds, process cycle time, nine
-        order-swapped rounds per case, identical page hashes in every case.
-        Dense map 271 ms to 132 ms (ratio 0.49, 9 of 9 rounds); the same through
-        RenderSession 0.48; clip-heavy page 2,609 ms to 200 ms (0.078); vector
-        tables 0.75; text 0.98 to 1.00; JPEG scan control 0.98; MRC scan control
-        1.02 (inside the 3% line, 2 of 9 rounds faster; re-run on an idle machine).
-        A/B hash gate against the baseline binary: 840 configurations, 0 differ.
-        Workspace tests: 1,228 passed, 0 failed.
         """
     author "dk"
 }
@@ -102,14 +93,59 @@ record exprim.evidence.mcp-vision-layout-looked-at/1 : evidence {
     author "dk"
 }
 
-record exprim.evidence.furniture-outline-measures/1 : evidence {
-    title "Furniture and inferred outline: cost and quality on real documents"
+record exprim.evidence.print-capture-process-footprint/1 : evidence {
+    title "Opt-in print capture time and process peak working set"
     state verified
     result pass
     method observation
-    observed_at git:5f683be7434a741477808a04cbbafdcb297e95d5
+    observed_at git:3657aaa799dc454e80cff7712664a278f6d5887f
     summary """
-        Measured through the MCP tool path on a debug-fast build (release profile, no LTO), multi-threaded. First furniture=omit call on 300 to 800 page documents: 24 to 36 ms for the 48-page sample; cached calls 1 to 2 ms. First pdf_inspect that infers an outline: 147 ms (392 pages), 167 ms (356), 252 ms (632), 576 ms (792 pages, scanned type specimen); cached 5 to 22 ms. Quality: on a 164-page standard with bookmarks the inferred outline covered 30 of 41 bookmarked pages with 134 entries (it adds a third level); on two novels with bookmarks 19 of 23 and 36 of 47 bookmarked pages, entries one for one by title and page for most; on a scanned physics problem book with OCR text 12 of 68 (OCR text layers carry no font names and unreliable sizes). Furniture across 80 test files: 5 files flagged only for boilerplate repeated on every page (a phone number footer, a print date header); no running line of body prose removed after a lowercase-start guard was added.
+        Seven warmed dev-build iterations in separate processes, baseline to print capture. Text 2.132 to 2.568 ms and 10444800 to 10559488 bytes OS peak; image 37.780 to 32.173 ms and 22908928 to 23113728 bytes OS peak; 10000 dense draws 37.788 to 77.534 ms and 12763136 to 15847424 bytes OS peak. Image timing is noisy and is not evidence of improved throughput. Retained table estimates 11020, 1343944 and 1120376 bytes. Measured before adding final font program and stroke width metadata.
+        """
+    author "dk"
+}
+
+record exprim.evidence.print-pattern-and-raster-parity/1 : evidence {
+    title "Advanced print retention fixture parity"
+    state verified
+    result pass
+    method observation
+    observed_at git:3657aaa799dc454e80cff7712664a278f6d5887f
+    summary """
+        Tiling cells and their paints, shading patterns, nested Form transparency and OPM 1 retain authored source data within one aggregate draw limit. Original general-filter raster bytes and tint function values are verified. The retained and ordinary semantic ops compare equal and raster RGBA hashes match over representative xref, incremental, encrypted, text, image, vector, Forms and annotation fixtures.
+        """
+    author "dk"
+}
+
+record exprim.evidence.print-sidecar-footprint/1 : evidence {
+    title "Print sidecar footprint and paired render sample"
+    state verified
+    result pass
+    method observation
+    observed_at git:3657aaa799dc454e80cff7712664a278f6d5887f
+    summary """
+        The 10,000-draw dense vector fixture retained 1,120,360 logical table bytes with reused state and paint IDs. Six sampled pages from public text and image-bearing papers retained 11,004 to 94,668 table bytes and produced equal compiled IR and RGBA hashes with print capture enabled and disabled. This is table payload, excluding interpreter working memory and shared PDF objects. The one-pass latency readings reflect cold versus warmed caches and are not a production timing claim.
+        """
+    author "dk"
+}
+
+record exprim.renderer.g1-exact-speedups-ab/1 : evidence {
+    title "Nine-round paired release A/B of the three exact G1 changes"
+    state verified
+    result pass
+    method command
+    observed_at git:44e10bc513f951f0e59f887f73e59939d2975ae3
+    command "tools/render-probe/g0-ab.sh <baseline probe> <new probe> out 9 <id> <pdf> --scenario rerender --repeat 4 --warmup 1"
+    artifact "CHANGELOG.md"
+    summary """
+        Baseline 104f9d8 against c95ec54, release builds, process cycle time, nine
+        order-swapped rounds per case, identical page hashes in every case.
+        Dense map 271 ms to 132 ms (ratio 0.49, 9 of 9 rounds); the same through
+        RenderSession 0.48; clip-heavy page 2,609 ms to 200 ms (0.078); vector
+        tables 0.75; text 0.98 to 1.00; JPEG scan control 0.98; MRC scan control
+        1.02 (inside the 3% line, 2 of 9 rounds faster; re-run on an idle machine).
+        A/B hash gate against the baseline binary: 840 configurations, 0 differ.
+        Workspace tests: 1,228 passed, 0 failed.
         """
     author "dk"
 }

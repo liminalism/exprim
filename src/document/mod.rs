@@ -839,6 +839,20 @@ impl DocumentSnapshot {
         self.resolver().decode_stream_data(stream, ctx)
     }
 
+    pub(crate) fn decode_stream_data_bounded(
+        &self,
+        stream: &PdfStream,
+        ctx: &mut ParseContext,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, DocumentError> {
+        self.resolver().decode_stream_data_bounded(
+            stream,
+            ctx,
+            max_bytes,
+            "print inspection stream bytes",
+        )
+    }
+
     /// Decode a stream's body up to (not through) an image-codec filter;
     /// see [`resolve::Resolver::decode_stream_data_to_codec`].
     pub fn decode_stream_data_to_codec(

@@ -28,6 +28,7 @@ mod xmp;
 pub use byterange::{
     ByteRangeAssessment, ByteRangeSpan, ByteRangeValidity, assess as assess_byte_range,
 };
+pub(crate) use metrics::font_dictionary_has_program;
 pub use metrics::{FontRecord, ImageRecord, PageMetrics};
 pub use xmp::{XmpHistoryEvent, XmpLineage};
 
@@ -791,9 +792,10 @@ fn read_identity(snapshot: &DocumentSnapshot, ctx: &mut ParseContext) -> Documen
             let key = String::from_utf8_lossy(&names.resolve(key)).into_owned();
             // A text string: PDFDocEncoding, or UTF-16 behind a BOM. Read as
             // UTF-8 it turned "Mediæval" into "Medi\u{fffd}val".
-            identity
-                .info
-                .insert(key, crate::object::decode_text_string_lossy(text.as_bytes()));
+            identity.info.insert(
+                key,
+                crate::object::decode_text_string_lossy(text.as_bytes()),
+            );
         }
     }
 

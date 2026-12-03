@@ -19,6 +19,8 @@ mod interpret;
 mod lower;
 pub mod marked;
 mod mesh;
+#[cfg(test)]
+mod print_tests;
 pub mod semantic;
 pub mod state;
 pub mod tokenizer;
@@ -32,6 +34,15 @@ pub use semantic::{
 pub use state::GraphicsState;
 pub use tokenizer::{ContentLexer, Lexeme, Operand};
 pub use trace::{OpTrace, PageTrace, TraceFrame, TraceFrameKind};
+
+pub(crate) fn read_print_function(
+    snapshot: &DocumentSnapshot,
+    ctx: &mut ParseContext,
+    source: &crate::object::PdfObject,
+) -> Option<crate::function::Function> {
+    interpret::Interpreter::new(snapshot, ctx, &ContentLimits::default(), None, None)
+        .build_function(source, 0)
+}
 
 /// Budgets applied while interpreting a content stream. Owned by the caller,
 /// threaded by reference — never global (blueprint §4.4).
@@ -351,6 +362,52 @@ impl PageCompiler {
             return Err(ContentError::Cancelled);
         }
         Ok(PageCompilation { semantic, compiled })
+    }
+
+    pub(crate) fn compile_print_sidecar(
+        &self,
+        snapshot: &DocumentSnapshot,
+        page: PageIndex,
+        ctx: &mut ParseContext,
+        limits: crate::print_ir::PrintRetentionLimits,
+    ) -> Result<
+        (SemanticPage, Box<crate::print_ir::PrintRecorder>),
+        crate::print_ir::PrintInspectionError,
+    > {
+        if ctx.is_cancelled() {
+            return Err(ContentError::Cancelled.into());
+        }
+        let page_ref = snapshot.page(page)?;
+        let [x0, y0, x1, y1] = page_ref.crop_box;
+        let bounds = PageBounds {
+            crop: Rect { x0, y0, x1, y1 }.normalized(),
+            rotate: page_ref.rotate,
+        };
+        let (content, segments) = interpret::gather_content_mapped(
+            snapshot,
+            page_ref.contents.as_ref(),
+            ctx,
+            &self.limits,
+        )?;
+        let resources = interpret::resolve_resources(snapshot, page_ref.resources.as_ref(), ctx);
+        let mut interp = interpret::Interpreter::new(
+            snapshot,
+            ctx,
+            &self.limits,
+            resources,
+            self.system_fonts.clone(),
+        );
+        interp.set_record_print(segments, limits);
+        interp.run(&content)?;
+        if self.annotations && !page_ref.annotations.is_empty() {
+            interp.run_annotations(&page_ref.annotations)?;
+        }
+        let print = interp
+            .take_print()
+            .ok_or(crate::print_ir::PrintInspectionError::Invalid(
+                "print capture",
+            ))?;
+        Ok((interp.finish(bounds), print))
     }
 
     /// Compile `page` into the backend-neutral [`CompiledPage`] (roadmap §7

@@ -102,6 +102,75 @@ record exprim.mcp.document-cache/1 : work {
     author "dk"
 }
 
+record exprim.mcp.furniture-outline/1 : work {
+    title "MCP: running-furniture handling and inferred outline for PDFs without bookmarks"
+    state completed
+    scope [
+        path "agent/src/analysis/**",
+        path "agent/src/cache.rs",
+        path "agent/src/commands/inspect.rs",
+        path "agent/src/commands/map.rs",
+        path "agent/src/commands/mcp.rs",
+        path "agent/src/commands/text.rs"
+    ]
+    intent """
+        Let an agent read a book without its running heads and page numbers, and
+        navigate a PDF that has no bookmarks. pdf_text gains furniture=keep|mark|omit
+        (running headers, footers and folios found by a cross-page repeat test),
+        pdf_map names the running head instead of reporting it as a page's first
+        line, and pdf_inspect returns an inferred outline (font size, numbering,
+        printed contents) when the document has no bookmarks, clearly labelled as
+        inferred. Both derived analyses are computed once per cached document.
+        """
+    trace [
+        "Ported Lege heuristics onto exprim native text, not its Detection/hOCR types: lines come from TextPage words, font size from run.font_size times matrix scale, bold from BaseFont name.",
+        "Derived analysis lives in agent crate (needs bounds, deadline, page loop), cached in the SnapshotCache entry so file change or eviction drops it; exprim core keeps no document-level heuristics.",
+        "pdf_text default stays furniture=keep: dropping text silently is the worse failure, and every existing caller expects the page as it was. mark and omit are opt-in.",
+        "Lege's whole-page repeat rule missed chapter-title heads and scans: added digit-normalised segment keys plus an outermost-row slot test relative to body size, since scan heads wander by a line.",
+        "Outline: Lege's one-per-page and 3-page proximity filters were dropped; dotted numbers and headings split by tab needed joining. Unnumbered headings are capped at pages/4 to reject specimen books.",
+        "Statistics come from at most 48 evenly spread pages and the outline scan from at most 800; partial or timed-out passes are never cached, so the next call retries.",
+        "Not done: CLI flags for furniture and outline, OCR pages (furniture ignored there), and bold from scans, whose text layers carry no font names."
+    ]
+    acceptance {
+        check agent-tests {
+            statement """
+                The agent crate's unit and protocol tests pass, including the furniture and inferred-outline suites.
+                """
+            method command
+            command "cd agent && cargo test --profile debug-fast"
+            passed_at git:5148ecf53d97dca7a3797924a29501ae1ce12552
+        }
+        check control-flow {
+            statement """
+                The agent crate passes the flat-control-flow gate.
+                """
+            method command
+            command "python tools/check-control-flow.py agent"
+            passed_at git:5148ecf53d97dca7a3797924a29501ae1ce12552
+        }
+    }
+    author "dk"
+}
+
+record exprim.mcp.print-preflight/1 : work {
+    title "Expose static print preflight to PDF agents"
+    state proposed
+    scope [ path "agent/**" ]
+    intent """
+        Expose the external print pipeline's declarative preflight through Exprim's MCP server. Reuse the bounded document cache and return actual PDF object, page and physical box provenance.
+        """
+    acceptance {
+        check mcp-protocol {
+            statement """
+                The MCP tool advertises its schema and a structured request reports stable PDF provenance.
+                """
+            method command
+            command "cargo test --manifest-path agent/Cargo.toml --locked --test mcp_protocol"
+        }
+    }
+    author "dk"
+}
+
 record exprim.mcp.scan-orientation-and-covered-text/1 : work {
     title "MCP: straighten scans before OCR; report text covered by later paint"
     state completed
@@ -154,6 +223,44 @@ record exprim.mcp.scan-orientation-and-covered-text/1 : work {
             verified_by [ @exprim.evidence.mcp-ocr-turned-tilted-scans-20261201/1 ]
         }
     }
+}
+
+record exprim.mcp.vision/1 : work {
+    title "MCP vision: pdf_layout, text regions and dewarp on lege-gpu"
+    state completed
+    scope [
+        path "agent/INSTALL-LINUX-MCP.md",
+        path "agent/install-mcp.ps1",
+        path "agent/src/commands/mcp.rs",
+        path "agent/src/commands/render.rs",
+        path "agent/src/commands/serve.rs",
+        path "agent/src/commands/text.rs",
+        path "agent/src/vision/**",
+        path "agent/tests/**"
+    ]
+    intent """
+        Agents reading scans, books and photographed pages through the MCP server
+        need to know what a region of a page is (body text, table, figure,
+        caption, footnote, running head) and to read photographed curved pages.
+        Lege already has the GPU models for both: its RF-DETR-S book layout model
+        and the Lege-Dewarp flattener on lege-gpu. This exposes them as a
+        pdf_layout tool, a regions layout for pdf_text, and dewarping for
+        pdf_render and OCR, with the models loaded at run time from a models
+        directory (never embedded), the GPU initialised once per server process,
+        and a clear error instead of a failure when there is no GPU or no model.
+        """
+    trace [
+        "Coordinator corrected the model: Lege's current layout model is RF-DETR-S (layout-rfdetr-s.onnx), a drop-in for the PP-DocLayout slot with the same 23 class ids; doclayout dropped.",
+        "Found no embedded doclayout in the agent: lege-gpu's layout-detection feature only compiles code; lege-ocr's paddle-ocr embeds PP-OCR det/rec, unreferenced on Windows (WinRT).",
+        "Models load from files (EXPRIM_MODELS_DIR, models/ beside the exe, then the Lege checkout built against); never include_bytes: 80 MB and the user ruled runtime loading.",
+        "Ported lege-process/dewarp (geom, imgops, passes) into agent/src/vision/dewarp: lege-process is the whole AGPL app crate; DewarpNet in lege-gpu only returns flow.",
+        "Added to Lege's layout post-processing: drop same-label boxes 85% inside a stronger one (captions reported whole and per line), furniture ordered first/last.",
+        "dewarp defaults off: the gate left 77 of 78 local pages alone but distorted a flat illustrated cover; 'auto' only touches scanned pages and skips without GPU.",
+        "OCR regions group OCR lines on the raster OCR read, not mapped-back words: on a flattened page mapped words are curved and group_blocks scrambled them.",
+        "pdf_layout renders with two workers: one per core contended (page renders up to 744 ms) and was slower than one page per call.",
+        "Integrated GPU verified by skipping the NVIDIA adapter: lege-gpu picked Intel Iris Xe; only CPU-type adapters are refused. No Lege-ecosystem change was needed."
+    ]
+    author "dk"
 }
 
 record exprim.memory.image-decode-045/1 : work {
@@ -463,6 +570,171 @@ record exprim.memory.strip-rendering/1 : work {
     author "dk"
 }
 
+record exprim.print.retain-semantic-colour/1 : work {
+    title "Retain original colour and print graphics state for inspection"
+    state superseded
+    intent """
+        Retain original spaces and components for vector operations and images before interpreter conversion. Preserve scoped defaults, intent, group colour, output profiles, UserUnit and per-operation overprint. Expose documented inspection access. Gate on known-space fixtures, identical render hashes, fuzz/chaos and measured memory overhead. Estimate 2-5 engineer-weeks.
+        """
+    trace [
+        "The ledger's print-retention gate needs independent colour evidence. Targeted MuPDF 1.28.5 rendering reported maximum 1.079120 Delta E00 on a nine-patch DeviceCMYK fixture.",
+        "Keep the existing renderer-facing colour enum and attach retained metadata through an optional inspection side table so the normal lowering and hash gate stay meaningful."
+    ]
+    acceptance {
+        check advanced-constructs {
+            statement """
+                Cover retained tiling and shading patterns, nested group branches, detail of image and tint data, and renderer drift across a representative corpus.
+                """
+            method observation
+        }
+        check fuzz-smoke {
+            statement """
+                The content compiler fuzzer exercises print inspection over valid PDF seeds.
+                """
+            method command
+            command "cargo +nightly fuzz run content_compile -- -runs=10000"
+        }
+        check production-overhead {
+            statement """
+                Measure retained report memory and latency with capture enabled and disabled across real text, image-heavy and dense vector samples.
+                """
+            method observation
+        }
+        check retention-fixtures {
+            statement """
+                Known colour, output intent, provenance, nesting and malformed-structure fixtures pass, with identical lowered IR and RGBA hashes on the paired fixture.
+                """
+            method command
+            command "cargo test --locked -p exprim --lib content::print_tests"
+        }
+        check workspace-suite {
+            statement """
+                The Exprim workspace suite and stable chaos gate pass.
+                """
+            method command
+            command "cargo test --locked --workspace"
+        }
+    }
+    author "dk"
+}
+
+record exprim.print.retain-semantic-colour/2 : work {
+    title "Retain original colour and print graphics state for inspection"
+    state superseded
+    intent """
+        Retain original spaces and components for vector operations and images before interpreter conversion. Preserve scoped defaults, intent, group colour, output profiles, UserUnit and per-operation overprint. Expose documented inspection access. Gate on known-space fixtures, identical render hashes, fuzz/chaos and measured memory overhead. Estimate 2-5 engineer-weeks.
+        """
+    trace [
+        "The ledger's print-retention gate needs independent colour evidence. Targeted MuPDF 1.28.5 rendering reported maximum 1.079120 Delta E00 on a nine-patch DeviceCMYK fixture.",
+        "Keep the existing renderer-facing colour enum and attach retained metadata through an optional inspection side table so the normal lowering and hash gate stay meaningful.",
+        "A circular spot alternate exposed an existing display-path stack overflow: switching between tint and image colour resolution reset the configured recursion budget. Preserve depth across both paths.",
+        "Reuse the interpreter's existing stream provenance and save/restore boundaries to keep authored state aligned with draws without expanding renderer-facing semantic operations.",
+        "Keep image placement details in a separate table and intern state provenance. The dense fixture's logical retained payload fell from about 240 to 112 bytes per draw.",
+        "The workspace and chaos suites and 10,000 seeded content-fuzz iterations passed. Paired compiled IR and RGBA hashes agreed on the fixture and six sampled paper pages.",
+        "Finish tiling and shading-pattern coverage, deeper resource details, and representative peak-memory and latency measurements before closing M3."
+    ]
+    acceptance {
+        check advanced-constructs {
+            statement """
+                Cover retained tiling and shading patterns, nested group branches, detail of image and tint data, and renderer drift across a representative corpus.
+                """
+            method observation
+        }
+        check fuzz-smoke {
+            statement """
+                The content compiler fuzzer exercises print inspection over valid PDF seeds.
+                """
+            method command
+            command "cargo +nightly fuzz run content_compile -- -runs=10000"
+            passed_at git:3657aaa799dc454e80cff7712664a278f6d5887f
+        }
+        check production-overhead {
+            statement """
+                Measure retained report memory and latency with capture enabled and disabled across real text, image-heavy and dense vector samples.
+                """
+            method observation
+        }
+        check retention-fixtures {
+            statement """
+                Known colour, output intent, provenance, nesting and malformed-structure fixtures pass, with identical lowered IR and RGBA hashes on the paired fixture.
+                """
+            method command
+            command "cargo test --locked -p exprim --lib content::print_tests"
+            passed_at git:3657aaa799dc454e80cff7712664a278f6d5887f
+        }
+        check workspace-suite {
+            statement """
+                The Exprim workspace suite and stable chaos gate pass.
+                """
+            method command
+            command "cargo test --locked --workspace"
+            passed_at git:3657aaa799dc454e80cff7712664a278f6d5887f
+        }
+    }
+    supersedes [ @exprim.print.retain-semantic-colour/1 ]
+    author "dk"
+}
+
+record exprim.print.retain-semantic-colour/3 : work {
+    title "Retain original colour and print graphics state for inspection"
+    state completed
+    intent """
+        Retain original spaces and components for vector operations and images before interpreter conversion. Preserve scoped defaults, intent, group colour, output profiles, UserUnit and per-operation overprint. Expose documented inspection access. Gate on known-space fixtures, identical render hashes, fuzz/chaos and measured memory overhead. Estimate 2-5 engineer-weeks.
+        """
+    trace [
+        "The ledger's print-retention gate needs independent colour evidence. Targeted MuPDF 1.28.5 rendering reported maximum 1.079120 Delta E00 on a nine-patch DeviceCMYK fixture.",
+        "Keep the existing renderer-facing colour enum and attach retained metadata through an optional inspection side table so the normal lowering and hash gate stay meaningful.",
+        "A circular spot alternate exposed an existing display-path stack overflow: switching between tint and image colour resolution reset the configured recursion budget. Preserve depth across both paths.",
+        "Reuse the interpreter's existing stream provenance and save/restore boundaries to keep authored state aligned with draws without expanding renderer-facing semantic operations.",
+        "Keep image placement details in a separate table and intern state provenance. The dense fixture's logical retained payload fell from about 240 to 112 bytes per draw.",
+        "The workspace and chaos suites and 10,000 seeded content-fuzz iterations passed. Paired compiled IR and RGBA hashes agreed on the fixture and six sampled paper pages.",
+        "Finish tiling and shading-pattern coverage, deeper resource details, and representative peak-memory and latency measurements before closing M3.",
+        "Keep text size and stroke width in compact optional fields. The dense fixture retains 1200376 bytes for 10000 draws and stays within its budget."
+    ]
+    acceptance {
+        check advanced-constructs {
+            statement """
+                Cover retained tiling and shading patterns, nested group branches, detail of image and tint data, and renderer drift across a representative corpus.
+                """
+            method observation
+            verified_by [ @exprim.evidence.print-pattern-and-raster-parity/1 ]
+        }
+        check fuzz-smoke {
+            statement """
+                The content compiler fuzzer exercises print inspection over valid PDF seeds.
+                """
+            method command
+            command "cargo +nightly fuzz run content_compile -- -runs=10000"
+            passed_at git:3657aaa799dc454e80cff7712664a278f6d5887f
+        }
+        check production-overhead {
+            statement """
+                Measure retained report memory and latency with capture enabled and disabled across real text, image-heavy and dense vector samples.
+                """
+            method observation
+            verified_by [ @exprim.evidence.print-capture-process-footprint/1 ]
+        }
+        check retention-fixtures {
+            statement """
+                Known colour, output intent, provenance, nesting and malformed-structure fixtures pass, with identical lowered IR and RGBA hashes on the paired fixture.
+                """
+            method command
+            command "cargo test --locked -p exprim --lib"
+            passed_at git:3657aaa799dc454e80cff7712664a278f6d5887f
+        }
+        check workspace-suite {
+            statement """
+                The Exprim workspace suite and stable chaos gate pass.
+                """
+            method command
+            command "cargo test --locked --workspace"
+            passed_at git:3657aaa799dc454e80cff7712664a278f6d5887f
+        }
+    }
+    supersedes [ @exprim.print.retain-semantic-colour/2 ]
+    author "dk"
+}
+
 record exprim.renderer.g1-exact-speedups/1 : work {
     title "G1 exact part: tile culling, row-window fills, compact sweep gaps"
     state completed
@@ -560,6 +832,25 @@ record exprim.work.flat-control-flow-review/1 : work {
     author "Claude"
 }
 
+record exprim.work.perceptual-pdfium-diff/1 : work {
+    title "Measure perceptual deltas in the PDFium comparison tool"
+    state proposed
+    scope [ path "tools/pdfium-diff/**" ]
+    intent """
+        Use the shared colour metric for aligned renderer outputs to distinguish perceptual differences from exact byte differences, while retaining the tool's existing raw comparison decisions.
+        """
+    acceptance {
+        check diff-tool {
+            statement """
+                The PDFium comparison tool, including the perceptual result path, compiles and its tests pass.
+                """
+            method command
+            command "cargo test --manifest-path tools/pdfium-diff/Cargo.toml --locked"
+        }
+    }
+    author "dk"
+}
+
 record exprim.work.recover-truncated-catalog/1 : work {
     title "Recover a page tree from scanned Page objects when the catalog was never written"
     state completed
@@ -578,93 +869,5 @@ record exprim.work.recover-truncated-catalog/1 : work {
         "Kept object-number order (the xref's order, matches file order for these scans). The new fallback must not mask limit or security errors: a max_pages test caught that.",
         "Real files: 413/60/10 pages recovered; 267 MB opens in 0.25 s. Last-page image cut off means its page object is absent, so that page is dropped."
     ]
-    author "dk"
-}
-
-record exprim.mcp.vision/1 : work {
-    title "MCP vision: pdf_layout, text regions and dewarp on lege-gpu"
-    state completed
-    scope [
-        path "agent/INSTALL-LINUX-MCP.md",
-        path "agent/install-mcp.ps1",
-        path "agent/src/commands/mcp.rs",
-        path "agent/src/commands/render.rs",
-        path "agent/src/commands/serve.rs",
-        path "agent/src/commands/text.rs",
-        path "agent/src/vision/**",
-        path "agent/tests/**"
-    ]
-    intent """
-        Agents reading scans, books and photographed pages through the MCP server
-        need to know what a region of a page is (body text, table, figure,
-        caption, footnote, running head) and to read photographed curved pages.
-        Lege already has the GPU models for both: its RF-DETR-S book layout model
-        and the Lege-Dewarp flattener on lege-gpu. This exposes them as a
-        pdf_layout tool, a regions layout for pdf_text, and dewarping for
-        pdf_render and OCR, with the models loaded at run time from a models
-        directory (never embedded), the GPU initialised once per server process,
-        and a clear error instead of a failure when there is no GPU or no model.
-        """
-    trace [
-        "Coordinator corrected the model: Lege's current layout model is RF-DETR-S (layout-rfdetr-s.onnx), a drop-in for the PP-DocLayout slot with the same 23 class ids; doclayout dropped.",
-        "Found no embedded doclayout in the agent: lege-gpu's layout-detection feature only compiles code; lege-ocr's paddle-ocr embeds PP-OCR det/rec, unreferenced on Windows (WinRT).",
-        "Models load from files (EXPRIM_MODELS_DIR, models/ beside the exe, then the Lege checkout built against); never include_bytes: 80 MB and the user ruled runtime loading.",
-        "Ported lege-process/dewarp (geom, imgops, passes) into agent/src/vision/dewarp: lege-process is the whole AGPL app crate; DewarpNet in lege-gpu only returns flow.",
-        "Added to Lege's layout post-processing: drop same-label boxes 85% inside a stronger one (captions reported whole and per line), furniture ordered first/last.",
-        "dewarp defaults off: the gate left 77 of 78 local pages alone but distorted a flat illustrated cover; 'auto' only touches scanned pages and skips without GPU.",
-        "OCR regions group OCR lines on the raster OCR read, not mapped-back words: on a flattened page mapped words are curved and group_blocks scrambled them.",
-        "pdf_layout renders with two workers: one per core contended (page renders up to 744 ms) and was slower than one page per call.",
-        "Integrated GPU verified by skipping the NVIDIA adapter: lege-gpu picked Intel Iris Xe; only CPU-type adapters are refused. No Lege-ecosystem change was needed."
-    ]
-    author "dk"
-}
-
-record exprim.mcp.furniture-outline/1 : work {
-    title "MCP: running-furniture handling and inferred outline for PDFs without bookmarks"
-    state completed
-    scope [
-        path "agent/src/analysis/**",
-        path "agent/src/cache.rs",
-        path "agent/src/commands/inspect.rs",
-        path "agent/src/commands/map.rs",
-        path "agent/src/commands/mcp.rs",
-        path "agent/src/commands/text.rs"
-    ]
-    intent """
-        Let an agent read a book without its running heads and page numbers, and
-        navigate a PDF that has no bookmarks. pdf_text gains furniture=keep|mark|omit
-        (running headers, footers and folios found by a cross-page repeat test),
-        pdf_map names the running head instead of reporting it as a page's first
-        line, and pdf_inspect returns an inferred outline (font size, numbering,
-        printed contents) when the document has no bookmarks, clearly labelled as
-        inferred. Both derived analyses are computed once per cached document.
-        """
-    trace [
-        "Ported Lege heuristics onto exprim native text, not its Detection/hOCR types: lines come from TextPage words, font size from run.font_size times matrix scale, bold from BaseFont name.",
-        "Derived analysis lives in agent crate (needs bounds, deadline, page loop), cached in the SnapshotCache entry so file change or eviction drops it; exprim core keeps no document-level heuristics.",
-        "pdf_text default stays furniture=keep: dropping text silently is the worse failure, and every existing caller expects the page as it was. mark and omit are opt-in.",
-        "Lege's whole-page repeat rule missed chapter-title heads and scans: added digit-normalised segment keys plus an outermost-row slot test relative to body size, since scan heads wander by a line.",
-        "Outline: Lege's one-per-page and 3-page proximity filters were dropped; dotted numbers and headings split by tab needed joining. Unnumbered headings are capped at pages/4 to reject specimen books.",
-        "Statistics come from at most 48 evenly spread pages and the outline scan from at most 800; partial or timed-out passes are never cached, so the next call retries.",
-        "Not done: CLI flags for furniture and outline, OCR pages (furniture ignored there), and bold from scans, whose text layers carry no font names."
-    ]
-    acceptance {
-        check agent-tests {
-            statement """
-                The agent crate's unit and protocol tests pass, including the furniture and inferred-outline suites.
-                """
-            method command
-            command "cd agent && cargo test --profile debug-fast"
-            passed_at git:5148ecf53d97dca7a3797924a29501ae1ce12552
-        }
-        check control-flow {
-            statement """
-                The agent crate passes the flat-control-flow gate.
-                """
-            method command
-            command "python tools/check-control-flow.py agent"
-            passed_at git:5148ecf53d97dca7a3797924a29501ae1ce12552
-        }
-    }
     author "dk"
 }

@@ -772,9 +772,8 @@ impl<'a> Lowerer<'a> {
                 f |= codec_kind_feature(sm.codec);
             }
         }
-        // Color-management facts observed by the interpreter: flags only —
-        // ICC rendering stays the arity approximation and overprint does not
-        // change compositing; preflight/policy can now see them (§2.4).
+        // Mark ICC and overprint use for display consumers. Overprint here is
+        // a feature flag; authored per-draw state lives in the print sidecar.
         if self.page.uses_icc_color {
             f |= PageFeatures::ICC_COLOR;
         }

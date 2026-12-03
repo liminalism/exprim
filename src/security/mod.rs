@@ -14,6 +14,7 @@ mod standard;
 
 pub use md5::{Md5, md5};
 pub use rc4::rc4_in_place;
+pub(crate) use sha2::sha256;
 pub use standard::{Cipher, EncryptDict, PasswordRole, StandardHandler};
 
 /// Standard security handler schemes supported: the RC4/AES-128 family and

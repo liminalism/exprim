@@ -536,19 +536,37 @@ impl Resolver<'_> {
         stream: &PdfStream,
         ctx: &mut ParseContext,
     ) -> Result<Vec<u8>, DocumentError> {
+        self.decode_stream_data_bounded(stream, ctx, usize::MAX, "max_decoded_bytes_per_context")
+    }
+
+    pub(crate) fn decode_stream_data_bounded(
+        &self,
+        stream: &PdfStream,
+        ctx: &mut ParseContext,
+        max_bytes: usize,
+        limit_name: &'static str,
+    ) -> Result<Vec<u8>, DocumentError> {
+        let encoded_len = match &stream.data {
+            StreamData::InSource { len, .. } => *len,
+            StreamData::Owned(bytes) => bytes.len() as u64,
+        };
+        if encoded_len > max_bytes as u64 {
+            return Err(DocumentError::LimitExceeded(limit_name));
+        }
         let raw = self.stream_body(&stream.data)?;
-        let mut budget = DecodeBudget::new(
-            self.limits
-                .max_decoded_bytes_per_context
-                .saturating_sub(ctx.decoded_bytes_used),
-        );
+        let remaining = self.remaining_decode_budget(ctx);
+        let mut budget = DecodeBudget::new(remaining.min(max_bytes));
         let patched = self.resolve_filter_params(&stream.dict, ctx);
         let dict = patched.as_ref().unwrap_or(&stream.dict);
         let result = decode_stream(&raw, dict, self.names, &mut budget);
         ctx.decoded_bytes_used += budget.used();
         result.map_err(|e| match e {
             DecodeError::BudgetExceeded => {
-                DocumentError::LimitExceeded("max_decoded_bytes_per_context")
+                DocumentError::LimitExceeded(if remaining <= max_bytes {
+                    "max_decoded_bytes_per_context"
+                } else {
+                    limit_name
+                })
             }
             other => DocumentError::Structure(other.into()),
         })
