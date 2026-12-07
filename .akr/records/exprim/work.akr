@@ -3,7 +3,7 @@ project exprim
 
 record exprim.jbig2.ffi-facade/1 : work {
     title "jbig2enc-rust: binding-neutral facade, jbig2enc-ffi C ABI, Python moved to its own crate"
-    state proposed
+    state completed
     scope [ path "codecs/jbig2enc-rust/**" ]
     intent """
         Give non-Rust consumers a stable C ABI and make the Rust API suit FFI: packed and strided input, owned encoders, presets and typed errors. Python and C then share one implementation of polarity, packing, presets and error classification.
@@ -19,7 +19,8 @@ record exprim.jbig2.ffi-facade/1 : work {
         "decode_alloc's steady-state test failed once in a workspace run and passed 8/8 alone: it counts allocations process-wide while sibling tests run in parallel.",
         "Verified: 297 workspace tests pass; the C example builds clean at /W4 as C and C++ and round-trips; 26 Python tests pass; Lege's API surface compiles unchanged.",
         "Versioned 0.6.3 at the user's request, not 0.7.0: the two Cargo-semver breaks (non_exhaustive Jbig2Error with new variants, removed python feature) were undone so the patch release is compatible.",
-        "New error classes ride in EncodingFailed behind fixed message prefixes that kind() reads; python stays as a no-op feature. Variant set checked against 0.6.2 by hand (cargo-semver-checks not installed)."
+        "New error classes ride in EncodingFailed behind fixed message prefixes that kind() reads; python stays as a no-op feature. Variant set checked against 0.6.2 by hand (cargo-semver-checks not installed).",
+        "Reconciliation reran every acceptance path at the current tree: core and FFI tests, the MSVC C round-trip, and the relocated Python suite all passed."
     ]
     acceptance {
         check c-roundtrip {
@@ -27,6 +28,7 @@ record exprim.jbig2.ffi-facade/1 : work {
                 The C example compiled against the built library round-trips a packed 1bpp image
                 """
             method manual
+            verified_by [ @exprim.evidence.jbig2-c-roundtrip-20261206/1 ]
         }
         check core-tests {
             statement """
@@ -34,6 +36,7 @@ record exprim.jbig2.ffi-facade/1 : work {
                 """
             method command
             command "cargo test --manifest-path codecs/jbig2enc-rust/Cargo.toml"
+            passed_at git:ad7d3e5aed08dd94dd4c2b73f10b0cae45219406
         }
         check ffi-tests {
             statement """
@@ -41,12 +44,14 @@ record exprim.jbig2.ffi-facade/1 : work {
                 """
             method command
             command "cargo test --manifest-path codecs/jbig2enc-rust/Cargo.toml -p jbig2enc-ffi"
+            passed_at git:ad7d3e5aed08dd94dd4c2b73f10b0cae45219406
         }
         check python-tests {
             statement """
                 The Python suite passes against the relocated binding
                 """
             method manual
+            verified_by [ @exprim.evidence.jbig2-python-tests-20261206/1 ]
         }
     }
     implements [ @exprim.jbig2.binding-layout ]
@@ -55,7 +60,7 @@ record exprim.jbig2.ffi-facade/1 : work {
 
 record exprim.jp2.plane-pool/1 : work {
     title "Session-scoped byte-capped pool for JPEG 2000 subband and DWT planes"
-    state proposed
+    state completed
     scope [
         path "codecs/jp2lam/src/decode/**",
         path "codecs/jp2lam/src/dwt/**",
@@ -71,7 +76,8 @@ record exprim.jp2.plane-pool/1 : work {
         "Implemented Jp2BufferPool (128 MiB default, 64 KiB minimum buffer size, 12 size-bucket cap, zero unsafe code) in jp2lam::decode::pool, zeroing reused Tier-1 planes in user space outside the mutex and skipping zeroing on fully overwritten DWT planes.",
         "Wired SplitSubbands, monolithic CoefficientPlane, and streaming 9/7 and 5/3 prefix and intermediate buffers to check out from and return to the pool, including early cancellation and error paths.",
         "JpxCodec owns one shared 128 MiB pool per CpuBackend/RenderSession and attaches it to thread-local Jp2Decoders via a ScopedDecoderPool drop guard so idle threads hold no reference and release_idle_memory empties the pool.",
-        "Verified: 411 jp2lam unit tests, exprim lib and integration suites pass; all five scanned-page benchmark hashes are bit-identical with 22-34% RGB and 31-50% grayscale wall-time reductions."
+        "Verified: 411 jp2lam unit tests, exprim lib and integration suites pass; all five scanned-page benchmark hashes are bit-identical with 22-34% RGB and 31-50% grayscale wall-time reductions.",
+        "Reconciliation found the session-scoped Jp2BufferPool wired through Tier-1, both DWT paths, JpxCodec, and idle-memory release in current code."
     ]
     implements [ @exprim.jp2.session-buffer-pool ]
     supported_by [ @exprim.jp2.buffer-pool-20261127 ]
@@ -80,7 +86,7 @@ record exprim.jp2.plane-pool/1 : work {
 
 record exprim.mcp.document-cache/1 : work {
     title "MCP and serve keep damaged documents open across tool calls"
-    state proposed
+    state completed
     scope [
         path "agent/src/cache.rs",
         path "agent/src/open.rs",
@@ -97,7 +103,8 @@ record exprim.mcp.document-cache/1 : work {
         "Premise only half true: SnapshotCache already served mcp and serve; a 500 MB truncated scan opened 0.24 s first call, 0.001 s after. No repeated rebuild reproduced.",
         "Cache held whole files with only a count bound (4 x 700 MB possible) and kept the password in a Debug-derived struct; added byte budget and Secret wrapper.",
         "Kept fs::read, not mmap, for cached sources: a held mapping blocks overwrite or delete on Windows. Budget bounds the memory instead.",
-        "Remember failed parses (not read errors) under the same key so a wrong-password retry after a rebuild scan does not rescan. No lock: the stdio loop is single-threaded."
+        "Remember failed parses (not read errors) under the same key so a wrong-password retry after a rebuild scan does not rescan. No lock: the stdio loop is single-threaded.",
+        "Reconciliation found the byte-capped SnapshotCache, remembered parse failures, redacted password storage, and reuse/invalidation tests in current code."
     ]
     author "dk"
 }
@@ -341,7 +348,7 @@ record exprim.memory.jp2lam-decode-040/1 : work {
 
 record exprim.memory.next-levers/1 : work {
     title "Peak-memory levers after the 2026-11-20 audit"
-    state proposed
+    state superseded
     scope [
         path "src/content/**",
         path "src/document/**",
@@ -430,7 +437,8 @@ record exprim.memory.next-levers/1 : work {
         "Final state: all three patch sets merged in one working tree, uncommitted; 78 test binaries, 1,285 tests pass; final hash gate 576 configurations, 0 differ.",
         "Hash gate has no codec images: the public fixtures hold none, so DCT, JPX, JBIG2 and CCITT pages rest on the unit and fixture tests alone.",
         "Measured after image sharing: sixty pages on one large Flate image peak at 327 MiB (was 725); still several copies, since non-overlapping compiles do not share.",
-        "What was left, and why, is listed in exprim.memory.remaining-levers so it is not rediscovered."
+        "What was left, and why, is listed in exprim.memory.remaining-levers so it is not rediscovered.",
+        "Reconciliation: the audit round was executed and its unfinished residue was deliberately carried into exprim.memory.remaining-levers, making that the live replacement rather than a completion."
     ]
     supported_by [ @exprim.memory.peak-audit-20261120 ]
     author "dk"
@@ -448,21 +456,14 @@ record exprim.memory.remaining-levers/1 : work {
         path "src/security/**"
     ]
     intent """
-        What is still open after the passes of 2026-11-20, with the reason each was left, so it is not rediscovered. Done and no longer listed: painting in chunks while lowering; RGB packed in place for consumers that drop the raster; a byte bound on the compiled-page cache; per-session memory options; the rebuild scan and the xref keyword search stepping over verified stream bodies; a clip-mask term in the scheduler estimate. Checked and closed: JPEG 2000 decode memory on a large scan is the decoded image plus a few megabytes (67 MB committed at native resolution for a 35 MB surface), so the codec holds no hidden working set there.
-
-        Each remaining item needs a decision or a design, not a patch:
-        1. Banded execution: group, soft-mask and tiling offscreens are still sized by their bounds, and Gray8 output still holds the RGBA surface plus the gray plane. Row-windowed fills are already exact; the design question is how groups and masks split across bands.
-        2. Gray8 images are widened to RGB8 for each draw (three bytes per source pixel for the draw's duration, one image at a time). Removing it means a bytes-per-texel parameter through every opaque image kernel: nearest with its vector widen, bilinear, the area filter and the masked path. Each has a scalar reference test; none was touched.
-        3. The image cache holds a promoted image twice (the decode and its RGB8 form). It is bounded at 96 MiB either way, so this costs cache room, not peak. The fix keys the promotion before decoding, which moves where eligibility is decided.
-        4. The default RenderSession::render still packs RGB into a second plane (7 bytes per pixel at that instant). Making in-place the default changes the length of the returned buffer, which callers and tests rely on: an API decision.
-        5. Compiled pages carry full-resolution filter-decoded samples through the scheduler queue, and text extraction decodes images it never uses. Text and raster share one compiled page by design; splitting them, or moving the decode behind the image cache, changes the IR contract.
-        6. Scheduler estimate still ignores soft-mask offscreens (no bounds in the IR) and decode-time reduction (placement unknown at compile time).
-        7. Decrypt path: a second AES buffer and a Vec-to-Arc copy per stream need a slice-based decrypt in the security module. The 256 MiB per-worker parse cache default wants measured cached_bytes on large documents before it is lowered; non-stream objects are charged a flat 64 bytes.
-        8. Cache budgets are per session; a cap shared by all open documents needs an owner for the shared caches.
-        9. Print renders each placed page raster whole before banding; strip rendering needs a strip-concatenation hash gate.
+        The broad 2026-11-20 peak-memory list has been narrowed by later passes. Closed or substantively covered: native Gray8 image kernels, pre-decode promotion keying, strip output for large converted pages, soft-mask and decode-aware scheduler estimates, banded print composition, and borrowing unfiltered codec payloads during compilation. What remains open is narrower:
+        1. Tiling fills are not strip-bounded, and the mask budget plus scheduler charges for clip masks and tiling fills remain page-sized; this part is tracked by exprim.memory.strip-rendering.
+        2. Filter-decoded non-codec image samples still inflate during compilation because lazy streams change snapshot accounting and the IR contract.
+        3. The decrypt path still has a second AES buffer and a Vec-to-Arc copy per stream; lowering the 256 MiB parse-cache default still wants measured cached_bytes on large documents.
+        4. Cache budgets remain per session because a process-wide cap needs an owner for the shared caches.
         """
     note """
-        Items are ordered by expected size, largest first. None is started.
+        Reconciled as a partial umbrella tracker, not as completed work. The detailed closure history is in the trace and in the narrower completed work records; do not treat the original nine-item list as current.
         """
     trace [
         "User asked to continue the not-done list and to test on the largest local PDFs, which include an MRC document and a full JPEG 2000 one.",
@@ -503,10 +504,13 @@ record exprim.memory.remaining-levers/1 : work {
         "Closed: the scheduler estimate for Gray8 pages in strips. Still open in the estimate: soft-mask rendering and tiling fills are not charged at all.",
         "Closed: RGBA pages with large group or soft-mask offscreens, soft masks and tilings in the estimate, CMYK conversion per draw. Open: tiling fills and clip masks are not strip-bounded.",
         "Seen while measuring, not acted on: converting a 600 dpi page to Gray8 takes about 60 ms on one thread, several times a text page's render.",
-        "Closed: clip masks in strips. Open in strips: tiling fills keep full bounds; the mask budget and the estimate's clip and tiling charges are still sized by the page."
+        "Closed: clip masks in strips. Open in strips: tiling fills keep full bounds; the mask budget and the estimate's clip and tiling charges are still sized by the page.",
+        "Reconciliation: later work closed Gray8 kernels, promotion keying, strip output, scheduler image estimates, print banding, and codec-payload borrowing; four narrower items remain."
     ]
     after [ @exprim.memory.next-levers ]
+    supersedes [ @exprim.memory.next-levers/1 ]
     supported_by [ @exprim.memory.peak-after-20261120 ]
+    author "dk"
 }
 
 record exprim.memory.strip-rendering/1 : work {
@@ -518,10 +522,10 @@ record exprim.memory.strip-rendering/1 : work {
         path "src/render_cpu/**"
     ]
     intent """
-        Every surface a page still holds without bound is proportional to its pixel count: the RGBA page surface, the Gray8 or RGB8 plane converted beside it, group offscreens, soft-mask rendering and tiling fills (174 MB for a 34 MB Gray8 page at 600 dpi; 241 MB for RGB8; 309 MB for a page with tilings, groups and a soft mask). The proposal renders a page as horizontal strips, each a full lower-and-paint pass in the same absolute device coordinates with painting clamped to a row window, converting each strip into the final output buffer. Chunked lowering runs inside each strip. It must stay byte-identical, which is why a strip is a row window and not a translated region crop. Phase 0 is a harness only: the window threaded through lowering and execution behind a test entry, a strips-versus-one-pass property test, and an environment knob for the page-hash gate. Its result, which of the listed hazards actually fail and what the extra lowering costs, decides whether the output and offscreen phases follow. The design, hazards and open decisions are in docs/plans/strip-rendering-2026-11-20.md.
+        Bound the surfaces that still scale with a page's pixel count by rendering large pages as horizontal strips in absolute device coordinates, byte-identically with one-pass rendering. The harness, row-range culling, converted-output strips, RGBA offscreen strips, Gray8 and CMYK row bands, scheduler accounting, and clip-mask clamping are now implemented and measured. The remaining work is the part still explicitly open in current code: tiling fills keep their full bounds inside a strip, while the mask budget and the scheduler's clip-mask and tiling-fill charges remain sized by the page. Finish those without disturbing the strip identity gate or the documented rendering decisions in docs/plans/strip-rendering-2026-11-20.md.
         """
     note """
-        Proposed design, nothing implemented. Expected peaks in the plan are computed, not measured.
+        Reconciled as partial. Strip harness, output conversion, scheduler accounting, Gray8/CMYK row bands, RGBA offscreen strips, and clip-mask clamping are implemented and measured in the trace. Still open: tiling fills keep full bounds, and the mask budget plus scheduler charges for clip masks and tiling fills remain page-sized.
         """
     trace [
         "User chose the banded-execution design over the Gray8 kernel work as the next step.",
@@ -587,9 +591,11 @@ record exprim.memory.strip-rendering/1 : work {
         "Asked to clamp clip masks to the strip. Mask building already rasterized only the rows it keeps, in absolute coordinates, so only the kept extent had to change.",
         "Did not clamp the clip envelope itself: draw bounds pass through it before the row cull records them, and a clamped envelope would poison the recorded extents.",
         "Added a separate mask extent per clip, equal to the envelope outside strips, so one-pass rendering is untouched by construction.",
-        "500 clipped forms at 600 dpi as Gray8: 122 to 81 MB and 11 percent faster. Left the mask budget and the estimate's clip charge at page size."
+        "500 clipped forms at 600 dpi as Gray8: 122 to 81 MB and 11 percent faster. Left the mask budget and the estimate's clip charge at page size.",
+        "Reconciliation: substantial phases are implemented and measured, but tiling fills remain page-bounded and clip/tiling accounting remains page-sized, so the work is partial.",
+        "Rewrote the intent during reconciliation because the old Phase-0-only framing concealed implemented phases; the remaining intent is tiling and accounting, not starting the harness."
     ]
-    after [ @exprim.memory.next-levers ]
+    after [ @exprim.memory.remaining-levers ]
     supported_by [ @exprim.memory.peak-after-20261120 ]
     author "dk"
 }
@@ -826,7 +832,7 @@ record exprim.renderer.next-levers/1 : work {
     state proposed
     scope [ path "src/content/**", path "src/reader/session.rs", path "src/render_cpu/**" ]
     intent """
-        Candidates ranked by measured share, none started:
+        Candidates ranked by measured share:
         1. Stroke outlines as ribbons with fewer join polygons (changes pixels;
            default on with a knob for old bytes, per the user's decision).
         2. Error-bounded curve flattening for fills and clips (changes pixels,
@@ -842,6 +848,12 @@ record exprim.renderer.next-levers/1 : work {
            profile first.
         Dropped on evidence: exact floor/ceil replacements, a trig table.
         """
+    note """
+        Reconciled as partial/uncertain. Item 6 is only partly covered: render_in_place and strip conversion avoid the second full-plane path where used, while the default small-page render keeps its exact-length packing behavior. Item 4 still scans the intersected mask region rather than answering in constant time. Items 1, 2, 3 and 8 remain open; items 5 and 7 have adjacent work but no evidence that the measured costs are closed.
+        """
+    trace [
+        "Reconciliation: most renderer candidates remain open; RGB output has opt-in and strip paths, while the constant-time tile cull and compile-cost items are at most partial."
+    ]
     after [ @exprim.renderer.g1-exact-speedups ]
     supported_by [ @exprim.renderer.attribution-20261110 ]
     author "dk"

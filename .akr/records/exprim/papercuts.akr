@@ -3,11 +3,24 @@ project exprim
 
 record exprim.papercut.akr-change-begin-related-decision-rejects-non/1 : papercut {
     title "akr change begin --related <decision> rejects non-work records as…"
+    state superseded
+    statement """
+        akr change begin --related <decision> rejects non-work records as AKR-C032, yet akr change prepare --staged without --primary fails with AKR-C032 calling the staged decision, observation, and papercut 'work records' and asking for --primary.
+        """
+    observed_at git:a426fa7d98ee1ff1749aa6c9178ad34ffa7d6554
+    author "antigravity"
+    created_at 2026-11-27
+}
+
+record exprim.papercut.akr-change-begin-related-decision-rejects-non/2 : papercut {
+    title "akr change begin --related <decision> rejects non-work records as…"
     state verified
     statement """
         akr change begin --related <decision> rejects non-work records as AKR-C032, yet akr change prepare --staged without --primary fails with AKR-C032 calling the staged decision, observation, and papercut 'work records' and asking for --primary.
         """
     observed_at git:a426fa7d98ee1ff1749aa6c9178ad34ffa7d6554
+    closed_at 2026-12-06
+    supersedes [ @exprim.papercut.akr-change-begin-related-decision-rejects-non/1 ]
     author "antigravity"
     created_at 2026-11-27
 }
@@ -36,7 +49,7 @@ record exprim.papercut.akr-revise-rejected-a-48-word-trace-entry-with/1 : paperc
 
 record exprim.papercut.akr-start-paths-a-b-c-failed-with-akr-c002/1 : papercut {
     title "akr start --paths a b c failed with AKR-C002 'unexpected argument'; it…"
-    state verified
+    state superseded
     statement """
         akr start --paths a b c failed with AKR-C002 'unexpected argument'; it wants commas or repeated --paths. Space-separated lists are the common CLI habit; accepting them (or naming the fix earlier in --help) would save a retry.
         """
@@ -46,13 +59,40 @@ record exprim.papercut.akr-start-paths-a-b-c-failed-with-akr-c002/1 : papercut {
     created_at 2026-12-01
 }
 
+record exprim.papercut.akr-start-paths-a-b-c-failed-with-akr-c002/2 : papercut {
+    title "akr start --paths a b c failed with AKR-C002 'unexpected argument'; it…"
+    state verified
+    statement """
+        akr start --paths a b c failed with AKR-C002 'unexpected argument'; it wants commas or repeated --paths. Space-separated lists are the common CLI habit; accepting them (or naming the fix earlier in --help) would save a retry.
+        """
+    observed_at git:900ba8b4fc906210fa6b9bdd7e316460d85d3b69
+    about "akr"
+    closed_at 2026-12-06
+    supersedes [ @exprim.papercut.akr-start-paths-a-b-c-failed-with-akr-c002/1 ]
+    author "claude"
+    created_at 2026-12-01
+}
+
 record exprim.papercut.akr-start-takes-the-task-string-positionally/1 : papercut {
+    title "akr start takes the task string positionally and uses --paths <glob>…"
+    state superseded
+    statement """
+        akr start takes the task string positionally and uses --paths <glob> (plural), whereas passing --task or --path fails with AKR-C002.
+        """
+    observed_at git:9cb999b02eeb7c82194757c2e5fdcdef46a32b50
+    author "antigravity"
+    created_at 2026-11-24
+}
+
+record exprim.papercut.akr-start-takes-the-task-string-positionally/2 : papercut {
     title "akr start takes the task string positionally and uses --paths <glob>…"
     state verified
     statement """
         akr start takes the task string positionally and uses --paths <glob> (plural), whereas passing --task or --path fails with AKR-C002.
         """
     observed_at git:9cb999b02eeb7c82194757c2e5fdcdef46a32b50
+    closed_at 2026-12-06
+    supersedes [ @exprim.papercut.akr-start-takes-the-task-string-positionally/1 ]
     author "antigravity"
     created_at 2026-11-24
 }
@@ -79,6 +119,22 @@ record exprim.papercut.cargo-clippy-d-warnings-under-rustc-1-99-flags/1 : paperc
     created_at 2026-11-24
 }
 
+record exprim.papercut.collated-1-papercuts-from-liminalkit/1 : papercut {
+    title "Collated 1 papercut from liminalkit"
+    state verified
+    statement """
+        Collated 1 papercut from D:\projects on 2026-12-07 (D-030). Each source key is also in the collated slot, which is the dedup set for the next run; the sisters were read and never written.
+
+        ## liminalkit @pixelkit.papercut.tool-pdf-inspect-file-elementsoftypogr0000brin [about exprim]
+        tool=pdf_inspect; file=elementsoftypogr0000brin_2.pdf; observed=trailer has no /Root (file is truncated: 37 page objects, no page tree, no xref); fallback=carved the DCT images and hex text runs from the object stream with a Python script. exprim could offer a salvage mode for catalog-less files.
+        """
+    observed_at git:ad7d3e5aed08dd94dd4c2b73f10b0cae45219406
+    about "exprim"
+    collated [ "pixelkit.papercut.tool-pdf-inspect-file-elementsoftypogr0000brin" ]
+    author "dk"
+    created_at 2026-12-07
+}
+
 record exprim.papercut.jp2lam-inspect-jp2-with-limits-returns-jp2lam/1 : papercut {
     title "jp2lam::inspect_jp2_with_limits returns jp2lam::DecodeMetadata rather…"
     state verified
@@ -103,11 +159,24 @@ record exprim.papercut.powershell-5-1-array-splatting-featargs-before/1 : paperc
 
 record exprim.papercut.ran-akr-context-goal-key-paths-a-b-and-got-akr/1 : papercut {
     title "Ran 'akr context --goal <key> --paths a b' and got AKR-C005 ('context…"
+    state superseded
+    statement """
+        Ran 'akr context --goal <key> --paths a b' and got AKR-C005 ('context takes either a positional <key> or --goal <key>') because --paths accepts one value per flag rather than space-separated paths.
+        """
+    observed_at git:a426fa7d98ee1ff1749aa6c9178ad34ffa7d6554
+    author "antigravity"
+    created_at 2026-11-27
+}
+
+record exprim.papercut.ran-akr-context-goal-key-paths-a-b-and-got-akr/2 : papercut {
+    title "Ran 'akr context --goal <key> --paths a b' and got AKR-C005 ('context…"
     state verified
     statement """
         Ran 'akr context --goal <key> --paths a b' and got AKR-C005 ('context takes either a positional <key> or --goal <key>') because --paths accepts one value per flag rather than space-separated paths.
         """
     observed_at git:a426fa7d98ee1ff1749aa6c9178ad34ffa7d6554
+    closed_at 2026-12-06
+    supersedes [ @exprim.papercut.ran-akr-context-goal-key-paths-a-b-and-got-akr/1 ]
     author "antigravity"
     created_at 2026-11-27
 }

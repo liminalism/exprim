@@ -25,6 +25,30 @@ record exprim.evidence.furniture-outline-measures/1 : evidence {
     author "dk"
 }
 
+record exprim.evidence.jbig2-c-roundtrip-20261206/1 : evidence {
+    title "Current C ABI round-trip passes"
+    state verified
+    result pass
+    method manual
+    observed_at git:ad7d3e5aed08dd94dd4c2b73f10b0cae45219406
+    summary """
+        The ffi/examples/roundtrip.c example compiled with MSVC against the current debug jbig2rs import library; running it encoded 300x120 packed input and decoded it with zero mismatched pixels.
+        """
+    author "dk"
+}
+
+record exprim.evidence.jbig2-python-tests-20261206/1 : evidence {
+    title "Current Python binding suite passes"
+    state verified
+    result pass
+    method manual
+    observed_at git:ad7d3e5aed08dd94dd4c2b73f10b0cae45219406
+    summary """
+        A scratch Python 3.13 environment built the relocated binding with maturin develop --release and ran its pytest suite: 25 passed, 1 skipped.
+        """
+    author "dk"
+}
+
 record exprim.evidence.mcp-ocr-turned-tilted-scans-20261201/1 : evidence {
     title "MCP pdf_text OCR of a book page scanned turned and tilted, before and after straightening"
     state verified
