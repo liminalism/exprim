@@ -175,7 +175,7 @@ record exprim.jp2.buffer-pool-20261127/1 : observation {
 
 record exprim.jp2.buffer-pool-20261127/2 : observation {
     title "Byte-capped JP2 plane pooling cuts colour scan decode time 22-34% and grayscale up to 50%"
-    state verified
+    state superseded
     scope [
         path "codecs/jp2lam/src/decode/**",
         path "codecs/jp2lam/src/dwt/**",
@@ -206,9 +206,42 @@ record exprim.jp2.buffer-pool-20261127/2 : observation {
     author "dk"
 }
 
+record exprim.jp2.buffer-pool-20261127/3 : observation {
+    title "Byte-capped JP2 plane pooling cuts colour scan decode time 22-34% and grayscale up to 50%"
+    state verified
+    scope [
+        path "codecs/jp2lam/src/decode/**",
+        path "codecs/jp2lam/src/dwt/**",
+        path "crates/exprim-core/src/image/jpx.rs",
+        path "crates/exprim-core/src/render_cpu/mod.rs"
+    ]
+    statement """
+        Measured with `jp2lam`'s `decode_benchmark` (`Jp2Decoder::decode_into`, warm after one untimed warmup, best of 7 runs) on five real scanned-page JP2 codestreams before and after pooling Tier-1 subband planes and 9/7 + 5/3 streaming DWT buffers in `Jp2BufferPool` (128 MiB cap). Every output hash is unchanged:
+
+        - 9.2 MP 3-component 9/7 RGB colour scan: 109.68 -> 72.45 ms at t=1 (-33.9%; dwt 17.46 -> 7.32 ms, finalize 36.79 -> 17.70 ms, tier1_block_output 5.77 -> 0.85 ms) and 40.65 -> 27.45 ms at t=4 (-32.5%).
+        - 10.5 MP 3-component 9/7 RGB colour scan: 166.21 -> 129.17 ms at t=1 (-22.3%; dwt 19.19 -> 7.67 ms, finalize 43.24 -> 21.40 ms) and 58.44 -> 52.04 ms at t=4 (-10.9%).
+        - Medium 3-component 9/7 RGB colour scan: 59.26 -> 46.22 ms at t=1 (-22.0%) and 23.32 -> 15.56 ms at t=4 (-33.3%).
+        - Grayscale reversible 5/3 scan: 21.63 -> 14.95 ms at t=1 (-30.9%) and 11.56 -> 5.80 ms at t=4 (-49.9%).
+        - Tier-1-dense grayscale scan: 147.26 -> 143.58 ms at t=1 (-2.5%; dwt 3.89 -> 1.53 ms) and 47.74 -> 44.76 ms at t=4 (-6.2%).
+
+        On Windows, fresh allocations over ~1 MiB go directly to VirtualAlloc/VirtualFree: first touch faults zeroed OS pages into both the Tier-1 subband planes and the DWT prefix planes, and drop triggers TLB shootdowns across threads. Parking and reusing those planes under one byte-capped pool removes both costs while keeping idle retention bounded and releasable.
+        """
+    observed_at git:5b8fc4ab51b61bf21009780987dd1935e0ae9122
+    method command
+    watches [
+        "codecs/jp2lam/src/decode/pool.rs",
+        "codecs/jp2lam/src/decode/reconstruct.rs",
+        "codecs/jp2lam/src/decode/t1.rs",
+        "crates/exprim-core/src/image/jpx.rs"
+    ]
+    confidence high
+    supersedes [ @exprim.jp2.buffer-pool-20261127/2 ]
+    author "dk"
+}
+
 record exprim.memory.peak-after-20261120/1 : observation {
     title "Peak memory after the 2026-11-20 fixes, same fixtures and method as the audit"
-    state verified
+    state superseded
     scope [
         path "src/content/**",
         path "src/document/**",
@@ -246,9 +279,50 @@ record exprim.memory.peak-after-20261120/1 : observation {
     author "dk"
 }
 
+record exprim.memory.peak-after-20261120/2 : observation {
+    title "Peak memory after the 2026-11-20 fixes, same fixtures and method as the audit"
+    state verified
+    scope [
+        path "crates/exprim-core/src/content/**",
+        path "crates/exprim-core/src/document/**",
+        path "crates/exprim-core/src/print/**",
+        path "crates/exprim-core/src/reader/session.rs",
+        path "crates/exprim-core/src/render_cpu/**",
+        path "crates/exprim-core/src/render_scheduler/**",
+        path "crates/exprim-core/src/structure/decode.rs"
+    ]
+    statement """
+        Measured on the uncommitted working tree over the commit below, with the same probe, machine and fixtures as the audit (peak working set, debug-fast build). Before to after:
+
+        - 200 repeats of one page-sized clip (corpus/vector/clip-repeat.pdf): 216 to 15 MB at 144 dpi, 911 to 44 MB at 300 dpi, 3,616 to 158 MB at 600 dpi. Warm render cycles fall 90 to 95 percent.
+        - Four synthetic clip pages rendered in turn at 600 dpi (repeated, nested, 48 distinct large, twelve deep): 1,223 to 406 MB. The remainder is the surface plus one mask budget of eight page-sized planes.
+        - A page-sized opaque non-isolated wrapper group at 600 dpi: 260 to 140 MB; nested wrappers with a clip inside, 269 to 171 MB.
+        - 200-page document with a slow first page through the scheduler at default options: 2,616 to 688 MiB at 300 dpi, 637 to 393 MiB at 2x, wall time unchanged (2.06 s and 2.09 s at 2x).
+        - One 4000x5000 RGB Flate image on a 1.9 MB page: 128 to 74 MB (the decoded image is 60 MB). Sixty pages sharing that image through the scheduler: 725 to 327 MiB working set, 992 to 327 MiB commit, 948 to 265 ms; with one compile and one render worker, 245 to 100 MiB.
+        - Unchanged, as expected: a plain page (140 MB at 600 dpi), stroke-dense pages (the lowered arena is untouched: 218 MB for round-contours), tiling and non-wrapper groups (309 MB for pattern-shade-alpha), and the session RGB path's 241 MB at the packing instant.
+
+        Identity: page hashes equal the pre-change build on 24 documents (the public vector, text and shading fixtures, three synthetic clip, group and image documents and one large-image page) at four scales, RGBA and Gray8, through a fresh backend, a reused backend and the parallel scheduler: 576 configurations, 0 differ, also with the clip-mask budget forced to zero. The workspace suite passes (78 test binaries, 1,285 tests). Not covered by any of this: codec images (DCT, JPX, JBIG2, CCITT) in a page-hash comparison, real documents, a real printer, and CUPS beyond a type check.
+
+        The sixty-page figure is still several copies of the image: compiles that do not overlap in time do not share, and compiled pages carry their samples through the queue.
+        """
+    observed_at git:1671fddda00066c70719493ec8fcbf28202e6c78
+    method instrumented
+    watches [
+        "crates/exprim-core/src/render_cpu/mask.rs",
+        "crates/exprim-core/src/render_cpu/exec.rs",
+        "crates/exprim-core/src/render_scheduler/dispatch.rs",
+        "crates/exprim-core/src/document/samples.rs",
+        "crates/exprim-core/src/structure/decode.rs"
+    ]
+    confidence high
+    derived_from [ @exprim.memory.peak-audit-20261120 ]
+    supersedes [ @exprim.memory.peak-after-20261120/1 ]
+    author "dk"
+}
+
 record exprim.memory.peak-audit-20261120/1 : observation {
     title "Where peak memory goes: clip masks, reorder window, compile-time image inflation, session RGB path"
-    state verified
+    state superseded
     scope [
         path "src/content/**",
         path "src/print/**",
@@ -292,9 +366,56 @@ record exprim.memory.peak-audit-20261120/1 : observation {
     author "dk"
 }
 
+record exprim.memory.peak-audit-20261120/2 : observation {
+    title "Where peak memory goes: clip masks, reorder window, compile-time image inflation, session RGB path"
+    state verified
+    scope [
+        path "crates/exprim-core/src/content/**",
+        path "crates/exprim-core/src/print/**",
+        path "crates/exprim-core/src/reader/session.rs",
+        path "crates/exprim-core/src/render_cpu/**",
+        path "crates/exprim-core/src/render_scheduler/**",
+        path "crates/exprim-core/src/structure/decode.rs"
+    ]
+    statement """
+        Peak working set measured with tools/render-probe (debug-fast build, Windows, 20 logical cores) on the public corpus/vector fixtures and three throwaway synthetic PDFs. A US Letter RGBA surface is 7.8 MB at 144 dpi, 33.7 MB at 300 dpi, 134.7 MB at 600 dpi; a page with nothing else going on peaks about 5 MB above its surface (page-rects 140 MB at 600 dpi).
+
+        1. Clip masks. clip-repeat.pdf (55 KB, one circular clip re-established 200 times) peaks at 216 MB / 911 MB / 3.62 GB at 144 / 300 / 600 dpi. The profiling counter render.clip.mask_bytes reads 3.47 GB in 200 prebuilt masks, while peak_live_bytes reports 134.7 MB: the engine's own peak counter does not see masks. Every consumed mask is built up front once a page has 16 or more, kept until the page ends, never shared between identical clip paths, not bounded by RenderLimits.max_page_bytes (2 GiB) and absent from the scheduler's job estimate.
+
+        2. Reorder window. A 200-page document whose first page is slow (6,000 round-joined strokes; other pages one rectangle) through RenderScheduler::render_range at default options (7 compile + 13 render workers, window 80) peaks at 637 MiB at scale 2 and 2,616 MiB at 300 dpi: 79 finished surfaces waiting behind page 0. The permit is released when the render returns, so the 4 GiB memory_limit_bytes never binds; the page-count window does. A slow emit callback fills the window the same way.
+
+        3. Non-codec images. A page drawing one 4000x5000 RGB Flate image at scale 1 (1.9 MB surface) peaks at 123 MiB: the image is inflated in full at compile time whatever the render scale, into a doubling Vec, then copied by Arc::from(Vec). Sixty pages sharing that one image XObject peak at 725 MiB working set (992 MiB commit): each compile inflates its own copy and the compiled page carries it through the queue and the render. The SharedImageCache never sees these images; only codec images (DCT, JPX, JBIG2, CCITT) go through it.
+
+        4. Session RGB path. One 600 dpi page through RenderSession peaks at 241 MB against 140 MB through CpuBackend directly: the RGBA surface and a fresh RGB plane are alive together (7 bytes per pixel). Afterwards the RGBA buffer stays parked in a thread-local worker context, with up to two further sizes (128 MiB each) in a second thread-local; neither is released when the session is dropped. Gray8 through either API peaks at 174 MB (RGBA plus the gray plane).
+
+        5. Lowered display list. Lowering flattens the whole page before any pixel is painted. round-contours.pdf at 600 dpi holds 7.66 M points and 766 k subpaths, 84 MB of arena beside a 135 MB surface (peak 218 MB); dashed-contours holds 28 MiB of capacity for 18.8 MB used. Subpath ranges are (usize, usize), 16 bytes each.
+
+        6. Read, not measured. A non-isolated group with Normal blend, opacity 255 and no soft mask in force is rendered on a seeded offscreen and copied back row by row (composite_group_seeded), so it could paint on its parent directly. The scheduler's group estimate is in user units at 1x (not scaled by the transform), Gray8 jobs are charged 1 byte per pixel against 5 actual, and the image term takes the largest image although every image decoded during lowering stays alive until the page finishes. All three print spoolers call compose_sheet (whole sheet accumulated) and the Windows spooler then builds a second full BGR copy. CpuBackendOptions.tile_size is never read: there is no banded execution.
+
+        Already done, not a finding: the bilevel summed-area table is test-only (replaced by the row-band popcount); the image cache is single-flight with one global bound; baseline JPEG streams by MCU row.
+        """
+    observed_at git:1671fddda00066c70719493ec8fcbf28202e6c78
+    method instrumented
+    watches [
+        "crates/exprim-core/src/render_cpu/exec.rs",
+        "crates/exprim-core/src/render_cpu/mask.rs",
+        "crates/exprim-core/src/render_cpu/prepared.rs",
+        "crates/exprim-core/src/render_cpu/surface.rs",
+        "crates/exprim-core/src/render_scheduler/mod.rs",
+        "crates/exprim-core/src/reader/session.rs",
+        "crates/exprim-core/src/content/lower.rs",
+        "crates/exprim-core/src/content/interpret.rs",
+        "crates/exprim-core/src/structure/decode.rs",
+        "crates/exprim-core/src/print/compose.rs"
+    ]
+    confidence high
+    supersedes [ @exprim.memory.peak-audit-20261120/1 ]
+    author "dk"
+}
+
 record exprim.memory.real-documents-20261120/1 : observation {
     title "On large real scans the whole file is read at open; render-side changes are hash-identical there"
-    state verified
+    state superseded
     scope [ path "src/render_cpu/**", path "src/source/**", path "src/structure/loader.rs" ]
     statement """
         The twenty largest PDFs of a local test directory (12 to 781 MB; scanned books with JPEG 2000, JPEG, JBIG2 and CCITT images, one mixed-raster-content book, some vector and text documents) were rendered with a probe built before any of the 2026-11-20 changes and with the current tree.
@@ -319,6 +440,38 @@ record exprim.memory.real-documents-20261120/1 : observation {
     author "dk"
 }
 
+record exprim.memory.real-documents-20261120/2 : observation {
+    title "On large real scans the whole file is read at open; render-side changes are hash-identical there"
+    state verified
+    scope [
+        path "crates/exprim-core/src/render_cpu/**",
+        path "crates/exprim-core/src/source/**",
+        path "crates/exprim-core/src/structure/loader.rs"
+    ]
+    statement """
+        The twenty largest PDFs of a local test directory (12 to 781 MB; scanned books with JPEG 2000, JPEG, JBIG2 and CCITT images, one mixed-raster-content book, some vector and text documents) were rendered with a probe built before any of the 2026-11-20 changes and with the current tree.
+
+        Identity: first six pages of 19 documents at scales 0.5 and 1.0, RGBA and Gray8, fresh backend, reused backend and the parallel scheduler: 228 configurations, 0 differ, with the default chunk size and with a flush after every op. The mixed-raster-content book (eight pages, three scales): 18 configurations, 0 differ, also with the chunk size and the clip-mask budget forced to zero. This is the first identity check of these changes on codec images.
+
+        Peak working set, six pages in turn on one thread at 150 dpi, before and now: unchanged to within 1 percent on 16 of 19 documents (for example 1,171 and 1,171 MB; 404 and 405 MB), lower on three (603 to 565, 275 to 269, 55 to 51 MB). The mixed-raster-content book: 302 and 300 MB. Through the scheduler that book varies from 360 to 470 MiB run to run in both builds, so no difference is measurable there.
+
+        What dominates on the large scans is not rendering. After open, before any page is rendered, the working set equals the file size (787 MB for a 781 MB file, 584 for 578, 298 for 292, 244 for 238) while committed memory is 2 to 4 MB, and open takes 0.6 to 1.9 s. In the file examined, startxref points at binary data, so the loader falls back to searching the whole file backwards for the xref keyword, byte by byte, through the memory map. The pages are file-backed and can be dropped by the operating system, but they are resident, and a session opened from in-memory bytes holds them outright. Rendering one page then adds 12 to 28 MB of committed memory.
+
+        An intermediate build regressed the mixed-raster-content book from 302 to 391 MB over eight pages. Two causes, both fixed: the buffer pool kept one buffer per distinct page size (the pages all differ), and chunked rendering allocated the page surface before lowering, so it sat beside each image decode.
+        """
+    observed_at git:1671fddda00066c70719493ec8fcbf28202e6c78
+    method instrumented
+    watches [
+        "crates/exprim-core/src/structure/loader.rs",
+        "crates/exprim-core/src/render_cpu/surface.rs",
+        "crates/exprim-core/src/render_cpu/prepared.rs"
+    ]
+    confidence high
+    derived_from [ @exprim.memory.peak-after-20261120 ]
+    supersedes [ @exprim.memory.real-documents-20261120/1 ]
+    author "dk"
+}
+
 record exprim.obs.truncated-scan-no-catalog/1 : observation {
     title "Truncated scans failed with NoCatalog although the orphan-page recovery already existed"
     state verified
@@ -333,7 +486,7 @@ record exprim.obs.truncated-scan-no-catalog/1 : observation {
 
 record exprim.observation.defects-seen-in-flat-control-flow-review/1 : observation {
     title "Pre-existing defects seen during the flat-control-flow review, kept as they were"
-    state verified
+    state superseded
     statement """
         The review kept behaviour frozen, so these were left as found. exprim: (1) src/print/mod.rs PageRange::resolve walks start..=end even when end is far past the page count, so an end of u32::MAX costs about four billion iterations. (2) src/render_cpu/stroke.rs dash_polyline would not terminate on a NaN dash entry, if the parser can let one through. (3) src/render_cpu/prepared.rs: the tiling-pattern arm of stroke lowering skips the per-op bookkeeping (extent, row clamp, origin stamp), which may drop such a stroke in later strips; not verified. (4) Unchecked arithmetic on hostile values in src/content/interpret.rs (Differences code increment, CID width list index), src/function/mod.rs (bitshift of i64::MIN) and src/color/icc.rs (curv table offset). jbig2enc-rust: (5) planning's global_symbol_indices is a clone of multi_page_candidates, so two diagnostics are always empty. (6) unify_apply's should_keep_text_local_symbol always returns false, so the local-rescue paths in planning are dead, and alias_candidate has an if with identical branches. (7) tests/roundtrip_after_fix.rs panics when jbig2dec is absent instead of skipping. (8) examples/generic_decode_timing.rs lacks required-features and breaks --all-targets builds without decode.
         """
@@ -348,6 +501,27 @@ record exprim.observation.defects-seen-in-flat-control-flow-review/1 : observati
     ]
     confidence medium
     derived_from [ @exprim.work.flat-control-flow-review ]
+    author "Claude"
+}
+
+record exprim.observation.defects-seen-in-flat-control-flow-review/2 : observation {
+    title "Pre-existing defects seen during the flat-control-flow review, kept as they were"
+    state verified
+    statement """
+        The review kept behaviour frozen, so these were left as found. exprim: (1) src/print/mod.rs PageRange::resolve walks start..=end even when end is far past the page count, so an end of u32::MAX costs about four billion iterations. (2) src/render_cpu/stroke.rs dash_polyline would not terminate on a NaN dash entry, if the parser can let one through. (3) src/render_cpu/prepared.rs: the tiling-pattern arm of stroke lowering skips the per-op bookkeeping (extent, row clamp, origin stamp), which may drop such a stroke in later strips; not verified. (4) Unchecked arithmetic on hostile values in src/content/interpret.rs (Differences code increment, CID width list index), src/function/mod.rs (bitshift of i64::MIN) and src/color/icc.rs (curv table offset). jbig2enc-rust: (5) planning's global_symbol_indices is a clone of multi_page_candidates, so two diagnostics are always empty. (6) unify_apply's should_keep_text_local_symbol always returns false, so the local-rescue paths in planning are dead, and alias_candidate has an if with identical branches. (7) tests/roundtrip_after_fix.rs panics when jbig2dec is absent instead of skipping. (8) examples/generic_decode_timing.rs lacks required-features and breaks --all-targets builds without decode.
+        """
+    observed_at git:658a75edfa9926a48cf9551fab1c11e219f0d965
+    method manual
+    watches [
+        "crates/exprim-core/src/print/mod.rs",
+        "crates/exprim-core/src/render_cpu/stroke.rs",
+        "crates/exprim-core/src/render_cpu/prepared.rs",
+        "codecs/jbig2enc-rust/src/encode/document/symbol/planning.rs",
+        "codecs/jbig2enc-rust/src/encode/document/symbol/unify_apply.rs"
+    ]
+    confidence medium
+    derived_from [ @exprim.work.flat-control-flow-review ]
+    supersedes [ @exprim.observation.defects-seen-in-flat-control-flow-review/1 ]
     author "Claude"
 }
 
@@ -378,13 +552,26 @@ record exprim.observation.mcp-vision-costs/1 : observation {
 
 record exprim.observation.tint-alternate-recursion-budget-reset/1 : observation {
     title "Tint alternate resolution reset the colour-space recursion budget"
-    state verified
+    state superseded
     statement """
         Baseline display compilation overflowed the stack on a circular named spot alternate. Tint-space construction called the top-level image colour resolver for its alternate, which restarted depth accounting; the image resolver could call tint construction again. The paired print regression exercises baseline compilation first and then checks that inspection reports a bounded metadata error.
         """
     observed_at git:3657aaa799dc454e80cff7712664a278f6d5887f
     method command
     watches [ "src/content/interpret.rs" ]
+    author "dk"
+}
+
+record exprim.observation.tint-alternate-recursion-budget-reset/2 : observation {
+    title "Tint alternate resolution reset the colour-space recursion budget"
+    state verified
+    statement """
+        Baseline display compilation overflowed the stack on a circular named spot alternate. Tint-space construction called the top-level image colour resolver for its alternate, which restarted depth accounting; the image resolver could call tint construction again. The paired print regression exercises baseline compilation first and then checks that inspection reports a bounded metadata error.
+        """
+    observed_at git:3657aaa799dc454e80cff7712664a278f6d5887f
+    method command
+    watches [ "crates/exprim-core/src/content/interpret.rs" ]
+    supersedes [ @exprim.observation.tint-alternate-recursion-budget-reset/1 ]
     author "dk"
 }
 
@@ -403,7 +590,7 @@ record exprim.observation.xref-rebuild-touches-whole-mmap/1 : observation {
 
 record exprim.observation.xref-rebuild-touches-whole-mmap/2 : observation {
     title "Xref rebuild over an MmapSource pulled the whole file into the working set (fixed upstream by 72357682)"
-    state verified
+    state superseded
     statement """
         At rev 1671fdd, opening a 781 MB PDF with a wrong startxref (rebuilt by full object scan) via MmapSource + DocumentSnapshot took 1.87 s and left 750 MB working set but 2 MB private. At 72357682 the same open takes 16 ms and 11 MB WS: no longer reproduces. Rendering after open is modest: ~89 MB private after 22 tiled 1400 px pages, ~136 MB after all 808 pages at 160 px (bounded caches incl. the 96 MiB SharedImageCache). The remaining full-file read at that rev came from page compile, tracked in exprim.work.compile-without-reading-image-bytes.
         """
@@ -412,6 +599,24 @@ record exprim.observation.xref-rebuild-touches-whole-mmap/2 : observation {
     watches [ "src/source/**", "src/document/**", "src/syntax/**" ]
     confidence high
     supersedes [ @exprim.observation.xref-rebuild-touches-whole-mmap/1 ]
+    author "dk"
+}
+
+record exprim.observation.xref-rebuild-touches-whole-mmap/3 : observation {
+    title "Xref rebuild over an MmapSource pulled the whole file into the working set (fixed upstream by 72357682)"
+    state verified
+    statement """
+        At rev 1671fdd, opening a 781 MB PDF with a wrong startxref (rebuilt by full object scan) via MmapSource + DocumentSnapshot took 1.87 s and left 750 MB working set but 2 MB private. At 72357682 the same open takes 16 ms and 11 MB WS: no longer reproduces. Rendering after open is modest: ~89 MB private after 22 tiled 1400 px pages, ~136 MB after all 808 pages at 160 px (bounded caches incl. the 96 MiB SharedImageCache). The remaining full-file read at that rev came from page compile, tracked in exprim.work.compile-without-reading-image-bytes.
+        """
+    observed_at git:72357682adbfbb850a914457f2d9de383a9dd921
+    method command
+    watches [
+        "crates/exprim-core/src/source/**",
+        "crates/exprim-core/src/document/**",
+        "crates/exprim-core/src/syntax/**"
+    ]
+    confidence high
+    supersedes [ @exprim.observation.xref-rebuild-touches-whole-mmap/2 ]
     author "dk"
 }
 
@@ -500,7 +705,7 @@ record exprim.renderer.attribution-20261110/2 : observation {
 
 record exprim.renderer.attribution-20261110/3 : observation {
     title "Where CPU render time goes on dense vectors, tables and text (G0)"
-    state verified
+    state superseded
     statement """
         Measured on a 38-document corpus with stage timers, work counters and
         sampled profiles (full report kept locally, not published):
@@ -530,5 +735,40 @@ record exprim.renderer.attribution-20261110/3 : observation {
     method instrumented
     watches [ "src/render_cpu/**" ]
     supersedes [ @exprim.renderer.attribution-20261110/2 ]
+    author "dk"
+}
+
+record exprim.renderer.attribution-20261110/4 : observation {
+    title "Where CPU render time goes on dense vectors, tables and text (G0)"
+    state verified
+    statement """
+        Measured on a 38-document corpus with stage timers, work counters and
+        sampled profiles (full report kept locally, not published):
+
+        - Dense map anchor: 72% of render time was tiling patterns. 60
+          pattern-painted draws became 79,447 tile instances while 11% of the
+          tiled pixels were visible through the draws' shapes.
+        - Clip masks: one page spent 96% of 4.3 s rasterizing 27.5 million rows
+          to build 7,002 masks of about 6 KB each.
+        - Vector tables: 62% of render time was the compact kernel sweeping
+          every interior cell of plain rectangles.
+        - Strokes and curves: every cubic takes 16 segments and every round join
+          a 16-gon at every flattened vertex; on a stroke-heavy diagram 80% of
+          edges are join disks and 97% of interior vertices are smooth.
+        - Text: a warm page is 56% glyph-cache lookup during lowering and 30%
+          blits; through RenderSession 47% is RGBA to RGB packing.
+        - Compile is outside warm figures but is 36.5% of a first pass over
+          table pages and 22.4% over text pages.
+        - After the G1 changes the map is 55% coverage kernel and 24% lowering;
+          the tile cull test is 5.7%; about 10% of samples are under the
+          allocator; libm rounding is 1.5% and trig 0.1%.
+
+        Absolute times drifted with machine load during the session; shares and
+        paired ratios are the reliable figures.
+        """
+    observed_at git:88c1e0947f57a9a04b505207fcbb72c65047d769
+    method instrumented
+    watches [ "crates/exprim-core/src/render_cpu/**" ]
+    supersedes [ @exprim.renderer.attribution-20261110/3 ]
     author "dk"
 }

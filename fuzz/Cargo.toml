@@ -18,7 +18,7 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4"
 
-exprim = { path = ".." }
+exprim = { path = "..", features = ["color"] }
 
 # Prevent this from being interpreted as part of the parent workspace.
 [workspace]
@@ -85,6 +85,13 @@ bench = false
 [[bin]]
 name = "text_extract"
 path = "fuzz_targets/text_extract.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "icc_profile"
+path = "fuzz_targets/icc_profile.rs"
 test = false
 doc = false
 bench = false
