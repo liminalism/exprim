@@ -157,7 +157,7 @@ dependencies = [
 
 [[package]]
 name = "exprim"
-version = "0.4.5"
+version = "0.4.6"
 dependencies = [
  "bitflags",
  "crossbeam-channel",
