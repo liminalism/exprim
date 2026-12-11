@@ -538,7 +538,7 @@ fn write_ppm(path: &str, page: &exprim::render_api::HostPage) -> Result<()> {
         let row = &page.pixels[y * page.stride..y * page.stride + page.width as usize * bpp];
         match page.format {
             OutputFormat::Rgba8PremultipliedSrgb => {
-                for px in row.chunks_exact(4) {
+                for px in row.as_chunks::<4>().0 {
                     f.write_all(&px[..3])?;
                 }
             }

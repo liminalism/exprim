@@ -1,31 +1,22 @@
 [package]
 name = "exprim"
-version = "0.4.6"
+version = "0.5.0"
 edition = "2024"
 rust-version = "1.97"
-license = "MIT"
+license = "MIT OR Apache-2.0"
 description = "A concurrent, memory-bounded PDF reader and renderer: parse, extract text, and rasterize pages on an immutable document snapshot"
 repository = "https://github.com/liminalism/exprim"
 readme = "README.md"
 keywords = ["pdf", "render", "rasterizer", "text-extraction", "document"]
 categories = ["graphics", "rendering", "parser-implementations", "text-processing"]
-build = "build.rs"
-# Allowlist, not denylist: the package carries the library, its build script
-# and the data both embed, and the notices; nothing else. Integration tests,
-# fixtures, benches, examples, the corpus, fuzz targets, differential tools,
-# dev notes and the codec checkouts stay in the repository.
+# Allowlist, not denylist: the facade crate carries its thin re-export root and
+# the repository notices; the engine lives in `crates/exprim-core`.
 include = [
     "/src/**/*.rs",
-    "/src/font/cmap_data/**",
-    "/build.rs",
-    "/fonts/*.otf",
-    "/fonts/README.md",
-    "/upstream/pdfium/LICENSE",
-    "/upstream/pdfium/README.md",
-    "/upstream/pdfium/core/**",
     "/README.md",
     "/CHANGELOG.md",
     "/LICENSE-MIT",
+    "/LICENSE-APACHE",
     "/THIRD-PARTY-NOTICES.md",
 ]
 
@@ -42,41 +33,47 @@ doctest = true
 [features]
 default = []
 # Office printing: imposition, sheet composition, CUPS / winspool spooling.
-print = ["dep:windows"]
+print = ["exprim-core/print"]
+# Alias for `print` distinguishing office spooling from prepress workflows.
+office-print = ["print"]
 # Per-stage timers (document, content, image, raster, scheduler).
-profiling = []
+profiling = ["exprim-core/profiling"]
 # Synthetic PDF builders and the corpus locator used by this repository's
 # tests and by in-tree consumers' tests. No semver promise.
-test-support = []
+test-support = ["exprim-core/test-support"]
+# Pure-Rust CIE colorimetry, bounded ICC v2/v4 parsing, and native CMM.
+color = ["dep:exprim-color"]
+# Press round trips, bounded gamut search, TAC/GCR ink tables, DeviceLink export.
+ink = ["color", "dep:exprim-ink"]
+# CGATS measurement parsing and ISO 12647-7 verification.
+measure = ["color", "dep:exprim-ink"]
+# Static PDF colour inventory, print preflight, and document session boundary.
+prepress = ["color", "dep:exprim-prepress"]
+# Approximate press-to-display soft proofing and background export worker.
+proof = ["prepress", "exprim-prepress/proof"]
+# Bounded native/Ghostscript plate separations, plate proofing, and spot previews.
+separation = ["prepress", "proof", "exprim-prepress/separation"]
+# All pure-Rust capabilities (zero moxcms, zero lcms2-sys).
+full = ["color", "ink", "measure", "prepress", "proof", "separation"]
+# Optional differential test oracles (never enabled by `default` or `full`).
+oracle-mox = ["color", "exprim-color/oracle-mox"]
+oracle-lcms = ["color", "exprim-color/oracle-lcms"]
 
 [dependencies]
-bitflags = "2.9.3"
-crossbeam-channel = "0.5"
-flate2 = { version = "1.1.9", features = ["zlib-rs"] }
-foldhash = "0.2.0"
-jbig2enc-rust = { version = "0.6.3", path = "codecs/jbig2enc-rust", default-features = false, features = ["decode"] }
-jp2lam = { version = "0.4.0", path = "codecs/jp2lam", default-features = false }
-jpeg-encoder = { version = "=0.7.1", features = ["simd"] }
-memmap2 = "0.9"
-png = "0.18"
-rayon = "1.11.0"
-skrifa = "0.49.0"
-thiserror = "2.0.18"
-
-[target.'cfg(windows)'.dependencies]
-windows = { version = "0.62.2", default-features = false, optional = true, features = [
-    "Win32_Foundation",
-    "Win32_Graphics_Gdi",
-    "Win32_Graphics_Printing",
-    # StartDocW / StartPage / EndPage / EndDoc / DeviceCapabilitiesW live here
-    # in windows-rs rather than under Win32_Graphics_Printing.
-    "Win32_Storage_Xps",
-] }
+exprim-core = { version = "0.5.0", path = "crates/exprim-core" }
+exprim-color = { version = "0.5.0", path = "crates/exprim-color", optional = true }
+exprim-ink = { version = "0.5.0", path = "crates/exprim-ink", optional = true }
+exprim-prepress = { version = "0.5.0", path = "crates/exprim-prepress", optional = true }
 
 [dev-dependencies]
 # Turns on the test builders for this package's own integration tests.
 exprim = { path = ".", features = ["test-support"] }
+flate2 = { version = "1.1.9", features = ["zlib-rs"] }
 hayro-ccitt = "0.3"
+jp2lam = { version = "0.4.0", path = "codecs/jp2lam", default-features = false }
+jpeg-encoder = { version = "=0.7.1", features = ["simd"] }
+png = "0.18"
+skrifa = "0.49.0"
 tempfile = "3.27.0"
 
 [[test]]
@@ -95,6 +92,10 @@ required-features = ["print"]
 name = "print_spool"
 required-features = ["print"]
 
+[[test]]
+name = "unified_facade"
+required-features = ["full"]
+
 [[bench]]
 name = "raster"
 harness = false
@@ -104,11 +105,25 @@ workspace = true
 
 [workspace]
 resolver = "2"
-members = ["cli", "chaos-tests"]
+members = [
+    "crates/exprim-core",
+    "crates/exprim-color",
+    "crates/exprim-ink",
+    "crates/exprim-prepress",
+    "crates/exprim-ffi",
+    "cli",
+    "chaos-tests",
+]
 # Own build graphs: the MCP/CLI agent (links lege-ocr from the sibling
 # Lege-ecosystem checkout), cargo-fuzz targets, the PDFium differential
 # tools, and the codecs (published on their own).
-exclude = ["agent", "fuzz", "tools", "codecs"]
+exclude = [
+    "agent",
+    "fuzz",
+    "tools",
+    "codecs",
+    "apps",
+]
 
 [workspace.lints.rust]
 unsafe_code = "warn"

@@ -1,0 +1,19 @@
+schema_version = 1
+name = "digital-rgb-allowed"
+description = "Digital print checks with device and tagged RGB allowed"
+
+[document]
+forbid_encryption = true
+forbid_javascript = true
+
+[fonts]
+require_embedded = true
+
+[images]
+min_color_gray_ppi = 150.0
+warn_color_gray_ppi = 250.0
+min_monochrome_mask_ppi = 600.0
+
+[ink_and_overprint]
+forbid_registration_color_on_content = true
+warn_white_knockout_overprint = true

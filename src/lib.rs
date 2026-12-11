@@ -146,9 +146,24 @@
 //!
 //! ## Features
 //!
-//! - `print`: office printing (paper, margins, scaling, N-up, booklets,
-//!   duplex, page ranges; CUPS and Windows spooling) in the `print` module.
+//! - `print` (alias `office-print`): office printing (paper, margins, scaling,
+//!   N-up, booklets, duplex, page ranges; CUPS and Windows spooling) in the
+//!   `print` module.
 //! - `profiling`: per-stage timers for benchmark tooling.
+//! - `color`: pure-Rust CIE colorimetry (`cie`), bounded ICC v2/v4 parsing
+//!   (`icc`), and native stage-compiled color management (`cmm`).
+//! - `ink`: press round trips, bounded gamut search (`gamut`), TAC/GCR ink
+//!   tables, and ICC DeviceLink export (`ink`).
+//! - `measure`: CGATS measurement parsing and ISO 12647-7 verification
+//!   (`measure`).
+//! - `prepress`: static PDF colour inventory, print preflight, and bounded
+//!   document sessions (`prepress`).
+//! - `proof`: approximate press-to-display soft proofing and multipage export
+//!   workers (`proof`).
+//! - `separation`: bounded native/Ghostscript plate separations, plate-backed
+//!   proofing, and provenance-labeled spot previews (`plates`, `separation`).
+//! - `full`: enables all pure-Rust capabilities (`color`, `ink`, `measure`,
+//!   `prepress`, `proof`, `separation`) with zero C/foreign CMM dependencies.
 //!
 //! ## Stability
 //!
@@ -160,58 +175,139 @@
 #![warn(missing_docs)]
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
+pub use exprim_core::*;
+
 // Engine layers; `docs/ARCHITECTURE.md` lists them leaf first. Nothing below
 // `page_ir` imports render types.
 #[doc(hidden)]
-pub mod color;
+pub use exprim_core::color;
 #[doc(hidden)]
-pub mod content;
+pub use exprim_core::content;
 #[doc(hidden)]
-pub mod doctor;
+pub use exprim_core::doctor;
 #[doc(hidden)]
-pub mod document;
+pub use exprim_core::document;
 #[doc(hidden)]
-pub mod font;
+pub use exprim_core::font;
 #[doc(hidden)]
-pub mod function;
+pub use exprim_core::function;
 #[doc(hidden)]
-pub mod geom;
+pub use exprim_core::geom;
 #[doc(hidden)]
-pub mod image;
+pub use exprim_core::image;
 #[doc(hidden)]
-pub mod object;
+pub use exprim_core::object;
 #[doc(hidden)]
-pub mod page_ir;
+pub use exprim_core::page_ir;
 #[doc(hidden)]
-pub mod postprocess;
+pub use exprim_core::postprocess;
 #[doc(hidden)]
-pub mod profiling;
+pub use exprim_core::profiling;
 #[doc(hidden)]
-pub mod render_api;
+pub use exprim_core::render_api;
 #[doc(hidden)]
-pub mod render_cpu;
+pub use exprim_core::render_cpu;
 #[doc(hidden)]
-pub mod render_scheduler;
+pub use exprim_core::render_scheduler;
 #[doc(hidden)]
-pub mod security;
+pub use exprim_core::security;
 #[doc(hidden)]
-pub mod source;
+pub use exprim_core::source;
 #[doc(hidden)]
-pub mod structure;
+pub use exprim_core::structure;
 #[doc(hidden)]
-pub mod syntax;
+pub use exprim_core::syntax;
 #[doc(hidden)]
-pub mod text;
+pub use exprim_core::text;
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(feature = "test-support")]
 #[doc(hidden)]
-pub mod test_support;
+pub use exprim_core::test_support;
 
-mod reader;
-pub use reader::*;
-
-pub mod inspect;
+pub use exprim_core::inspect;
 #[cfg(feature = "print")]
 #[cfg_attr(docsrs, doc(cfg(feature = "print")))]
-pub mod print;
-pub mod print_ir;
+pub use exprim_core::print;
+pub use exprim_core::print_ir;
+
+#[cfg(feature = "color")]
+#[cfg_attr(docsrs, doc(cfg(feature = "color")))]
+pub use exprim_color::{cie, cmm, icc};
+
+#[cfg(feature = "ink")]
+#[cfg_attr(docsrs, doc(cfg(feature = "ink")))]
+pub use exprim_ink::{gamut, ink};
+
+#[cfg(feature = "measure")]
+#[cfg_attr(docsrs, doc(cfg(feature = "measure")))]
+pub use exprim_ink::measure;
+
+/// Static PDF colour inventory, print preflight, and bounded document sessions.
+#[cfg(feature = "prepress")]
+#[cfg_attr(docsrs, doc(cfg(feature = "prepress")))]
+pub mod prepress {
+    #[cfg(feature = "separation")]
+    pub use exprim_prepress::CompositedTacOptions;
+    pub use exprim_prepress::{
+        ABI_MINOR_VERSION, ABI_VERSION, ArgumentError, AttributedDraw, Cancellation, ColorRules,
+        ColorShift, DEFAULT_STRIP_BUDGET, DIGITAL_RGB_PROFILE, DocumentRef, DocumentRules,
+        DrawInventory, EngineIdentity, Error, Finding, FindingAttribution, FindingCode, FontRules,
+        GeometryRules, IccSummary, ImageRules, InkRules, InspectError, InspectLimits,
+        InspectionEnvelope, InspectionReport, MAX_PDF_BYTES, MAX_PROFILE_BYTES, MAX_RULES_BYTES,
+        NativePlateOptions, ObjectAttribution, ObjectRef, Operation, OperationEnvelope,
+        OutputIntentSummary, PageBoxes, PageInventory, PaintInventory, PixelDrawContribution,
+        PlateBlendMode, PlateStrip, PreflightEnvelope, PreflightProfile, PreflightReport,
+        PreflightRequest, PreparedPlates, PrintDocument, ProfileError, ProfileIdentity,
+        ProfileSource, RasterShift, ReportEnvelope, ReproductionLocation, ReproductionReport,
+        SCHEMA_VERSION, Severity, SimulationTarget, SourceIdentity, SpotColorant, TacScope,
+        UnsupportedFeature, inspect_document, inspect_json, inspect_with_simulation, preflight,
+        preflight_bytes, preflight_document, preflight_json, preflight_with_simulation,
+    };
+}
+
+/// Press-to-display soft proofing, reusable proof sessions, and multipage export workers.
+#[cfg(feature = "proof")]
+#[cfg_attr(docsrs, doc(cfg(feature = "proof")))]
+pub mod proof {
+    pub use exprim_prepress::f16;
+    #[cfg(feature = "separation")]
+    pub use exprim_prepress::plate_proof;
+    pub use exprim_prepress::{
+        DISPLAY_ICC_ENCODED, ExportJob, ExportMetrics, ExportOutcome, ExportReport, ExportWorker,
+        MAX_PROOF_DPI, MAX_PROOF_PIXELS, ProofBuffer, ProofConfig, ProofFormat, ProofImage,
+        ProofIntent, ProofMode, ProofPixels, ProofProvenance, ProofRequest, ProofSession,
+    };
+}
+
+/// Bounded native ink plate preparation, strip compositing, and plate-backed proofing.
+#[cfg(feature = "separation")]
+#[cfg_attr(docsrs, doc(cfg(feature = "separation")))]
+pub mod plates {
+    pub use exprim_prepress::PreparedPlates;
+    pub use exprim_prepress::native_plates::{
+        NativePagePlates, NativePlateError, NativePlateOptions, PixelDrawContribution,
+        RectanglePlates,
+    };
+    pub use exprim_prepress::plate_proof::{
+        self, AuthoredSpotSamples, AuthoredSpotSpec, DEFAULT_GAMUT_THRESHOLD_DE00,
+        DEFAULT_TAC_LIMIT_PERCENT, MAX_ATTRIBUTION_DEPTH, MAX_PLATE_PROOF_PIXELS,
+        NamedColorLibrary, PageGeometry, PixelReadout, PlateMask, PlatePlane, PlateProofBuffer,
+        PlateProofImage, PlateProofProvenance, PlateProofSession, PlateSet, PlateViewMode,
+        SpotOverprintModel, SpotPreviewPolicy, SpotPreviewProvenance, SpotPreviewTier, SpotReadout,
+        TacPageScan, TacScopeScan, attribute_external_pixel, attribute_native_pixel,
+        render_plate_without_press, render_plate_without_press_buffer, sample_plates_only,
+        spot_preview,
+    };
+    pub use exprim_prepress::plates::{
+        InkPaint, PaintMode, PlateBlendMode, PlateError, PlateGroupStack, PlateLayout, PlateStrip,
+        StripSoftMask, blend_u16, mul_u16,
+    };
+}
+
+/// Plate separation orchestration and typed backend fallback (native and Ghostscript).
+#[cfg(feature = "separation")]
+#[cfg_attr(docsrs, doc(cfg(feature = "separation")))]
+pub mod separation {
+    pub use exprim_prepress::CompositedTacOptions;
+    pub use exprim_prepress::separation::*;
+}

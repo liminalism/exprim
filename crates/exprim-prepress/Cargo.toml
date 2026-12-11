@@ -1,0 +1,66 @@
+[package]
+name = "exprim-prepress"
+version = "0.5.0"
+edition = "2024"
+rust-version = "1.97"
+license = "MIT OR Apache-2.0"
+description = "PDF colour inventory, print preflight, soft proofing, and bounded native plate separation"
+repository = "https://github.com/liminalism/exprim"
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"
+unused_imports = "warn"
+
+[lints.clippy]
+cognitive_complexity = "warn"
+dbg_macro = "warn"
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+
+[features]
+default = []
+proof = []
+separation = ["proof", "dep:png", "dep:tempfile", "dep:tiff"]
+oracle-lcms = ["exprim-color/oracle-lcms"]
+oracle-mox = ["exprim-color/oracle-mox"]
+
+[dependencies]
+exprim-color = { version = "0.5.0", path = "../exprim-color" }
+exprim-core = { version = "0.5.0", path = "../exprim-core" }
+png = { version = "0.18", optional = true }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tempfile = { version = "3", optional = true }
+thiserror = "2"
+tiff = { version = "0.11.3", default-features = false, features = ["lzw"], optional = true }
+toml = "1"
+
+[dev-dependencies]
+exprim-core = { version = "0.5.0", path = "../exprim-core", features = ["test-support"] }
+
+[[test]]
+name = "composited_tac"
+required-features = ["separation"]
+
+[[test]]
+name = "m6_native_separation"
+required-features = ["separation"]
+
+[[test]]
+name = "plate_proof"
+required-features = ["separation"]
+
+[[test]]
+name = "proof_session"
+required-features = ["proof"]
+
+[[test]]
+name = "separation_gs_hardening"
+required-features = ["separation"]
+
+[[test]]
+name = "spot_preview"
+required-features = ["separation"]

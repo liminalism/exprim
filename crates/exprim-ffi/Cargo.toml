@@ -1,0 +1,34 @@
+[package]
+name = "exprim-ffi"
+version = "0.5.0"
+edition = "2024"
+rust-version = "1.97"
+license = "MIT OR Apache-2.0"
+description = "Audited C ABI for exprim print inspection, preflight, proofing, and plate rendering"
+repository = "https://github.com/liminalism/exprim"
+
+# This crate is the single audited C ABI boundary in the workspace and
+# therefore defines its own lint table rather than inheriting `unsafe_code`.
+[lib]
+crate-type = ["rlib", "cdylib", "staticlib"]
+
+[lints.rust]
+missing_debug_implementations = "warn"
+unused_imports = "warn"
+
+[lints.clippy]
+cognitive_complexity = "warn"
+undocumented_unsafe_blocks = "warn"
+dbg_macro = "warn"
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+
+[features]
+default = []
+oracle-lcms = ["exprim/oracle-lcms"]
+
+[dependencies]
+exprim = { version = "0.5.0", path = "../..", features = ["full"] }
+png = "0.18"
+serde_json = "1"

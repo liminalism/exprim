@@ -209,7 +209,7 @@ impl Census {
             jpx_in_file += 1;
             self.record_stream(path, n, &data);
         }
-        if self.files_done % 20 == 0 {
+        if self.files_done.is_multiple_of(20) {
             eprintln!(
                 "... {} files, {} jpx, {} ok",
                 self.files_done, self.jpx_total, self.decoded

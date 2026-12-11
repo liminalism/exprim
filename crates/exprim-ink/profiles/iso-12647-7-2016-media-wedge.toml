@@ -1,0 +1,13 @@
+schema_version = 1
+id = "iso-12647-7-2016-media-wedge-colorimetric"
+source = "Fogra Extra 36, table 3 (media wedge colour limits for ISO 12647-7:2016)"
+mean_delta_e00 = 2.5
+max_delta_e00 = 5.0
+paper_delta_e00 = 3.0
+primary_delta_e00 = 3.0
+cmy_delta_h_ab = 2.5
+gray_mean_delta_ch = 2.0
+gray_max_delta_ch = 3.5
+# Composed gray CMYK recipes from the Fogra MediaWedge v3 characterization subsets.
+gray_cmyk_recipes = [[10, 6, 6, 0], [20, 12, 12, 0], [40, 27, 27, 0], [60, 45, 45, 0], [80, 65, 65, 0], [100, 85, 85, 0]]
+required_conditions = { mode = "M1", illuminant = "D50", observer = "2", backing = "WHITE" }

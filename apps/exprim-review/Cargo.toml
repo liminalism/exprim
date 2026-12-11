@@ -1,0 +1,30 @@
+[package]
+name = "exprim-review"
+version = "0.5.0"
+edition = "2024"
+rust-version = "1.97"
+license = "MIT OR Apache-2.0"
+description = "Desktop print review: preflight findings, approximate proof, plate simulation and pixel readout for a PDF, with an exportable JSON report."
+repository = "https://github.com/liminalism/exprim"
+publish = false
+
+# Standalone workspace root so clean SDK builds at the repository root do not
+# require the sibling LiminalKit checkout.
+[workspace]
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+
+[lints]
+workspace = true
+
+[dependencies]
+liminalkit = { path = "../../../liminalkit/crates/liminalkit" }
+exprim = { path = "../..", features = ["full"] }
+serde_json = "1"
+tempfile = "3"

@@ -561,7 +561,7 @@ fn write_png_uncompressed(path: &Path, page: &HostPage) -> Result<u64> {
             // Premultiplied over an opaque white background: alpha is 255, so
             // the RGB triple is already the final color.
             OutputFormat::Rgba8PremultipliedSrgb => {
-                for px in row.chunks_exact(4) {
+                for px in row.as_chunks::<4>().0 {
                     raw.extend_from_slice(&px[..3]);
                 }
             }
@@ -676,7 +676,7 @@ fn peak_rss_bytes() -> Option<u64> {
     // size, so the callee writes only within it. The call does not retain the
     // pointer.
     let ok = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, cb) };
-    (ok != 0).then(|| counters.peak_working_set_size as u64)
+    (ok != 0).then_some(counters.peak_working_set_size as u64)
 }
 
 #[cfg(not(any(target_os = "linux", windows)))]

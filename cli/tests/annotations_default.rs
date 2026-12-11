@@ -70,7 +70,9 @@ fn cli_render_paints_annotations_without_flags() {
     // The annotation appearance is the only content; a default render must
     // show red pixels (R high, G/B low) somewhere.
     let red = out[body_start..]
-        .chunks_exact(3)
+        .as_chunks::<3>()
+        .0
+        .iter()
         .filter(|px| px[0] > 200 && px[1] < 80 && px[2] < 80)
         .count();
     assert!(

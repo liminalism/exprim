@@ -97,7 +97,7 @@ fn fixture() -> Vec<u8> {
     // A non-square, high-frequency greyscale JPEG: minified draws decode it
     // at a reduced DCT scale chosen from the footprint.
     let samples: Vec<u8> = (0..256u32 * 64)
-        .map(|i| (((i % 256) * 37 ^ (i / 256) * 91).wrapping_mul(13) & 0xff) as u8)
+        .map(|i| ((((i % 256) * 37) ^ ((i / 256) * 91)).wrapping_mul(13) & 0xff) as u8)
         .collect();
     let jpeg = exprim::image::jpeg::encoder::write_jpeg(&samples, 256, 64, false, 90, false)
         .expect("encode jpeg");

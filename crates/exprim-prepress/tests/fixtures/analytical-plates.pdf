@@ -1,0 +1,39 @@
+%PDF-1.7
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R >>
+endobj
+2 0 obj
+<< /Type /Pages /Kids [3 0 R] /Count 1 >>
+endobj
+3 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 40 30] /Contents 4 0 R /Resources << /ExtGState << /Overprint 5 0 R >> /ColorSpace << /Spot [/Separation /Brand /DeviceCMYK 6 0 R] >> >> >>
+endobj
+4 0 obj
+<< /Length 95 >>
+stream
+1 0 0 0 k 4 10 8 10 re f
+/Overprint gs
+0 1 0 0 k 8 10 4 10 re f
+/Spot cs 1 scn 18 10 8 10 re f
+endstream
+endobj
+5 0 obj
+<< /Type /ExtGState /op true /OP true /OPM 1 >>
+endobj
+6 0 obj
+<< /FunctionType 2 /Domain [0 1] /C0 [0 0 0 0] /C1 [0 0 1 0] /N 1 >>
+endobj
+xref
+0 7
+0000000000 65535 f 
+0000000009 00000 n 
+0000000058 00000 n 
+0000000115 00000 n 
+0000000314 00000 n 
+0000000458 00000 n 
+0000000521 00000 n 
+trailer
+<< /Root 1 0 R /Size 7 >>
+startxref
+605
+%%EOF
