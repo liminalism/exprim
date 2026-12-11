@@ -1037,3 +1037,111 @@ fn mutated_pdf_bytes_never_panic_in_coverage_pipeline() {
         let _ = plan.emit_strip(0..strip_end, &limits, &mut |_| Ok::<(), ()>(()));
     }
 }
+
+#[test]
+fn translated_and_scaled_transparency_group_bounds_not_double_transformed() {
+    let mut pdf = PdfBuilder::new();
+    pdf.add_object(1, "<< /Type /Catalog /Pages 2 0 R >>");
+    pdf.add_object(2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    pdf.add_object(
+        3,
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << /XObject << /Fm1 5 0 R >> >> /Contents 4 0 R >>",
+    );
+    // Outer CTM scales by 2 and translates by (40, 20).
+    pdf.add_stream(4, "", b"q 2 0 0 2 40 20 cm /Fm1 Do Q");
+    // Form XObject with /BBox [0 0 20 15], /Matrix [1 0 0 1 5 5], and /Group /Transparency.
+    // Page-space group bounds:
+    //   BBox [0,0..20,15] -> Matrix -> [5,5..25,20] -> outer cm -> [50,30..90,60].
+    // At 72 DPI on MediaBox [0 0 100 100] (y_dev = 100 - y_pdf):
+    //   device bounds_px = [50, 40, 90, 70].
+    // Inner fill `2 3 10 8 re f` -> [2,3..12,11] -> Matrix -> [7,8..17,16]
+    //   -> outer cm -> [54,36..74,52] -> device x in 54..74, y in 48..64 (20x16 = 320 px).
+    pdf.add_stream(
+        5,
+        "/Type /XObject /Subtype /Form /BBox [0 0 20 15] /Matrix [1 0 0 1 5 5] /Group << /S /Transparency /I true >>",
+        b"0 0 0 1 k 2 3 10 8 re f",
+    );
+    pdf.finish_classic_xref("/Root 1 0 R");
+
+    let doc = open_pdf(pdf.into_bytes());
+    let mut ctx = ParseContext::new();
+    let capture = capture_page_print(
+        &doc,
+        PageIndex(0),
+        &mut ctx,
+        &PrintRetentionLimits::default(),
+    )
+    .expect("capture");
+    let limits = CoverageLimits::default();
+
+    for precision in [CoveragePrecision::U8, CoveragePrecision::U16] {
+        let plan = PageCoveragePlan::prepare(
+            &doc,
+            PageIndex(0),
+            &capture,
+            72.0,
+            precision,
+            &limits,
+            &mut ctx,
+        )
+        .expect("prepare");
+
+        let mut begin_groups = Vec::new();
+        let mut end_groups = Vec::new();
+        let mut draws_inside_group = 0usize;
+        let mut group_depth = 0usize;
+        plan.emit_strip(0..100, &limits, &mut |ev| {
+            match ev {
+                CoverageEvent::BeginGroup {
+                    group_id,
+                    bounds_px,
+                    isolated,
+                    knockout,
+                    ..
+                } => {
+                    group_depth += 1;
+                    begin_groups.push((group_id, bounds_px, isolated, knockout));
+                }
+                CoverageEvent::BeginDraw { .. } => {
+                    if group_depth > 0 {
+                        draws_inside_group += 1;
+                    }
+                }
+                CoverageEvent::EndGroup { group_id } => {
+                    group_depth -= 1;
+                    end_groups.push(group_id);
+                }
+                _ => {}
+            }
+            Ok::<(), ()>(())
+        })
+        .expect("emit full strip");
+
+        assert_eq!(group_depth, 0);
+        assert_eq!(begin_groups.len(), 1, "expected translated group to emit");
+        assert_eq!(begin_groups[0].1, [50, 40, 90, 70]);
+        assert!(begin_groups[0].2, "group should be isolated");
+        assert!(!begin_groups[0].3, "group should not be knockout");
+        assert_eq!(end_groups, vec![begin_groups[0].0]);
+        assert_eq!(draws_inside_group, 1);
+
+        let full_cov = match precision {
+            CoveragePrecision::U8 => 255u16,
+            CoveragePrecision::U16 => 65_535u16,
+        };
+        let draws = collect_draws(&plan, 0..100, &limits).expect("collect draws");
+        assert_eq!(draws.len(), 1);
+        assert_eq!(draws[0].coverage.len(), 20 * 16);
+        assert_eq!(draws[0].coverage.get(&(54, 48)), Some(&full_cov));
+        assert_eq!(draws[0].coverage.get(&(73, 63)), Some(&full_cov));
+        assert_eq!(draws[0].coverage.get(&(53, 48)), None);
+        assert_eq!(draws[0].coverage.get(&(74, 63)), None);
+        assert_eq!(draws[0].coverage.get(&(54, 47)), None);
+        assert_eq!(draws[0].coverage.get(&(54, 64)), None);
+
+        // Strip emission must remain bit-exact against full-page emission.
+        let full = collect_rows_by_strip_height(&plan, 100, &limits);
+        let striped = collect_rows_by_strip_height(&plan, 13, &limits);
+        assert_eq!(striped, full);
+    }
+}

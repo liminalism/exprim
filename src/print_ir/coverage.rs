@@ -1038,7 +1038,9 @@ impl<'a> PlanBuilder<'a> {
             self.gs.blend = BlendMode::Normal;
             return;
         }
-        let dev_bounds = rect_to_device(bounds, self.device_ctm(), self.size);
+        // `SemanticOp::BeginGroup.bounds` is already in page user space
+        // (transformed by `form_matrix.then(outer_ctm)` during interpretation).
+        let dev_bounds = rect_to_device(bounds, self.grid.user_to_device, self.size);
         let begin_op_index = self.ops.len();
         self.ops.push(PlannedOp::BeginGroup {
             group_id: PrintGroupId(0),
