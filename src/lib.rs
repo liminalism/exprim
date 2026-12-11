@@ -77,6 +77,8 @@
 //! | Bookmarks, title and author | [`extract_outline`], [`extract_metadata`] |
 //! | Encode pixels you already rendered | [`encode_plane`] |
 //! | Metrics of a font file | [`read_face_metrics`] |
+//! | Read-only AST, resource, geometry and codec inspection | [`inspect`] |
+//! | Authored print metadata and strip coverage | [`print_ir`] |
 //! | Print (feature `print`) | the `print` module |
 //!
 //! ## Pages, units and pixels
@@ -208,6 +210,7 @@ pub mod test_support;
 mod reader;
 pub use reader::*;
 
+pub mod inspect;
 #[cfg(feature = "print")]
 #[cfg_attr(docsrs, doc(cfg(feature = "print")))]
 pub mod print;

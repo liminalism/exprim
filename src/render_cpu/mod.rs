@@ -44,11 +44,11 @@ pub mod attribution;
 mod exec;
 mod image;
 mod kernels;
-mod mask;
-mod prepared;
-mod raster;
+pub(crate) mod mask;
+pub(crate) mod prepared;
+pub(crate) mod raster;
 mod stats;
-mod stroke;
+pub(crate) mod stroke;
 mod surface;
 
 pub use exec::CpuWorkerContext;

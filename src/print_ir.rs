@@ -3,6 +3,8 @@
 
 use std::{collections::HashMap, sync::Arc};
 
+pub mod coverage;
+
 use crate::document::{DocumentError, DocumentSnapshot, PageIndex, ParseContext};
 use crate::object::{Dictionary, ObjectId, PdfObject, decode_text_string_lossy};
 
@@ -942,7 +944,7 @@ impl ImagePrintMetadata {
 /// The high bit selects the owning tiling cell's local operation array; the
 /// remaining bits are an index into that array. Without the bit the index
 /// addresses the top-level semantic page's operations.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct PrintOperationRef(u32);
 
 impl PrintOperationRef {
@@ -965,12 +967,12 @@ impl PrintOperationRef {
 
     /// Index into the top-level semantic page's operation array.
     pub fn page_index(self) -> Option<usize> {
-        (self.0 & Self::PATTERN_SCOPE_BIT == 0).then(|| (self.0 & Self::INDEX_MASK) as usize)
+        (self.0 & Self::PATTERN_SCOPE_BIT == 0).then_some((self.0 & Self::INDEX_MASK) as usize)
     }
 
     /// Index into the owning tiling cell's local operation array.
     pub fn pattern_index(self) -> Option<usize> {
-        (self.0 & Self::PATTERN_SCOPE_BIT != 0).then(|| (self.0 & Self::INDEX_MASK) as usize)
+        (self.0 & Self::PATTERN_SCOPE_BIT != 0).then_some((self.0 & Self::INDEX_MASK) as usize)
     }
 }
 

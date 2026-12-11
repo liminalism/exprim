@@ -241,6 +241,18 @@ pub(crate) struct CovRun {
     pub fill: Option<u8>,
 }
 
+/// One 16-bit run of an emitted coverage row, over device columns `[x0, x1)`,
+/// for [`RasterKernel::fill_runs_u16_cancellable_in`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CovRunU16 {
+    pub x0: u32,
+    pub x1: u32,
+    /// `None`: the `u16` row buffer holds this run's coverage samples.
+    /// `Some(v)`: every column in `[x0, x1)` has constant coverage `v` and the
+    /// row buffer was not written there.
+    pub fill: Option<u16>,
+}
+
 #[derive(Debug, Default)]
 pub struct RasterKernel {
     edges: Vec<Edge>,
@@ -254,6 +266,9 @@ pub struct RasterKernel {
     /// Per-scanline coverage bytes, indexed by absolute device column, length
     /// `width`. Only the emitted span is written and then re-zeroed.
     cov: Vec<u8>,
+    /// Per-scanline 16-bit coverage buffer for the print coverage emitter.
+    /// Allocated lazily only when [`Self::fill_runs_u16_cancellable_in`] runs.
+    cov_u16: Vec<u16>,
     /// Scanline accumulation buffer for the reference/fallback path, length
     /// `width + 1`.
     acc_row: Vec<f32>,
@@ -278,6 +293,8 @@ pub struct RasterKernel {
     aet_touched: Vec<(u32, u32)>,
     /// The current row's runs in run-aware mode (see [`CovRun`]).
     row_runs: Vec<CovRun>,
+    /// The current row's 16-bit runs for [`Self::fill_runs_u16_cancellable_in`].
+    row_runs_u16: Vec<CovRunU16>,
     /// Set for the duration of a fill. Still set at the next fill's start,
     /// it means the previous fill unwound (a panic in a row callback or in
     /// the kernel) with deposits possibly left in the scratch, which is then
@@ -434,6 +451,41 @@ impl RasterKernel {
             true,
             row,
         )
+    }
+
+    /// Analytic 16-bit coverage fill restricted to device rows `rows`, handing
+    /// each covered row over as [`CovRunU16`] runs backed by a `u16` scanline
+    /// buffer (`0..=65535`). Uses the exact same edge-build, deposit, and AET
+    /// geometry passes as the `u8` display path without touching `cov` or the
+    /// `u8` quantization code.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn fill_runs_u16_cancellable_in(
+        &mut self,
+        points: &[[f32; 2]],
+        subpaths: &[(usize, usize)],
+        width: usize,
+        height: usize,
+        rule: FillRule,
+        rows: std::ops::Range<usize>,
+        should_cancel: Option<&(dyn Fn() -> bool + Send + Sync)>,
+        row: impl FnMut(usize, usize, usize, &mut [u16], &[CovRunU16]) -> bool,
+    ) -> bool {
+        if self.dirty {
+            self.reset_cancelled_fill();
+        }
+        self.dirty = true;
+        let finished = self.fill_inner_u16(
+            points,
+            subpaths,
+            width,
+            height,
+            rule,
+            rows,
+            should_cancel,
+            row,
+        );
+        self.dirty = false;
+        finished
     }
 
     /// The fill driver behind both entries; `runs_mode` selects the
@@ -1127,10 +1179,12 @@ impl RasterKernel {
         self.acc.fill(0.0);
         self.acc_row.fill(0.0);
         self.cov.fill(0);
+        self.cov_u16.fill(0);
         self.aet_active.clear();
         self.aet_active_next.clear();
         self.aet_touched.clear();
         self.row_runs.clear();
+        self.row_runs_u16.clear();
     }
 
     /// Original per-scanline implementation: for each row, every edge is clipped
@@ -1591,6 +1645,322 @@ impl RasterKernel {
         clear_cell_runs(&mut self.cov, &self.row_runs);
         None
     }
+
+    #[allow(clippy::too_many_arguments)]
+    fn fill_inner_u16(
+        &mut self,
+        points: &[[f32; 2]],
+        subpaths: &[(usize, usize)],
+        width: usize,
+        height: usize,
+        rule: FillRule,
+        rows: std::ops::Range<usize>,
+        should_cancel: Option<&(dyn Fn() -> bool + Send + Sync)>,
+        row: impl FnMut(usize, usize, usize, &mut [u16], &[CovRunU16]) -> bool,
+    ) -> bool {
+        if width == 0 || height == 0 {
+            return true;
+        }
+        if should_cancel.is_some_and(|cancel| cancel()) {
+            return false;
+        }
+        if self.cov_u16.len() < width {
+            self.cov_u16.resize(width, 0);
+        }
+        let Some([x_min, y_min, x_max, y_max]) = self.build_edges(points, subpaths, should_cancel)
+        else {
+            self.reset_cancelled_fill();
+            return false;
+        };
+        if self.edges.is_empty() {
+            return true;
+        }
+        self.last_edges = self.edges.len() as u64;
+
+        let row_start = y_min.floor().max(0.0) as usize;
+        let row_end = (y_max.ceil().min(height as f32)) as usize;
+        self.last_covered = 0;
+        let emit_start = row_start.max(rows.start);
+        let emit_end = row_end.min(rows.end);
+        if row_end <= row_start || emit_end <= emit_start {
+            self.last_rows = 0;
+            return true;
+        }
+        self.last_rows = (emit_end - emit_start) as u64;
+        let fill_rows = FillRows {
+            row_start,
+            row_end,
+            emit_start,
+            emit_end,
+        };
+
+        let fwidth = width as f32;
+        let bx = (x_min.floor().clamp(0.0, (width - 1) as f32)) as usize;
+        let right = (x_max.ceil().clamp(0.0, fwidth)) as usize;
+        let bw = right.saturating_sub(bx).max(1);
+        let bh = row_end - row_start;
+        let stride = bw + 2;
+        let cells = stride.saturating_mul(bh);
+        let sparse = cells > CACHE_WINDOW_CELLS && self.edges.len().saturating_mul(8) < cells;
+        if cells > MAX_WINDOW_CELLS || sparse {
+            let completed = self.fill_scanline_aet_u16(width, rule, fill_rows, should_cancel, row);
+            if !completed {
+                self.reset_cancelled_fill();
+            }
+            return completed;
+        }
+
+        if self.acc.len() < cells {
+            self.acc.resize(cells, 0.0);
+        }
+        if self.row_min.len() < bh {
+            self.row_min.resize(bh, 0);
+            self.row_max.resize(bh, 0);
+        }
+        for lr in 0..bh {
+            self.row_min[lr] = u32::MAX;
+            self.row_max[lr] = 0;
+        }
+        let window = AccumWindow {
+            rows: fill_rows,
+            bx,
+            stride,
+            width,
+            fwidth,
+        };
+        if !self.deposit_edges(window, should_cancel) {
+            self.reset_cancelled_fill();
+            return false;
+        }
+        let mut row = row;
+        if !self.sweep_rows_u16(window, rule, should_cancel, &mut row) {
+            self.reset_cancelled_fill();
+            return false;
+        }
+        true
+    }
+
+    fn sweep_rows_u16(
+        &mut self,
+        window: AccumWindow,
+        rule: FillRule,
+        should_cancel: Option<&(dyn Fn() -> bool + Send + Sync)>,
+        row: &mut impl FnMut(usize, usize, usize, &mut [u16], &[CovRunU16]) -> bool,
+    ) -> bool {
+        let row_start = window.rows.row_start;
+        for lr in (window.rows.emit_start - row_start)..(window.rows.emit_end - row_start) {
+            if lr & 0x1f == 0 && should_cancel.is_some_and(|cancel| cancel()) {
+                return false;
+            }
+            let cmin = self.row_min[lr];
+            let cmax = self.row_max[lr];
+            if cmin > cmax {
+                continue;
+            }
+            let (cmin, cmax) = (cmin as usize, cmax as usize);
+            let base = lr * window.stride;
+            let find_gaps = cmax - cmin + 1 >= COMPACT_GAP_MIN_SPAN;
+            let (first, last) = if find_gaps {
+                self.sweep_row_gaps_u16(base, window, cmin, cmax, rule)
+            } else {
+                self.sweep_row_cells_u16(base, window, cmin, cmax, rule)
+            };
+            if first <= last {
+                self.emit_accum_row_u16(row_start + lr, first, last, find_gaps, row);
+            }
+        }
+        true
+    }
+
+    fn sweep_row_cells_u16(
+        &mut self,
+        base: usize,
+        window: AccumWindow,
+        cmin: usize,
+        cmax: usize,
+        rule: FillRule,
+    ) -> (usize, usize) {
+        let bx = window.bx;
+        let mut first = window.width;
+        let mut last = 0usize;
+        let acc = &mut self.acc[base..base + window.stride];
+        let mut running = 0.0f32;
+        for (offset, cell) in acc[cmin..=cmax].iter_mut().enumerate() {
+            let c = cmin + offset;
+            running += *cell;
+            *cell = 0.0;
+            let val = coverage_u16(running, rule);
+            let x = bx + c;
+            self.cov_u16[x] = val;
+            if val != 0 {
+                first = first.min(x);
+                last = x;
+            }
+        }
+        acc[cmax + 1] = 0.0;
+        (first, last)
+    }
+
+    fn sweep_row_gaps_u16(
+        &mut self,
+        base: usize,
+        window: AccumWindow,
+        cmin: usize,
+        cmax: usize,
+        rule: FillRule,
+    ) -> (usize, usize) {
+        let bx = window.bx;
+        let mut first = window.width;
+        let mut last = 0usize;
+        let acc = &mut self.acc[base..base + window.stride];
+        let mut running = 0.0f32;
+        self.row_runs_u16.clear();
+        let mut cells_from = cmin;
+        let mut c = cmin;
+        while c <= cmax {
+            let v = acc[c];
+            let has_gap = v == 0.0
+                && c + COMPACT_GAP_PROBE <= cmax + 1
+                && acc[c + 1..c + COMPACT_GAP_PROBE]
+                    .iter()
+                    .all(|&cell| cell == 0.0);
+            if has_gap {
+                let gap = acc[c..=cmax]
+                    .iter()
+                    .position(|&cell| cell != 0.0)
+                    .unwrap_or(cmax + 1 - c);
+                let end = c + gap;
+                let val = coverage_u16(running, rule);
+                if gap >= COMPACT_RUN_MIN {
+                    push_gap_runs_u16(&mut self.row_runs_u16, bx, cells_from, c, end, val);
+                    cells_from = end;
+                } else if val != 0 {
+                    self.cov_u16[bx + c..bx + end].fill(val);
+                }
+                if val != 0 {
+                    first = first.min(bx + c);
+                    last = bx + end - 1;
+                }
+                c = end;
+                continue;
+            }
+            running += v;
+            acc[c] = 0.0;
+            let val = coverage_u16(running, rule);
+            let x = bx + c;
+            self.cov_u16[x] = val;
+            if val != 0 {
+                first = first.min(x);
+                last = x;
+            }
+            c += 1;
+        }
+        acc[cmax + 1] = 0.0;
+        if cells_from <= cmax {
+            self.row_runs_u16.push(CovRunU16 {
+                x0: (bx + cells_from) as u32,
+                x1: (bx + cmax + 1) as u32,
+                fill: None,
+            });
+        }
+        (first, last)
+    }
+
+    fn emit_accum_row_u16(
+        &mut self,
+        y: usize,
+        first: usize,
+        last: usize,
+        emit_runs: bool,
+        row: &mut impl FnMut(usize, usize, usize, &mut [u16], &[CovRunU16]) -> bool,
+    ) {
+        self.last_covered += (last - first + 1) as u64;
+        if !emit_runs {
+            let whole = [CovRunU16 {
+                x0: first as u32,
+                x1: last as u32 + 1,
+                fill: None,
+            }];
+            row(y, first, last, &mut self.cov_u16, &whole);
+            self.cov_u16[first..=last].fill(0);
+            return;
+        }
+        if row(y, first, last, &mut self.cov_u16, &self.row_runs_u16) {
+            self.cov_u16[first..=last].fill(0);
+        } else {
+            clear_cell_runs_u16(&mut self.cov_u16, &self.row_runs_u16);
+        }
+    }
+
+    fn fill_scanline_aet_u16(
+        &mut self,
+        width: usize,
+        rule: FillRule,
+        rows: FillRows,
+        should_cancel: Option<&(dyn Fn() -> bool + Send + Sync)>,
+        mut row: impl FnMut(usize, usize, usize, &mut [u16], &[CovRunU16]) -> bool,
+    ) -> bool {
+        if self.acc_row.len() < width + 1 {
+            self.acc_row.resize(width + 1, 0.0);
+        }
+        #[cfg(feature = "profiling")]
+        let mut prof_edge_rows = 0u64;
+        if !self.bucket_aet_edges(
+            rows,
+            should_cancel,
+            #[cfg(feature = "profiling")]
+            &mut prof_edge_rows,
+        ) {
+            return false;
+        }
+        self.aet_active.clear();
+        for lr in (rows.emit_start - rows.row_start)..(rows.emit_end - rows.row_start) {
+            if lr & 0x0f == 0 && should_cancel.is_some_and(|cancel| cancel()) {
+                return false;
+            }
+            let y = rows.row_start + lr;
+            let b0 = self.aet_bucket_start[lr] as usize;
+            let b1 = self.aet_bucket_start[lr + 1] as usize;
+            self.merge_activating_edges(b0, b1, y as u32);
+            let Some((col_min, col_max, _)) =
+                self.accumulate_active_edges(y, width, true, should_cancel)
+            else {
+                return false;
+            };
+            if col_min > col_max {
+                continue;
+            }
+            self.row_runs_u16.clear();
+            let (first, last) = convert_row_sparse_u16(
+                &mut self.acc_row,
+                &mut self.cov_u16,
+                &mut self.aet_touched,
+                col_min,
+                col_max,
+                rule,
+                &mut self.row_runs_u16,
+            );
+            if first <= last {
+                self.emit_aet_row_u16(y, first, last, &mut row);
+            }
+        }
+        true
+    }
+
+    fn emit_aet_row_u16(
+        &mut self,
+        y: usize,
+        first: usize,
+        last: usize,
+        row: &mut impl FnMut(usize, usize, usize, &mut [u16], &[CovRunU16]) -> bool,
+    ) {
+        self.last_covered += (last - first + 1) as u64;
+        if row(y, first, last, &mut self.cov_u16, &self.row_runs_u16) {
+            self.cov_u16[first..=last].fill(0);
+        } else {
+            clear_cell_runs_u16(&mut self.cov_u16, &self.row_runs_u16);
+        }
+    }
 }
 
 /// A fill's rows: the path's own `[row_start, row_end)` and, within them,
@@ -1873,6 +2243,169 @@ fn coverage_byte(running: f32, rule: FillRule) -> u8 {
         }
     };
     (c * 255.0 + 0.5) as u8
+}
+
+/// Signed-area → 16-bit analytic coverage (`0..=65535`), round-half-up.
+#[inline(always)]
+fn coverage_u16(running: f32, rule: FillRule) -> u16 {
+    let c = match rule {
+        FillRule::NonZero => running.abs().min(1.0),
+        FillRule::EvenOdd => {
+            let m = running - 2.0 * (running * 0.5).floor();
+            if m > 1.0 { 2.0 - m } else { m }
+        }
+    };
+    if !c.is_finite() {
+        return 0;
+    }
+    (f64::from(c.clamp(0.0, 1.0)) * 65_535.0 + 0.5) as u16
+}
+
+#[inline(always)]
+fn clear_cell_runs_u16(cov: &mut [u16], runs: &[CovRunU16]) {
+    for run in runs {
+        if run.fill.is_none() {
+            cov[run.x0 as usize..run.x1 as usize].fill(0);
+        }
+    }
+}
+
+#[inline(always)]
+fn push_gap_runs_u16(
+    runs: &mut Vec<CovRunU16>,
+    bx: usize,
+    cells_from: usize,
+    c: usize,
+    end: usize,
+    val: u16,
+) {
+    if cells_from < c {
+        runs.push(CovRunU16 {
+            x0: (bx + cells_from) as u32,
+            x1: (bx + c) as u32,
+            fill: None,
+        });
+    }
+    if val != 0 {
+        runs.push(CovRunU16 {
+            x0: (bx + c) as u32,
+            x1: (bx + end) as u32,
+            fill: Some(val),
+        });
+    }
+}
+
+#[inline(always)]
+fn push_cells_u16(runs: &mut Vec<CovRunU16>, x0: usize, x1: usize) {
+    if x0 >= x1 {
+        return;
+    }
+    match runs.last_mut() {
+        Some(prev) if prev.fill.is_none() && prev.x1 as usize == x0 => prev.x1 = x1 as u32,
+        _ => runs.push(CovRunU16 {
+            x0: x0 as u32,
+            x1: x1 as u32,
+            fill: None,
+        }),
+    }
+}
+
+fn convert_row_dense_u16(
+    acc: &mut [f32],
+    cov: &mut [u16],
+    col_min: usize,
+    col_max: usize,
+    rule: FillRule,
+    runs: &mut Vec<CovRunU16>,
+) -> (usize, usize) {
+    let mut running = 0.0f32;
+    let mut first = cov.len();
+    let mut last = 0usize;
+    push_cells_u16(runs, col_min, col_max + 1);
+    for x in col_min..=col_max {
+        running += acc[x];
+        acc[x] = 0.0;
+        let val = coverage_u16(running, rule);
+        cov[x] = val;
+        if val != 0 {
+            first = first.min(x);
+            last = x;
+        }
+    }
+    acc[col_max + 1] = 0.0;
+    (first, last)
+}
+
+fn convert_row_sparse_u16(
+    acc: &mut [f32],
+    cov: &mut [u16],
+    touched: &mut [(u32, u32)],
+    col_min: usize,
+    col_max: usize,
+    rule: FillRule,
+    runs: &mut Vec<CovRunU16>,
+) -> (usize, usize) {
+    if touched.len() > SPARSE_MAX_INTERVALS || col_max - col_min + 1 < SPARSE_MIN_SPAN {
+        return convert_row_dense_u16(acc, cov, col_min, col_max, rule, runs);
+    }
+    touched.sort_unstable_by_key(|range| range.0);
+    let convert_end = col_max + 1;
+    let mut running = 0.0f32;
+    let mut first = cov.len();
+    let mut last = 0usize;
+    let mut x = col_min;
+    let mut i = 0;
+    while i < touched.len() {
+        let (start, mut end) = touched[i];
+        i += 1;
+        while i < touched.len() && touched[i].0 <= end {
+            end = end.max(touched[i].1);
+            i += 1;
+        }
+        let start = (start as usize).max(x);
+        let end = end as usize;
+        if start > x {
+            let val = coverage_u16(running, rule);
+            if val != 0 {
+                runs.push(CovRunU16 {
+                    x0: x as u32,
+                    x1: start as u32,
+                    fill: Some(val),
+                });
+                first = first.min(x);
+                last = start - 1;
+            }
+            x = start;
+        }
+        let stop = end.min(convert_end);
+        push_cells_u16(runs, x, stop);
+        while x < stop {
+            running += acc[x];
+            acc[x] = 0.0;
+            let val = coverage_u16(running, rule);
+            cov[x] = val;
+            if val != 0 {
+                first = first.min(x);
+                last = x;
+            }
+            x += 1;
+        }
+        acc[stop..end].fill(0.0);
+    }
+    if x < convert_end {
+        let val = coverage_u16(running, rule);
+        if val != 0 {
+            runs.push(CovRunU16 {
+                x0: x as u32,
+                x1: convert_end as u32,
+                fill: Some(val),
+            });
+            first = first.min(x);
+            last = col_max;
+        }
+    }
+    acc[col_max + 1] = 0.0;
+    (first, last)
 }
 
 /// AVX2 coverage conversion. Each lane runs the exact scalar `coverage_byte` op
