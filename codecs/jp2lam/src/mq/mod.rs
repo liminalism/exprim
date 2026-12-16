@@ -61,7 +61,7 @@ pub(crate) type MqDecoderContexts = [u32; MQC_NUMCTXS];
 /// register; `ct` counts the bits buffered below `Chigh`. Renormalisation is
 /// then a plain shift, and input is fetched a few bytes at a time.
 #[derive(Debug, Clone)]
-pub(crate) struct MqDecoder<'a> {
+pub(crate) struct MqLocal<'a> {
     bytes: &'a [u8],
     bp: usize,
     a: u32,
@@ -75,42 +75,7 @@ pub(crate) struct MqDecoder<'a> {
     ctxs: MqDecoderContexts,
 }
 
-/// A renormalisation shifts by at most 15 bits (`A >= 1`).
-const MQ_MAX_RENORM_SHIFT: u32 = 15;
-
-impl<'a> MqDecoder<'a> {
-    /// INITDEC (T.88 Figure G.1).
-    pub(crate) fn new(bytes: &'a [u8]) -> Self {
-        let first = bytes.first().copied().unwrap_or(0xff);
-        let mut decoder = Self {
-            bytes,
-            bp: 0,
-            a: 0x8000,
-            c: u64::from(first ^ 0xff) << 48,
-            ct: 0,
-            fast_floor: 0,
-            ctxs: [MQ_DECODE_STATES[0]; MQC_NUMCTXS],
-        };
-        decoder.reset_contexts();
-        decoder.fill();
-        decoder.c <<= 7;
-        decoder.ct -= 7;
-        decoder.fast_floor = decoder.fast_floor_for_c();
-        decoder
-    }
-
-    /// Start a new terminated codeword segment while preserving the adaptive
-    /// probability states from the preceding segment.
-    pub(crate) fn new_with_contexts(bytes: &'a [u8], contexts: MqDecoderContexts) -> Self {
-        let mut decoder = Self::new(bytes);
-        decoder.ctxs = contexts;
-        decoder
-    }
-
-    pub(crate) fn contexts(&self) -> MqDecoderContexts {
-        self.ctxs
-    }
-
+impl<'a> MqLocal<'a> {
     #[inline(always)]
     fn fast_floor_for_c(&self) -> u32 {
         ((self.c >> 48) as u32 + 1).max(0x8000)
@@ -119,12 +84,6 @@ impl<'a> MqDecoder<'a> {
     /// DECODE (C.3.2, T.88 Figure G.2): one binary decision in context `ctx`.
     /// Inlined into the Tier-1 pass loops, where the decoder registers then
     /// stay in machine registers across consecutive decisions.
-    ///
-    /// Everything but the common case — an MPS that needs no
-    /// renormalisation — is computed without branches: which sub-interval the
-    /// code value fell in and whether the conditional exchange applies are
-    /// close to coin flips on the bit-planes that carry most of a codeword,
-    /// and a mispredicted branch costs more than the whole decision.
     #[inline(always)]
     pub(crate) fn decode_with_ctx(&mut self, ctx: u8) -> u8 {
         let ctx_index = ctx as usize;
@@ -155,41 +114,18 @@ impl<'a> MqDecoder<'a> {
         self.c <<= shift;
         self.ct -= shift;
         if self.ct < MQ_MAX_RENORM_SHIFT {
-            self.fill();
+            self.fill_slow();
         }
         self.fast_floor = self.fast_floor_for_c();
         (mps ^ is_lps_symbol) as u8
     }
 
-    pub(crate) fn set_state(&mut self, ctx: u8, msb: u8, prob: u8) {
-        let index = msb as usize + ((prob as usize) << 1);
-        self.ctxs[ctx as usize] = MQ_DECODE_STATES[index];
-    }
-
-    #[cfg(test)]
-    pub(crate) fn state_index(&self, ctx: u8) -> u8 {
-        let state = self.ctxs[ctx as usize];
-        MQ_DECODE_STATES
-            .iter()
-            .position(|&entry| entry == state)
-            .expect("context holds a table state") as u8
-    }
-
-    pub(crate) fn reset_contexts(&mut self) {
-        self.ctxs.fill(MQ_DECODE_STATES[0]);
-        self.set_state(T1_CTXNO_UNI, 0, 46);
-        self.set_state(T1_CTXNO_AGG, 0, 3);
-        self.set_state(T1_CTXNO_ZC, 0, 4);
-    }
-
     /// BYTEIN (T.88 Figure G.3), repeated until at least 25 bits are
-    /// buffered. A byte that the standard adds at bit 8 of its 32-bit
-    /// register once the buffer has run dry is added `ct` bits early, so
-    /// `ct` places further down. Past the end of the segment the decoder
-    /// sees 0xff bytes (D.4.1), which add nothing to the complemented
-    /// register.
-    #[inline(always)]
-    fn fill(&mut self) {
+    /// buffered. Kept out-of-line and `#[cold]` so the hot pass loops keep
+    /// `MqLocal` registers in CPU registers without I-cache bloat.
+    #[inline(never)]
+    #[cold]
+    fn fill_slow(&mut self) {
         while self.ct <= 24 {
             let position = 32 - self.ct;
             let next = u64::from(self.byte_at(self.bp + 1));
@@ -212,9 +148,85 @@ impl<'a> MqDecoder<'a> {
         }
     }
 
-    #[inline(always)]
+    #[inline]
     fn byte_at(&self, index: usize) -> u8 {
         self.bytes.get(index).copied().unwrap_or(0xff)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct MqDecoder<'a>(MqLocal<'a>);
+
+/// A renormalisation shifts by at most 15 bits (`A >= 1`).
+const MQ_MAX_RENORM_SHIFT: u32 = 15;
+
+impl<'a> MqDecoder<'a> {
+    /// INITDEC (T.88 Figure G.1).
+    pub(crate) fn new(bytes: &'a [u8]) -> Self {
+        let first = bytes.first().copied().unwrap_or(0xff);
+        let mut decoder = Self(MqLocal {
+            bytes,
+            bp: 0,
+            a: 0x8000,
+            c: u64::from(first ^ 0xff) << 48,
+            ct: 0,
+            fast_floor: 0,
+            ctxs: [MQ_DECODE_STATES[0]; MQC_NUMCTXS],
+        });
+        decoder.reset_contexts();
+        decoder.0.fill_slow();
+        decoder.0.c <<= 7;
+        decoder.0.ct -= 7;
+        decoder.0.fast_floor = decoder.0.fast_floor_for_c();
+        decoder
+    }
+
+    /// Start a new terminated codeword segment while preserving the adaptive
+    /// probability states from the preceding segment.
+    pub(crate) fn new_with_contexts(bytes: &'a [u8], contexts: MqDecoderContexts) -> Self {
+        let mut decoder = Self::new(bytes);
+        decoder.0.ctxs = contexts;
+        decoder
+    }
+
+    pub(crate) fn contexts(&self) -> MqDecoderContexts {
+        self.0.ctxs
+    }
+
+    #[inline(always)]
+    pub(crate) fn to_local(&self) -> MqLocal<'a> {
+        self.0.clone()
+    }
+
+    #[inline(always)]
+    pub(crate) fn commit_local(&mut self, local: MqLocal<'a>) {
+        self.0 = local;
+    }
+
+    #[inline(always)]
+    pub(crate) fn decode_with_ctx(&mut self, ctx: u8) -> u8 {
+        self.0.decode_with_ctx(ctx)
+    }
+
+    pub(crate) fn set_state(&mut self, ctx: u8, msb: u8, prob: u8) {
+        let index = msb as usize + ((prob as usize) << 1);
+        self.0.ctxs[ctx as usize] = MQ_DECODE_STATES[index];
+    }
+
+    #[cfg(test)]
+    pub(crate) fn state_index(&self, ctx: u8) -> u8 {
+        let state = self.0.ctxs[ctx as usize];
+        MQ_DECODE_STATES
+            .iter()
+            .position(|&entry| entry == state)
+            .expect("context holds a table state") as u8
+    }
+
+    pub(crate) fn reset_contexts(&mut self) {
+        self.0.ctxs.fill(MQ_DECODE_STATES[0]);
+        self.set_state(T1_CTXNO_UNI, 0, 46);
+        self.set_state(T1_CTXNO_AGG, 0, 3);
+        self.set_state(T1_CTXNO_ZC, 0, 4);
     }
 }
 

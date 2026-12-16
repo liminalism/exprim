@@ -127,6 +127,30 @@ pub fn decode_embedded_with_globals(
     Ok(pages.remove(0).bitmap)
 }
 
+/// Decode a single embedded page stream against already-decoded shared globals
+/// **into** a caller-provided bitmap, reusing its backing allocation when the
+/// page fits.
+///
+/// Rejects standalone T.88 file headers (`FILE_MAGIC`) so embedded/PDF
+/// `/JBIG2Decode` callers never accept standalone files in embedded streams.
+pub fn decode_embedded_with_globals_into(
+    target: &mut MonoBitmap,
+    globals: Option<&DecodedGlobals>,
+    page_data: &[u8],
+    options: &DecodeOptions,
+    ctx: &mut DecoderContext,
+) -> Result<(), DecodeError> {
+    if file::has_file_magic(page_data) {
+        return Err(DecodeError::InvalidFileHeader);
+    }
+    let doc = file::parse_embedded_with(page_data, &options.limits, options.strictness)?;
+    let produced = page::process_document_into(&doc, globals, &options.limits, ctx, target)?;
+    if !produced {
+        return Err(DecodeError::InvalidFileHeader);
+    }
+    Ok(())
+}
+
 /// Decode a single embedded page stream **into** a caller-provided bitmap,
 /// reusing its backing allocation when the page fits (jbig2decplan.md §5, the
 /// zero-alloc renderer API). The `target` is overwritten with the first page;

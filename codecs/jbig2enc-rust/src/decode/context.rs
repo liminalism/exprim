@@ -202,6 +202,26 @@ impl DecoderContext {
         }
         let _ = retained_words;
     }
+
+    /// Release pooled scratch and reusable allocations while idle, keeping the
+    /// [`DecoderContext`] alive for future decodes.
+    pub fn trim_idle_memory(&mut self) {
+        self.generic_contexts = Vec::new();
+        self.iaid_contexts = IaidContexts::default();
+        self.refinement_contexts = Vec::new();
+        self.symbol_scratch.clear();
+        self.symbol_scratch.shrink_to_fit();
+        self.temporary_bitmap = MonoBitmap::default();
+        self.generic_scratch = crate::decode::generic::GenericScratch::default();
+        self.segment_store = crate::decode::store::SegmentStore::new();
+        self.unknown_height_scratch = Vec::new();
+        self.clean_white_scratch = Vec::new();
+        self.pages_scratch = Vec::new();
+        self.bitmap_pool.clear();
+        self.bitmap_pool.shrink_to_fit();
+        self.recovery_events.clear();
+        self.recovery_events.shrink_to_fit();
+    }
 }
 
 #[cfg(test)]

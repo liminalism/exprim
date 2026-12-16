@@ -4,10 +4,11 @@ version = "0.5.0"
 edition = "2024"
 rust-version = "1.97"
 license = "MIT OR Apache-2.0"
-description = "A concurrent, memory-bounded PDF reader and renderer: parse, extract text, and rasterize pages on an immutable document snapshot"
+description = "A concurrent, memory-bounded PDF engine with optional pure-Rust color management, prepress preflight, soft proofing, and plate separation"
 repository = "https://github.com/liminalism/exprim"
+documentation = "https://docs.rs/exprim"
 readme = "README.md"
-keywords = ["pdf", "render", "rasterizer", "text-extraction", "document"]
+keywords = ["pdf", "render", "text-extraction", "color", "prepress"]
 categories = ["graphics", "rendering", "parser-implementations", "text-processing"]
 # Allowlist, not denylist: the facade crate carries its thin re-export root and
 # the repository notices; the engine lives in `crates/exprim-core`.
@@ -21,7 +22,8 @@ include = [
 ]
 
 [package.metadata.docs.rs]
-features = ["print"]
+features = ["print", "full"]
+rustdoc-args = ["--cfg", "docsrs"]
 # The Windows spooler exists only on Windows and the CUPS one only on Unix.
 targets = ["x86_64-unknown-linux-gnu", "x86_64-pc-windows-msvc"]
 
@@ -70,7 +72,7 @@ exprim-prepress = { version = "0.5.0", path = "crates/exprim-prepress", optional
 exprim = { path = ".", features = ["test-support"] }
 flate2 = { version = "1.1.9", features = ["zlib-rs"] }
 hayro-ccitt = "0.3"
-jp2lam = { version = "0.4.0", path = "codecs/jp2lam", default-features = false }
+jp2lam = { version = "0.4.2", path = "codecs/jp2lam", default-features = false }
 jpeg-encoder = { version = "=0.7.1", features = ["simd"] }
 png = "0.18"
 skrifa = "0.49.0"
@@ -116,7 +118,8 @@ members = [
 ]
 # Own build graphs: the MCP/CLI agent (links lege-ocr from the sibling
 # Lege-ecosystem checkout), cargo-fuzz targets, the PDFium differential
-# tools, and the codecs (published on their own).
+# tools, and the codecs (published on their own; `codecs/djvulibrust` is
+# AGPL-3.0-only and must remain excluded from this MIT/Apache-2.0 workspace).
 exclude = [
     "agent",
     "fuzz",

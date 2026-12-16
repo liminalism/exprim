@@ -66,6 +66,54 @@ fn heatmap_locates_a_single_difference_and_keeps_numeric_samples() -> Result<()>
     Ok(())
 }
 
+fn run_proof_mode(input: &Path, press: &Path, out: &Path, mode: &str) -> Result<Vec<Value>> {
+    let result = execute(&[
+        "proof",
+        path(input)?,
+        path(press)?,
+        path(out)?,
+        "--mode",
+        mode,
+        "--dpi",
+        "72",
+    ])?;
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let report: Value = serde_json::from_slice(&std::fs::read(out.join("proof.json"))?)?;
+    assert_eq!(report["preview"], "approximate_exprim_srgb");
+    assert_eq!(report["width"], 72);
+    assert_eq!(report["height"], 24);
+    assert!(out.join("delta-e-values.png").exists());
+    let white = report["source_white_display_rgb16"]
+        .as_array()
+        .ok_or("missing white")?;
+    let black = report["source_black_display_rgb16"]
+        .as_array()
+        .ok_or("missing black")?;
+    assert!(white.iter().zip(black).all(|(w, b)| {
+        w.as_u64()
+            .zip(b.as_u64())
+            .is_some_and(|(w, b)| w > b + 20_000)
+    }));
+    let mut reader =
+        png::Decoder::new(BufReader::new(File::open(out.join("proof.png"))?)).read_info()?;
+    assert!(reader.info().icc_profile.is_some());
+    let mut bytes = vec![0; 72 * 24 * 3];
+    reader.next_frame(&mut bytes)?;
+    for (offset, expected) in [(0, white), (24 * 3, black)] {
+        for (channel, value) in expected.iter().enumerate() {
+            assert_eq!(
+                u64::from(bytes[offset + channel]),
+                (value.as_u64().ok_or("invalid anchor")? + 128) / 257
+            );
+        }
+    }
+    Ok(white.to_vec())
+}
+
 #[test]
 #[ignore = "needs hash-pinned coated and uncoated ICC profiles"]
 fn proof_compares_absolute_media_white_black_and_relative_preview() -> Result<()> {
@@ -93,51 +141,7 @@ fn proof_compares_absolute_media_white_black_and_relative_preview() -> Result<()
         let mut anchors = Vec::new();
         for mode in ["paper", "relative"] {
             let out = scratch.path().join(format!("{profile}-{mode}"));
-            let result = execute(&[
-                "proof",
-                path(&input)?,
-                path(&press)?,
-                path(&out)?,
-                "--mode",
-                mode,
-                "--dpi",
-                "72",
-            ])?;
-            assert!(
-                result.status.success(),
-                "{}",
-                String::from_utf8_lossy(&result.stderr)
-            );
-            let report: Value = serde_json::from_slice(&std::fs::read(out.join("proof.json"))?)?;
-            assert_eq!(report["preview"], "approximate_exprim_srgb");
-            assert_eq!(report["width"], 72);
-            assert_eq!(report["height"], 24);
-            assert!(out.join("delta-e-values.png").exists());
-            let white = report["source_white_display_rgb16"]
-                .as_array()
-                .ok_or("missing white")?;
-            let black = report["source_black_display_rgb16"]
-                .as_array()
-                .ok_or("missing black")?;
-            assert!(white.iter().zip(black).all(|(w, b)| {
-                w.as_u64()
-                    .zip(b.as_u64())
-                    .is_some_and(|(w, b)| w > b + 20_000)
-            }));
-            let mut reader = png::Decoder::new(BufReader::new(File::open(out.join("proof.png"))?))
-                .read_info()?;
-            assert!(reader.info().icc_profile.is_some());
-            let mut bytes = vec![0; 72 * 24 * 3];
-            reader.next_frame(&mut bytes)?;
-            for (offset, expected) in [(0, white), (24 * 3, black)] {
-                for (channel, value) in expected.iter().enumerate() {
-                    assert_eq!(
-                        u64::from(bytes[offset + channel]),
-                        (value.as_u64().ok_or("invalid anchor")? + 128) / 257
-                    );
-                }
-            }
-            anchors.push(white.to_vec());
+            anchors.push(run_proof_mode(&input, &press, &out, mode)?);
         }
         assert_ne!(anchors[0], anchors[1]);
         paper_whites.push(anchors.remove(0));

@@ -120,7 +120,7 @@ pub fn lab_to_rgb(l: f32, a: f32, b: f32, white_point: [f32; 3], range: [f32; 4]
 /// 784-810) so the differential oracle agrees.
 ///
 /// The chain is: per-component `powf` gamma → the 3×3 `/Matrix` (ABC → XYZ) →
-/// [`cie::xyz_to_srgb_white_point`] chromatic adaptation to `/WhitePoint`. It
+/// `cie::xyz_to_srgb_white_point` chromatic adaptation to `/WhitePoint`. It
 /// is **not** a pass-through: even an "identity" CalRGB (gamma 1, identity
 /// matrix) is treated as XYZ and adapted, and every channel passes through the
 /// sampled sRGB transfer table.
@@ -137,7 +137,7 @@ pub fn lab_to_rgb(l: f32, a: f32, b: f32, white_point: [f32; 3], range: [f32; 4]
 ///
 /// Degenerate cases mirror PDFium: a singular `/Matrix` or a `/WhitePoint`
 /// with a zero component collapses the adaptation matrix and yields black (via
-/// the determinant guard in [`cie::xyz_to_srgb_white_point`]). Divergence for
+/// the determinant guard in `cie::xyz_to_srgb_white_point`). Divergence for
 /// NaN-tolerance (house rule): non-finite `abc` are treated as `0.0` and a
 /// non-finite `gamma` as `1.0` up front, so a poisoned coefficient cannot
 /// propagate a NaN into the raster; PDFium would let it through and land on 0
@@ -147,7 +147,7 @@ pub fn lab_to_rgb(l: f32, a: f32, b: f32, white_point: [f32; 3], range: [f32; 4]
 /// and the inverted `/WhitePoint` adaptation matrix).
 ///
 /// Building this once per CalRGB colour space avoids recomputing the two 3×3
-/// inversions in [`cie::white_point_adaptation_matrix`] on every colour
+/// inversions in `cie::white_point_adaptation_matrix` on every colour
 /// operator or separation sample while preserving bit-identical output with
 /// [`calrgb_to_rgb`].
 #[derive(Debug, Clone, Copy, PartialEq)]

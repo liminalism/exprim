@@ -523,21 +523,13 @@ pub fn compare(
         // CIEDE2000 uses Lab coordinates directly. Declared illuminants and
         // observers were matched before the shared equation is evaluated.
         let delta = delta_e_2000(Lab::<IccD50>::new(l, a, b)?, Lab::new(ml, ma, mb)?, [1.; 3])?;
-        if let Some(inks) = target.cmyk {
-            if inks == [0.; 4] {
-                max_into(&mut paper, delta);
-            }
-            if let Some(ink) = inks.iter().position(|&n| n == 100.)
-                && inks.iter().enumerate().all(|(i, &n)| i == ink || n == 0.)
-            {
-                max_into(&mut primary[ink], delta);
-                if let Some(hue) = cmy_hue.get_mut(ink) {
-                    let dc = a.hypot(b) - ma.hypot(mb);
-                    let delta_h = ((a - ma).powi(2) + (b - mb).powi(2) - dc.powi(2))
-                        .max(0.)
-                        .sqrt();
-                    max_into(hue, delta_h);
-                }
+        if target.cmyk == Some([0.; 4]) {
+            max_into(&mut paper, delta);
+        }
+        if let Some(ink) = target.cmyk.and_then(solid_primary) {
+            max_into(&mut primary[ink], delta);
+            if let Some(hue) = cmy_hue.get_mut(ink) {
+                max_into(hue, delta_h_ab(a, b, ma, mb));
             }
         }
         let recipe = target.cmyk.and_then(|values| {
@@ -637,4 +629,19 @@ fn complete_max<const N: usize>(values: [Option<f64>; N]) -> Option<f64> {
     values
         .into_iter()
         .try_fold(0.0_f64, |best, value| value.map(|n| best.max(n)))
+}
+
+fn solid_primary(inks: [f64; 4]) -> Option<usize> {
+    let ink = inks.iter().position(|&n| n == 100.)?;
+    inks.iter()
+        .enumerate()
+        .all(|(i, &n)| i == ink || n == 0.)
+        .then_some(ink)
+}
+
+fn delta_h_ab(a: f64, b: f64, ma: f64, mb: f64) -> f64 {
+    let dc = a.hypot(b) - ma.hypot(mb);
+    ((a - ma).powi(2) + (b - mb).powi(2) - dc.powi(2))
+        .max(0.)
+        .sqrt()
 }

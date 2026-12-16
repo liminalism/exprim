@@ -2,9 +2,13 @@
 //! candidate is an OR of the same source bitmaps at the same page coordinates.
 use super::super::Jbig2Encoder;
 use super::types::SymbolInstance;
+use crate::encode::facade::{
+    AGGLOMERATIVE_PRECLUSTER_CAP, BBoxCluster, encode_best_generic_region_payload,
+    find_best_merge_pair, merge_cluster_pair, precluster_by_spatial_grid,
+};
 use crate::jbig2structs::{Segment, SegmentType};
+use crate::jbig2sym::BitImage;
 use anyhow::Result;
-use std::collections::BTreeMap;
 
 // Bounds candidate encodes and the segment-number reservation in planning.
 pub(crate) const MAX_RESIDUAL_REGIONS: usize = 64;
@@ -21,31 +25,126 @@ fn encoded_bytes(segments: &[Segment]) -> Result<usize> {
     Ok(bytes.len())
 }
 
+fn tight_ink_bbox(bitmap: &BitImage, base_x: u32, base_y: u32) -> Option<(u32, u32, u32, u32)> {
+    let mut min_y = usize::MAX;
+    let mut max_y = 0usize;
+    for y in 0..bitmap.height {
+        if bitmap.row_words(y).iter().any(|&w| w != 0) {
+            min_y = min_y.min(y);
+            max_y = y;
+        }
+    }
+    if min_y == usize::MAX {
+        return None;
+    }
+
+    let mut cols = vec![0u32; bitmap.row_words(min_y).len()];
+    for y in min_y..=max_y {
+        for (dst, &src) in cols.iter_mut().zip(bitmap.row_words(y)) {
+            *dst |= src;
+        }
+    }
+    let first_word = cols.iter().position(|&w| w != 0)?;
+    let last_word = cols.iter().rposition(|&w| w != 0)?;
+    let min_x = first_word * 32 + cols[first_word].leading_zeros() as usize;
+    let max_x = last_word * 32 + 31 - cols[last_word].trailing_zeros() as usize;
+
+    Some((
+        base_x.saturating_add(min_x as u32),
+        base_y.saturating_add(min_y as u32),
+        base_x.saturating_add(max_x as u32 + 1),
+        base_y.saturating_add(max_y as u32 + 1),
+    ))
+}
+
+fn capture_agglomerative_checkpoint(
+    clusters: &[BBoxCluster],
+    added: i64,
+    thresholds: &[i64; 3],
+    captured: &mut [bool; 3],
+    last_count: &mut usize,
+    checkpoints: &mut Vec<Vec<Vec<usize>>>,
+) {
+    for (slot, &thresh) in thresholds.iter().enumerate() {
+        if !captured[slot] && added > thresh {
+            captured[slot] = true;
+            if clusters.len() != *last_count {
+                *last_count = clusters.len();
+                checkpoints.push(clusters.iter().map(|c| c.members.clone()).collect());
+            }
+        }
+    }
+}
+
+fn agglomerative_residual_checkpoints(
+    mut clusters: Vec<BBoxCluster>,
+    limit: usize,
+) -> Vec<Vec<Vec<usize>>> {
+    if clusters.len() > AGGLOMERATIVE_PRECLUSTER_CAP {
+        clusters = precluster_by_spatial_grid(clusters, AGGLOMERATIVE_PRECLUSTER_CAP);
+    }
+
+    let thresholds = [0i64, 1024, 4096];
+    let mut captured = [false; 3];
+    let mut checkpoints: Vec<Vec<Vec<usize>>> = Vec::with_capacity(4);
+    let mut last_count = usize::MAX;
+
+    while clusters.len() > 1 {
+        let (i, j, added) = find_best_merge_pair(&clusters, false);
+        if clusters.len() <= limit {
+            capture_agglomerative_checkpoint(
+                &clusters,
+                added,
+                &thresholds,
+                &mut captured,
+                &mut last_count,
+                &mut checkpoints,
+            );
+        }
+        merge_cluster_pair(&mut clusters, i, j);
+    }
+    checkpoints
+}
+
 impl<'a> Jbig2Encoder<'a> {
     fn encode_residual_groups(
         &self,
         groups: &[Vec<&SymbolInstance>],
         first_number: u32,
         page_number: u32,
+        use_best_payload: bool,
     ) -> Result<Vec<Segment>> {
         let mut segments = Vec::with_capacity(groups.len());
+        let seg_type = if self.config.is_lossless && self.config.symbol_mode {
+            SegmentType::ImmediateLosslessGenericRegion
+        } else {
+            SegmentType::ImmediateGenericRegion
+        };
         for group in groups {
-            if let Some((bitmap, x, y)) = self.build_instance_residual_bitmap(group)? {
-                segments.push(Segment {
-                    number: first_number + segments.len() as u32,
-                    seg_type: if self.config.is_lossless && self.config.symbol_mode {
-                        SegmentType::ImmediateLosslessGenericRegion
-                    } else {
-                        SegmentType::ImmediateGenericRegion
-                    },
-                    deferred_non_retain: false,
-                    retain_flags: 0,
-                    page_association_type: 0,
-                    referred_to: Vec::new(),
-                    page: Some(page_number),
-                    payload: self.region_generic_payload(&bitmap, x, y)?,
-                });
-            }
+            let Some((bitmap, x, y)) = self.build_instance_residual_bitmap(group)? else {
+                continue;
+            };
+            let payload = if use_best_payload {
+                encode_best_generic_region_payload(
+                    &bitmap,
+                    x,
+                    y,
+                    self.config.generic.comb_operator,
+                    self.config.canonical_arithmetic_termination,
+                )?
+            } else {
+                self.region_generic_payload(&bitmap, x, y)?
+            };
+            segments.push(Segment {
+                number: first_number + segments.len() as u32,
+                seg_type,
+                deferred_non_retain: false,
+                retain_flags: 0,
+                page_association_type: 0,
+                referred_to: Vec::new(),
+                page: Some(page_number),
+                payload,
+            });
         }
         Ok(segments)
     }
@@ -65,39 +164,55 @@ impl<'a> Jbig2Encoder<'a> {
         if nonempty.is_empty() {
             return Ok(Vec::new());
         }
-        let mut best =
-            self.encode_residual_groups(&[nonempty.clone()], first_number, page_number)?;
+        let pack_enabled = self.config.pack_residuals
+            || (self.config.symbol_mode && self.config.uses_v064_symbol_optimizations());
+        let use_best_payload =
+            self.config.symbol_mode && self.config.uses_v064_symbol_optimizations();
+        let mut best = self.encode_residual_groups(
+            &[nonempty.clone()],
+            first_number,
+            page_number,
+            use_best_payload,
+        )?;
         // Splitting overlapping rectangles preserves composition for OR. Other
         // operators retain the existing single-region representation.
-        if !self.config.pack_residuals
+        if !pack_enabled
             || self.config.generic.comb_operator != 0
             || nonempty.len() < 2
             || max_regions < 2
         {
             return Ok(best);
         }
+
         let mut best_bytes = encoded_bytes(&best)?;
         let limit = max_regions.min(MAX_RESIDUAL_REGIONS);
-        // Three bounded alternatives: one region per component, spatial cells,
-        // and text-like row bands. No quadratic pairwise clustering search.
-        for strategy in 0..3 {
-            if strategy == 0 && nonempty.len() > limit {
-                continue;
-            }
-            let mut groups: BTreeMap<(u32, u32), Vec<&SymbolInstance>> = BTreeMap::new();
-            for (index, instance) in nonempty.iter().copied().enumerate() {
-                let key = match strategy {
-                    0 => (index as u32, 0),
-                    1 => (instance.position.y / 128, instance.position.x / 256),
-                    _ => (instance.position.y / 64, 0),
-                };
-                groups.entry(key).or_default().push(instance);
-            }
-            if groups.len() < 2 || groups.len() > limit {
-                continue;
-            }
-            let groups: Vec<_> = groups.into_values().collect();
-            let candidate = self.encode_residual_groups(&groups, first_number, page_number)?;
+        let initial_clusters: Vec<BBoxCluster> = nonempty
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, inst)| {
+                tight_ink_bbox(&inst.instance_bitmap, inst.position.x, inst.position.y).map(
+                    |(x0, y0, x1, y1)| BBoxCluster {
+                        x0,
+                        y0,
+                        x1,
+                        y1,
+                        members: vec![idx],
+                    },
+                )
+            })
+            .collect();
+
+        for checkpoint in agglomerative_residual_checkpoints(initial_clusters, limit) {
+            let groups: Vec<Vec<&SymbolInstance>> = checkpoint
+                .into_iter()
+                .map(|members| members.into_iter().map(|i| nonempty[i]).collect())
+                .collect();
+            let candidate = self.encode_residual_groups(
+                &groups,
+                first_number,
+                page_number,
+                use_best_payload,
+            )?;
             let candidate_bytes = encoded_bytes(&candidate)?;
             if candidate_bytes < best_bytes {
                 best = candidate;

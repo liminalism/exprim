@@ -1,5 +1,5 @@
 use exprim_core::{
-    document::DocumentSnapshot,
+    document::{DocumentSnapshot, ParseContext},
     object::{ObjectId, PdfObject},
 };
 use serde::Serialize;
@@ -276,24 +276,7 @@ pub fn preflight_with_simulation(
             evaluator.shift(shift.max_delta_e00, &shift.source_space, &shift.first_seen)?;
         }
     }
-    let mut resolved = BTreeSet::new();
-    for finding in &evaluator.findings {
-        for reference in [Some(finding.obj_ref), finding.resource_obj]
-            .into_iter()
-            .flatten()
-        {
-            if resolved.insert(reference) {
-                let id = ObjectId {
-                    number: reference.number,
-                    generation: reference.generation,
-                };
-                let object = document.objects().resolve(document, id, &mut ctx)?;
-                if matches!(object.as_ref(), PdfObject::Null) {
-                    return Err(Error::MissingProvenance);
-                }
-            }
-        }
-    }
+    verify_finding_provenance(document, &evaluator.findings, &mut ctx)?;
     let color = &profile.color;
     let mut unevaluated_checks: Vec<FindingCode> = ((color.warn_gamut_shift_delta_e00.is_some()
         || color.error_gamut_shift_delta_e00.is_some())
@@ -316,6 +299,33 @@ pub fn preflight_with_simulation(
         reproduction: inventory.reproduction,
         tac_unavailable: None,
     })
+}
+
+fn verify_finding_provenance(
+    document: &DocumentSnapshot,
+    findings: &[Finding],
+    ctx: &mut ParseContext,
+) -> Result<(), Error> {
+    let mut resolved = BTreeSet::new();
+    for finding in findings {
+        for reference in [Some(finding.obj_ref), finding.resource_obj]
+            .into_iter()
+            .flatten()
+        {
+            if !resolved.insert(reference) {
+                continue;
+            }
+            let id = ObjectId {
+                number: reference.number,
+                generation: reference.generation,
+            };
+            let object = document.objects().resolve(document, id, ctx)?;
+            if matches!(object.as_ref(), PdfObject::Null) {
+                return Err(Error::MissingProvenance);
+            }
+        }
+    }
+    Ok(())
 }
 
 impl Evaluator<'_> {

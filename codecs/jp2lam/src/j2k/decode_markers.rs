@@ -840,13 +840,14 @@ fn validate_decoder_scope(
     if siz.width == 0 || siz.height == 0 {
         return Err(invalid("SIZ image dimensions must be non-zero"));
     }
-    // 2 components is Gray + an in-data opacity plane (the JP2 `cdef` box marks
-    // which); the container layer decides whether the second plane is a usable
-    // alpha and rejects it there if not, so the codestream check only needs to
-    // let the layout through.
-    if !matches!(siz.components.len(), 1 | 2 | 3 | 4) {
+    // 1..=MAX_CODESTREAM_COMPONENTS (16384): 1 (gray), 2 (gray+alpha),
+    // 3 (sRGB/sYCC/CIELab), 4 (RGBA/CMYK), 5 (CMYK+alpha), and DeviceN spot plates.
+    if siz.components.is_empty()
+        || siz.components.len() > usize::from(crate::model::MAX_CODESTREAM_COMPONENTS)
+    {
         return Err(invalid(format!(
-            "unsupported component layout: decoder supports 1 (grayscale), 2 (grayscale + alpha), 3 (sRGB), or 4 (CMYK) components, found {} components",
+            "unsupported component layout: decoder supports 1..={} components, found {} components",
+            crate::model::MAX_CODESTREAM_COMPONENTS,
             siz.components.len()
         )));
     }
@@ -1086,6 +1087,104 @@ fn unsupported_marker(marker: u16, name: &str) -> Result<()> {
     Err(unsupported(format!(
         "unsupported JPEG 2000 feature: {name} (marker 0x{marker:04x})"
     )))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TlmEntry {
+    pub tile_index: Option<u16>,
+    pub length: u32,
+}
+
+#[allow(dead_code)]
+pub(crate) fn parse_tlm_segments<'a>(
+    segments: impl IntoIterator<Item = &'a [u8]>,
+) -> Vec<TlmEntry> {
+    let mut parts = Vec::new();
+    for segment in segments {
+        if marker(segment).ok() == Some(MARKER_TLM)
+            && let Some(parsed) = parse_tlm_segment(segment)
+        {
+            parts.push(parsed);
+        }
+    }
+    parts.sort_by_key(|(ztlm, _)| *ztlm);
+    parts.into_iter().flat_map(|(_, entries)| entries).collect()
+}
+
+pub(crate) fn parse_tlm_segment(segment: &[u8]) -> Option<(u8, Vec<TlmEntry>)> {
+    let body = body(segment).ok()?;
+    if body.len() < 2 {
+        return None;
+    }
+    let ztlm = body[0];
+    let stlm = body[1];
+    let st = match (stlm >> 4) & 0x03 {
+        0 => 0usize,
+        1 => 1,
+        2 => 2,
+        _ => return None,
+    };
+    let sp = if (stlm >> 6) & 0x01 == 0 { 2usize } else { 4 };
+    let entry_len = st + sp;
+    let table = &body[2..];
+    if table.len() % entry_len != 0 {
+        return None;
+    }
+    let mut entries = Vec::with_capacity(table.len() / entry_len);
+    for chunk in table.chunks_exact(entry_len) {
+        let tile_index = match st {
+            0 => None,
+            1 => Some(u16::from(chunk[0])),
+            2 => Some(u16::from_be_bytes([chunk[0], chunk[1]])),
+            _ => return None,
+        };
+        let len_slice = &chunk[st..st + sp];
+        let length = if sp == 2 {
+            u32::from(u16::from_be_bytes([len_slice[0], len_slice[1]]))
+        } else {
+            u32::from_be_bytes([len_slice[0], len_slice[1], len_slice[2], len_slice[3]])
+        };
+        entries.push(TlmEntry { tile_index, length });
+    }
+    Some((ztlm, entries))
+}
+
+#[allow(dead_code)]
+pub(crate) fn parse_plt_segments<'a>(
+    segments: impl IntoIterator<Item = &'a [u8]>,
+) -> Vec<u32> {
+    let mut parts = Vec::new();
+    for segment in segments {
+        if marker(segment).ok() == Some(MARKER_PLT)
+            && let Some(parsed) = parse_plt_segment(segment)
+        {
+            parts.push(parsed);
+        }
+    }
+    parts.sort_by_key(|(zplt, _)| *zplt);
+    parts.into_iter().flat_map(|(_, lengths)| lengths).collect()
+}
+
+pub(crate) fn parse_plt_segment(segment: &[u8]) -> Option<(u8, Vec<u32>)> {
+    let body = body(segment).ok()?;
+    let (&zplt, rest) = body.split_first()?;
+    let mut lengths = Vec::new();
+    let mut current = 0u32;
+    let mut in_varint = false;
+    for &byte in rest {
+        current = current.checked_shl(7)? | u32::from(byte & 0x7f);
+        if byte & 0x80 != 0 {
+            in_varint = true;
+        } else {
+            lengths.push(current);
+            current = 0;
+            in_varint = false;
+        }
+    }
+    if in_varint {
+        return None;
+    }
+    Some((zplt, lengths))
 }
 
 fn marker(segment: &[u8]) -> Result<u16> {

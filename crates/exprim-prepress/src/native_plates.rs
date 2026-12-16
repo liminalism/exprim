@@ -782,31 +782,7 @@ fn walk_semantic_ops(
             SemanticOp::EndSoftMask => {
                 soft_mask_depth = soft_mask_depth.saturating_sub(1);
                 if let Some(lum) = open_lum.take() {
-                    let draw_lum = lum.uniform_lum.unwrap_or(1.0);
-                    if lum.has_transfer && (draw_lum - 1.0).abs() > 1e-4 {
-                        return unsupported(
-                            Some(lum.op_index),
-                            "transfer function on colored luminosity soft mask is not supported",
-                        );
-                    }
-                    let adj = LuminosityMaskAdjust {
-                        draw_lum,
-                        backdrop_lum: lum.backdrop_lum,
-                    };
-                    if seen_lum_masks > 0
-                        && let Some(prev) = luminosity_mask_scale
-                        && ((prev.draw_lum - adj.draw_lum).abs() > 1e-4
-                            || (prev.backdrop_lum - adj.backdrop_lum).abs() > 1e-4)
-                    {
-                        return unsupported(
-                            Some(lum.op_index),
-                            "multiple distinct luminosity soft masks are not supported",
-                        );
-                    }
-                    seen_lum_masks += 1;
-                    if (adj.draw_lum - 1.0).abs() > 1e-4 || adj.backdrop_lum > 1e-4 {
-                        luminosity_mask_scale = Some(adj);
-                    }
+                    finish_luminosity_mask(lum, &mut seen_lum_masks, &mut luminosity_mask_scale)?;
                 }
             }
             _ => {}
@@ -818,6 +794,39 @@ fn walk_semantic_ops(
         soft_mask_ops,
         luminosity_mask_scale,
     })
+}
+
+fn finish_luminosity_mask(
+    lum: OpenLuminosityMask,
+    seen_lum_masks: &mut usize,
+    luminosity_mask_scale: &mut Option<LuminosityMaskAdjust>,
+) -> Result<(), NativePlateError> {
+    let draw_lum = lum.uniform_lum.unwrap_or(1.0);
+    if lum.has_transfer && (draw_lum - 1.0).abs() > 1e-4 {
+        return unsupported(
+            Some(lum.op_index),
+            "transfer function on colored luminosity soft mask is not supported",
+        );
+    }
+    let adj = LuminosityMaskAdjust {
+        draw_lum,
+        backdrop_lum: lum.backdrop_lum,
+    };
+    if *seen_lum_masks > 0
+        && let Some(prev) = *luminosity_mask_scale
+        && ((prev.draw_lum - adj.draw_lum).abs() > 1e-4
+            || (prev.backdrop_lum - adj.backdrop_lum).abs() > 1e-4)
+    {
+        return unsupported(
+            Some(lum.op_index),
+            "multiple distinct luminosity soft masks are not supported",
+        );
+    }
+    *seen_lum_masks += 1;
+    if (adj.draw_lum - 1.0).abs() > 1e-4 || adj.backdrop_lum > 1e-4 {
+        *luminosity_mask_scale = Some(adj);
+    }
+    Ok(())
 }
 
 fn record_luminosity_draw(
@@ -1114,6 +1123,28 @@ fn active_space_decl<'a>(
 // Spot collection pass
 // ---------------------------------------------------------------------------
 
+fn shading_pattern_color_space<'a>(
+    retained: &'a RetainedPagePrint,
+    kind: &PrintPatternKind,
+    op_idx: Option<usize>,
+) -> Result<&'a RetainedColorSpace, NativePlateError> {
+    match kind {
+        PrintPatternKind::Shading {
+            color_space: Some(cs_id),
+            ..
+        } => retained
+            .color_space(*cs_id)
+            .ok_or(NativePlateError::Unsupported {
+                operation: op_idx,
+                reason: "shading colour space is missing",
+            }),
+        PrintPatternKind::Shading {
+            color_space: None, ..
+        } => unsupported(op_idx, "shading colour space is missing"),
+        PrintPatternKind::Tiling { .. } => unsupported(op_idx, "tiling patterns are not supported"),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn collect_draw_spots(
     document: &DocumentSnapshot,
@@ -1128,42 +1159,19 @@ fn collect_draw_spots(
         let Some(paint) = retained.paint(paint_id) else {
             return unsupported(op_idx, "retained paint is missing");
         };
-        if let Some(pattern_id) = paint.pattern_id {
+        let cs = if let Some(pattern_id) = paint.pattern_id {
             let Some(pattern) = retained.pattern(pattern_id) else {
                 return unsupported(op_idx, "retained pattern is missing");
             };
-            match &pattern.kind {
-                PrintPatternKind::Shading {
-                    color_space: Some(cs_id),
-                    ..
-                } => {
-                    let Some(cs) = retained.color_space(*cs_id) else {
-                        return unsupported(op_idx, "shading colour space is missing");
-                    };
-                    let decl = active_space_decl(cs, options, op_idx)?;
-                    collect_decl_spots(
-                        document,
-                        context,
-                        decl,
-                        options.allow_registration_all,
-                        op_idx,
-                        spots,
-                    )?;
-                }
-                PrintPatternKind::Shading {
-                    color_space: None, ..
-                } => return unsupported(op_idx, "shading colour space is missing"),
-                PrintPatternKind::Tiling { .. } => {
-                    return unsupported(op_idx, "tiling patterns are not supported");
-                }
+            shading_pattern_color_space(retained, &pattern.kind, op_idx)?
+        } else {
+            if paint.pattern.is_some() {
+                return unsupported(op_idx, "patterns are not supported");
             }
-            continue;
-        }
-        if paint.pattern.is_some() {
-            return unsupported(op_idx, "patterns are not supported");
-        }
-        let Some(cs) = retained.color_space(paint.space) else {
-            return unsupported(op_idx, "retained colour space is missing");
+            let Some(cs) = retained.color_space(paint.space) else {
+                return unsupported(op_idx, "retained colour space is missing");
+            };
+            cs
         };
         let decl = active_space_decl(cs, options, op_idx)?;
         collect_decl_spots(
@@ -1580,12 +1588,13 @@ fn resolve_vector_paint(
                 if name == "None" {
                     continue;
                 }
-                if let Some(plane) = map_colorant_plane(name, spots) {
-                    if plane >= PROCESS_PLANES {
-                        spot_names.push(name.clone());
-                    }
-                    entries.push((plane, value));
+                let Some(plane) = map_colorant_plane(name, spots) else {
+                    continue;
+                };
+                if plane >= PROCESS_PLANES {
+                    spot_names.push(name.clone());
                 }
+                entries.push((plane, value));
             }
             if entries.is_empty() {
                 Ok((ResolvedPaint::Noop, Vec::new()))
@@ -1741,6 +1750,28 @@ fn resolve_vector_paint(
     }
 }
 
+fn map_named_channel_planes(
+    names: &[String],
+    spots: &[String],
+) -> (Vec<Option<usize>>, Vec<String>) {
+    let mut channel_planes = Vec::with_capacity(names.len());
+    let mut spot_names = Vec::new();
+    for name in names {
+        if name == "None" {
+            channel_planes.push(None);
+            continue;
+        }
+        let plane = map_colorant_plane(name, spots);
+        if let Some(p) = plane
+            && p >= PROCESS_PLANES
+        {
+            spot_names.push(name.clone());
+        }
+        channel_planes.push(plane);
+    }
+    (channel_planes, spot_names)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn resolve_image_space(
     document: &DocumentSnapshot,
@@ -1773,21 +1804,7 @@ fn resolve_image_space(
                     _ => {}
                 }
             }
-            let mut channel_planes = Vec::with_capacity(names.len());
-            let mut spot_names = Vec::new();
-            for name in &names {
-                if name == "None" {
-                    channel_planes.push(None);
-                } else {
-                    let plane = map_colorant_plane(name, spots);
-                    if let Some(p) = plane
-                        && p >= PROCESS_PLANES
-                    {
-                        spot_names.push(name.clone());
-                    }
-                    channel_planes.push(plane);
-                }
-            }
+            let (channel_planes, spot_names) = map_named_channel_planes(&names, spots);
             if channel_planes.iter().all(Option::is_none) {
                 Ok((ResolvedImageSpace::Noop, Vec::new()))
             } else {
@@ -1842,9 +1859,7 @@ fn resolve_image_space(
                         entries.push(IndexedEntry::Gray(k));
                     }
                     ResolvedPaint::Named(pairs) => {
-                        for &(p, _) in &pairs {
-                            named_planes_set.insert(p);
-                        }
+                        named_planes_set.extend(pairs.iter().map(|&(p, _)| p));
                         entries.push(IndexedEntry::Named(pairs));
                     }
                     ResolvedPaint::All(v) => entries.push(IndexedEntry::All(v)),
@@ -2104,21 +2119,7 @@ fn resolve_shading_space(
                     _ => {}
                 }
             }
-            let mut channel_planes = Vec::with_capacity(names.len());
-            let mut spot_names = Vec::new();
-            for name in &names {
-                if name == "None" {
-                    channel_planes.push(None);
-                } else {
-                    let p = map_colorant_plane(name, spots);
-                    if let Some(plane) = p
-                        && plane >= PROCESS_PLANES
-                    {
-                        spot_names.push(name.clone());
-                    }
-                    channel_planes.push(p);
-                }
-            }
+            let (channel_planes, spot_names) = map_named_channel_planes(&names, spots);
             Ok((
                 ShadingOutputSpace::Named {
                     components: names.len(),

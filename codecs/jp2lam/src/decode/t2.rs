@@ -15,16 +15,60 @@ use crate::j2k::decode_markers::{CodeBlockStyle, CodestreamHeader, ProgressionOr
 use crate::plan::BandOrientation;
 
 const TGT_NO_PARENT: u32 = u32::MAX;
+const ARENA_NONE: u32 = u32::MAX;
 const MARKER_SOP: [u8; 2] = [0xff, 0x91];
 const MARKER_EPH: [u8; 2] = [0xff, 0x92];
 const SOP_SEGMENT_LEN: usize = 6;
+
+/// Reusable Tier-2 arenas stored on [`super::DecodeScratch`] to eliminate
+/// per-precinct tag-tree and per-contribution `Vec` allocations across tiles.
+#[derive(Default)]
+pub(crate) struct Tier2Scratch {
+    nodes: Vec<TgtNode>,
+    contrib_segments: Vec<ContributionSegment>,
+}
+
+impl Tier2Scratch {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.nodes.clear();
+        self.contrib_segments.clear();
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct DecodedTilePackets<'a> {
     pub(crate) packet_stats: PacketStats,
     #[cfg(test)]
     pub(crate) packets: Vec<DecodedPacket>,
-    pub(crate) codeblocks: Vec<DecodedCodeBlock<'a>>,
+    pub(crate) codeblocks: Vec<DecodedCodeBlock>,
+    pub(crate) segments: Vec<DecodedCodewordSegment<'a>>,
+    pub(crate) absent_blocks: Vec<AbsentCodeBlock>,
+}
+
+impl<'a> DecodedTilePackets<'a> {
+    #[inline]
+    pub(crate) fn block_segments(&self, block: &DecodedCodeBlock) -> &[DecodedCodewordSegment<'a>] {
+        let start = block.segment_start as usize;
+        let end = start + block.segment_len as usize;
+        &self.segments[start..end]
+    }
+}
+
+/// Code-block (or empty subband strip) that received zero inclusions in Tier-2
+/// and must be zeroed when decoding into an unscrubbed pool buffer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct AbsentCodeBlock {
+    pub(crate) component: usize,
+    pub(crate) resolution: u8,
+    pub(crate) band: BandOrientation,
+    pub(crate) x0: u32,
+    pub(crate) y0: u32,
+    pub(crate) x1: u32,
+    pub(crate) y1: u32,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -49,12 +93,10 @@ pub(crate) struct DecodedPacket {
 
 /// One code-block, with every quality layer's contribution merged.
 ///
-/// A code-block may be included in several layers; each inclusion appends
-/// coding passes to the *same* block. Unterminated contributions concatenate
-/// into one MQ codeword segment across layers; TERMALL contributions retain
-/// the per-pass segments signalled by Annex B.10.7.2.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct DecodedCodeBlock<'a> {
+/// Segment slices live in [`DecodedTilePackets::segments`] at
+/// `segment_start..segment_start + segment_len`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DecodedCodeBlock {
     pub(crate) component: usize,
     pub(crate) band_index: usize,
     pub(crate) block_index: usize,
@@ -66,7 +108,8 @@ pub(crate) struct DecodedCodeBlock<'a> {
     pub(crate) y1: u32,
     pub(crate) zero_bitplanes: u32,
     pub(crate) passes: u32,
-    pub(crate) segments: Vec<DecodedCodewordSegment<'a>>,
+    pub(crate) segment_start: u32,
+    pub(crate) segment_len: u32,
 }
 
 /// A packed-coordinate coefficient rectangle that a region decode must retain
@@ -88,27 +131,31 @@ pub(crate) struct DecodedCodewordSegment<'a> {
 }
 
 #[derive(Debug, Clone)]
-struct BandState<'a> {
+struct BandState {
     component: usize,
     resolution: u8,
     band: BandOrientation,
-    blocks: Vec<BlockState<'a>>,
+    packed_x0: u32,
+    packed_y0: u32,
+    bounds_w: u32,
+    bounds_h: u32,
+    blocks: Vec<BlockState>,
     precincts: Vec<BandPrecinctState>,
 }
 
 #[derive(Debug, Clone)]
 struct BandPrecinctState {
     block_indices: Range<usize>,
-    inclusion: TagTreeReader,
-    zero_bitplanes: TagTreeReader,
+    inclusion: TagTreeRange,
+    zero_bitplanes: TagTreeRange,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Rect {
-    x0: u32,
-    y0: u32,
-    x1: u32,
-    y1: u32,
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Rect {
+    pub(crate) x0: u32,
+    pub(crate) y0: u32,
+    pub(crate) x1: u32,
+    pub(crate) y1: u32,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -123,16 +170,16 @@ struct PrecinctGrid {
 }
 
 #[derive(Debug, Clone, Copy)]
-struct BandGeometry {
-    resolution: u8,
-    band: BandOrientation,
-    bounds: Rect,
-    packed_x0: u32,
-    packed_y0: u32,
+pub(crate) struct BandGeometry {
+    pub(crate) resolution: u8,
+    pub(crate) band: BandOrientation,
+    pub(crate) bounds: Rect,
+    pub(crate) packed_x0: u32,
+    pub(crate) packed_y0: u32,
 }
 
-#[derive(Debug, Clone)]
-struct BlockState<'a> {
+#[derive(Debug, Clone, Copy)]
+struct BlockState {
     x0: u32,
     y0: u32,
     x1: u32,
@@ -143,23 +190,29 @@ struct BlockState<'a> {
     /// Coding passes contributed so far, which fixes where the next
     /// contribution's codeword terminations fall (Table D.9).
     passes: u32,
-    /// Merged codeword contributions across layers, stored directly on the
-    /// block rather than in a separate tile-wide `HashMap`.
-    merged: Option<MergedBlock<'a>>,
+    /// Merged codeword contributions across layers, stored inline on the block
+    /// with segments living in `TilePacketDecoder::merged_segs`.
+    merged: Option<MergedBlock>,
 }
-#[derive(Debug, Clone)]
+
+#[derive(Debug, Clone, Copy)]
 struct Contribution {
     band_index: usize,
     block_index: usize,
     zero_bitplanes: u32,
     passes: u32,
-    segments: InlineValues<ContributionSegment>,
+    seg_start: u32,
+    seg_len: u32,
 }
 
 impl Contribution {
-    fn length(&self) -> Result<usize> {
-        self.segments
-            .as_slice()
+    fn segments<'s>(&self, arena: &'s [ContributionSegment]) -> &'s [ContributionSegment] {
+        let start = self.seg_start as usize;
+        &arena[start..start + self.seg_len as usize]
+    }
+
+    fn length(&self, arena: &[ContributionSegment]) -> Result<usize> {
+        self.segments(arena)
             .iter()
             .try_fold(0usize, |total, segment| {
                 total
@@ -170,7 +223,7 @@ impl Contribution {
 }
 
 #[derive(Debug, Clone, Copy)]
-struct ContributionSegment {
+pub(crate) struct ContributionSegment {
     passes: u32,
     length: usize,
     /// Whether the codeword terminates after this segment's last pass. An
@@ -178,33 +231,33 @@ struct ContributionSegment {
     terminated: bool,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct ArenaMergedSeg {
+    passes: u32,
+    terminated: bool,
+    first_chunk: u32,
+    last_chunk: u32,
+    chunk_count: u32,
+    next_seg: u32,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ArenaChunk<'a> {
+    data: &'a [u8],
+    next_chunk: u32,
+}
+
 /// One value inline for the overwhelmingly common case, spilling only when
 /// packet segmentation or repeated quality-layer chunks require it.
+#[cfg(test)]
 #[derive(Debug, Clone)]
 enum InlineValues<T> {
     One(T),
     Many(Vec<T>),
 }
 
+#[cfg(test)]
 impl<T> InlineValues<T> {
-    fn as_slice(&self) -> &[T] {
-        match self {
-            Self::One(value) => std::slice::from_ref(value),
-            Self::Many(values) => values,
-        }
-    }
-
-    fn len(&self) -> usize {
-        self.as_slice().len()
-    }
-
-    fn last_mut(&mut self) -> Option<&mut T> {
-        match self {
-            Self::One(value) => Some(value),
-            Self::Many(values) => values.last_mut(),
-        }
-    }
-
     fn try_push(&mut self, value: T) -> Result<()> {
         match self {
             Self::Many(values) => {
@@ -229,25 +282,6 @@ impl<T> InlineValues<T> {
         }
         Ok(())
     }
-
-    fn try_extend(&mut self, other: Self) -> Result<()> {
-        match other {
-            Self::One(value) => self.try_push(value)?,
-            Self::Many(values) => {
-                for value in values {
-                    self.try_push(value)?;
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn into_vec(self) -> Vec<T> {
-        match self {
-            Self::One(value) => vec![value],
-            Self::Many(values) => values,
-        }
-    }
 }
 
 /// Stateful Annex B.10 packet reader for one tile.
@@ -259,8 +293,13 @@ impl<T> InlineValues<T> {
 /// tile-part. Feed every part for this tile to [`Self::push_tile_part`] in its
 /// `TPsot` order, then consume the result with [`Self::finish`].
 pub(crate) struct TilePacketDecoder<'a> {
-    bands: Vec<BandState<'a>>,
+    bands: Vec<BandState>,
     band_lookup: Vec<Vec<Vec<usize>>>,
+    tag_tree_nodes: Vec<TgtNode>,
+    contrib_segments: Vec<ContributionSegment>,
+    merged_segs: Vec<ArenaMergedSeg>,
+    merged_chunks: Vec<ArenaChunk<'a>>,
+    total_merged_segs: usize,
     sop_markers: bool,
     eph_markers: bool,
     code_block_style: CodeBlockStyle,
@@ -279,6 +318,8 @@ pub(crate) struct TilePacketDecoder<'a> {
     merge_ns: u64,
     highest_resolution: u8,
     active_components: usize,
+    terminated_early: bool,
+    roi_precincts: Option<Vec<Vec<Vec<bool>>>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -289,7 +330,7 @@ struct PacketPosition {
     precinct: usize,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct PacketProgression {
     header: CodestreamHeader,
     grids: Vec<Vec<PrecinctGrid>>,
@@ -299,7 +340,7 @@ struct PacketProgression {
     total: usize,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 enum PacketProgressionState {
     Lrcp {
         layer: u16,
@@ -321,7 +362,7 @@ enum PacketProgressionState {
     },
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct PacketPositionStream {
     resolution: u8,
     component: usize,
@@ -552,6 +593,23 @@ fn packet_axis_order(order: ProgressionOrder) -> [PacketAxis; 3] {
     }
 }
 
+fn skip_packet_contribution_segments(
+    segments: &[ContributionSegment],
+    mut body_pos: usize,
+    body_len: usize,
+) -> Result<usize> {
+    for segment in segments {
+        let end = body_pos
+            .checked_add(segment.length)
+            .ok_or_else(|| invalid("codeword-segment length overflow"))?;
+        if end > body_len {
+            return Err(invalid("codeword segment exceeds packet body"));
+        }
+        body_pos = end;
+    }
+    Ok(body_pos)
+}
+
 impl<'a> TilePacketDecoder<'a> {
     #[cfg(test)]
     pub(crate) fn new(header: &CodestreamHeader) -> Result<Self> {
@@ -563,11 +621,23 @@ impl<'a> TilePacketDecoder<'a> {
         )
     }
 
+    #[cfg(test)]
     pub(crate) fn new_with_limits(
         header: &CodestreamHeader,
         profile: bool,
         highest_resolution: u8,
         limits: &DecodeLimits,
+    ) -> Result<Self> {
+        let mut scratch = Tier2Scratch::new();
+        Self::new_with_scratch(header, profile, highest_resolution, limits, &mut scratch)
+    }
+
+    pub(crate) fn new_with_scratch(
+        header: &CodestreamHeader,
+        profile: bool,
+        highest_resolution: u8,
+        limits: &DecodeLimits,
+        scratch: &mut Tier2Scratch,
     ) -> Result<Self> {
         validate_packet_scope(header)?;
         if highest_resolution > header.cod.decomposition_levels {
@@ -592,13 +662,43 @@ impl<'a> TilePacketDecoder<'a> {
                 limits.max_packets
             )));
         }
-        let bands = build_band_states(header, &precinct_grids, limits.max_code_blocks)?;
+        let mut tag_tree_nodes = std::mem::take(&mut scratch.nodes);
+        tag_tree_nodes.clear();
+        let mut contrib_segments = std::mem::take(&mut scratch.contrib_segments);
+        contrib_segments.clear();
+        let bands = match build_band_states_in(
+            header,
+            &precinct_grids,
+            limits.max_code_blocks,
+            &mut tag_tree_nodes,
+        ) {
+            Ok(bands) => bands,
+            Err(err) => {
+                tag_tree_nodes.clear();
+                scratch.nodes = tag_tree_nodes;
+                scratch.contrib_segments = contrib_segments;
+                return Err(err);
+            }
+        };
         let component_count = header.siz.components.len();
         let levels = header.cod.decomposition_levels;
-        let packet_positions = PacketProgression::new(header, precinct_grids, packet_count)?;
+        let packet_positions = match PacketProgression::new(header, precinct_grids, packet_count) {
+            Ok(positions) => positions,
+            Err(err) => {
+                tag_tree_nodes.clear();
+                scratch.nodes = tag_tree_nodes;
+                scratch.contrib_segments = contrib_segments;
+                return Err(err);
+            }
+        };
         Ok(Self {
             band_lookup: build_band_lookup(&bands, component_count, levels),
             bands,
+            tag_tree_nodes,
+            contrib_segments,
+            merged_segs: Vec::new(),
+            merged_chunks: Vec::new(),
+            total_merged_segs: 0,
             sop_markers: header.cod.sop_markers,
             eph_markers: header.cod.eph_markers,
             code_block_style: header.cod.code_block_style,
@@ -614,11 +714,57 @@ impl<'a> TilePacketDecoder<'a> {
             merge_ns: 0,
             highest_resolution,
             active_components: component_count,
+            terminated_early: false,
+            roi_precincts: None,
         })
     }
 
     pub(crate) fn set_active_components(&mut self, active_components: usize) {
         self.active_components = active_components;
+    }
+
+    pub(crate) fn set_roi_windows(&mut self, windows: &[RegionBandWindow]) {
+        let component_count = self.band_lookup.len();
+        let res_count = usize::from(self.highest_resolution) + 1;
+        let mut needed = Vec::with_capacity(component_count);
+        for component in 0..component_count {
+            let mut comp_res = Vec::with_capacity(res_count);
+            for resolution in 0..res_count {
+                let bands = &self.band_lookup[component][resolution];
+                comp_res.push(compute_resolution_roi_flags(
+                    &self.bands,
+                    bands,
+                    windows,
+                ));
+            }
+            needed.push(comp_res);
+        }
+        self.roi_precincts = Some(needed);
+    }
+
+    fn can_early_exit_at(&self, resolution: u8) -> bool {
+        if resolution <= self.highest_resolution {
+            return false;
+        }
+        match self.packet_positions.header.cod.progression_order {
+            ProgressionOrder::Rlcp | ProgressionOrder::Rpcl => true,
+            ProgressionOrder::Lrcp => self.packet_positions.layers == 1,
+            ProgressionOrder::Pcrl | ProgressionOrder::Cprl => false,
+        }
+    }
+
+    fn is_packet_needed(&self, packet: PacketPosition) -> bool {
+        if packet.resolution > self.highest_resolution || packet.component >= self.active_components {
+            return false;
+        }
+        let Some(roi) = &self.roi_precincts else {
+            return true;
+        };
+        roi.get(packet.component)
+            .and_then(|res| res.get(usize::from(packet.resolution)))
+            .and_then(|flags| flags.get(packet.precinct))
+            .copied()
+            .unwrap_or(false)
     }
 
     pub(crate) fn merge_ns(&self) -> u64 {
@@ -630,26 +776,120 @@ impl<'a> TilePacketDecoder<'a> {
         self.push_tile_part_cancellable(payload, None)
     }
 
+    /// Decode one tile-part, using `PLT` packet lengths from `header_segments`
+    /// to O(1)-skip unneeded packets when present and valid, falling back to
+    /// sequential [`PacketBioReader`] decoding when `PLT` is absent or malformed.
+    pub(crate) fn push_tile_part_with_plt_cancellable(
+        &mut self,
+        payload: &'a [u8],
+        header_segments: &[&[u8]],
+        cancel: Option<&(dyn Fn() -> bool + Sync)>,
+    ) -> Result<()> {
+        if self.terminated_early {
+            return Ok(());
+        }
+        let remaining_packets = self
+            .packet_positions
+            .total
+            .saturating_sub(self.packet_positions.emitted);
+        if let Some(lengths) =
+            parse_valid_tile_part_plt(header_segments, payload.len(), remaining_packets)
+        {
+            let checkpoint = self.plt_checkpoint();
+            if self.try_push_tile_part_with_lengths_cancellable(payload, &lengths, cancel)? {
+                return Ok(());
+            }
+            self.restore_plt_checkpoint(checkpoint);
+        }
+        self.push_tile_part_cancellable(payload, cancel)
+    }
+
+    fn plt_checkpoint(&self) -> PltCheckpoint {
+        PltCheckpoint {
+            bands: self.bands.clone(),
+            tag_tree_nodes: self.tag_tree_nodes.clone(),
+            merged_segs_len: self.merged_segs.len(),
+            merged_chunks_len: self.merged_chunks.len(),
+            total_merged_segs: self.total_merged_segs,
+            next_sop_sequence: self.next_sop_sequence,
+            packet_positions: self.packet_positions.clone(),
+            next_packet_index: self.next_packet_index,
+            packet_stats: self.packet_stats,
+            #[cfg(test)]
+            packet_records_len: self.packet_records.as_ref().map(Vec::len),
+            order_len: self.order.len(),
+            merge_ns: self.merge_ns,
+            terminated_early: self.terminated_early,
+        }
+    }
+
+    fn restore_plt_checkpoint(&mut self, cp: PltCheckpoint) {
+        self.bands = cp.bands;
+        self.tag_tree_nodes = cp.tag_tree_nodes;
+        self.merged_segs.truncate(cp.merged_segs_len);
+        self.merged_chunks.truncate(cp.merged_chunks_len);
+        self.total_merged_segs = cp.total_merged_segs;
+        self.next_sop_sequence = cp.next_sop_sequence;
+        self.packet_positions = cp.packet_positions;
+        self.next_packet_index = cp.next_packet_index;
+        self.packet_stats = cp.packet_stats;
+        #[cfg(test)]
+        if let (Some(records), Some(len)) = (&mut self.packet_records, cp.packet_records_len) {
+            records.truncate(len);
+        }
+        self.order.truncate(cp.order_len);
+        self.merge_ns = cp.merge_ns;
+        self.terminated_early = cp.terminated_early;
+    }
+
+    fn try_push_tile_part_with_lengths_cancellable(
+        &mut self,
+        payload: &'a [u8],
+        lengths: &[u32],
+        cancel: Option<&(dyn Fn() -> bool + Sync)>,
+    ) -> Result<bool> {
+        let mut pos = 0usize;
+        for &raw_len in lengths {
+            if (self.next_packet_index & 255) == 0 && cancel.is_some_and(|f| f()) {
+                return Err(Jp2LamError::Cancelled);
+            }
+            let Some(packet) = self.packet_positions.next()? else {
+                return Ok(false);
+            };
+            if self.can_early_exit_at(packet.resolution) {
+                self.terminated_early = true;
+                return Ok(true);
+            }
+            let pkt_len = raw_len as usize;
+            if !self.is_packet_needed(packet) {
+                let Some(next) = pos.checked_add(pkt_len) else {
+                    return Ok(false);
+                };
+                pos = next;
+                if self.sop_markers {
+                    self.next_sop_sequence = self.next_sop_sequence.wrapping_add(1);
+                }
+                self.next_packet_index += 1;
+                continue;
+            }
+            match self.decode_one_packet(payload, pos, packet, false) {
+                Ok(next_pos) if next_pos == pos + pkt_len => pos = next_pos,
+                Err(err) if err.is_cancelled() => return Err(err),
+                Ok(_) | Err(_) => return Ok(false),
+            }
+        }
+        Ok(pos == payload.len())
+    }
+
     /// Decode the complete compressed-data portion of one tile-part.
-    ///
-    /// Tile-part boundaries are packet boundaries (ISO/IEC 15444-1 B.11), so a
-    /// conforming tile-part ends with its last packet. Bytes after the tile's
-    /// final packet are ignored all the same: some encoders leave data there
-    /// (the OpenJPEG conformance stream `kodak_2layers_lrcp.j2c` carries
-    /// several hundred kilobytes of it), and every packet the headers describe
-    /// has been read by then, so there is nothing the tail could change.
-    ///
-    /// A tail is also what a packet-header desynchronisation looks like from
-    /// here. One such bug surfaced this way: a packet header ending on 0xFF
-    /// must consume the following bit-stuff byte
-    /// ([`PacketBioReader::inalign`], Annex B.10.1), and without that a
-    /// header counted a byte short and sliced its body early. When a stream
-    /// decodes to garbage, `JP2LAM_TRACE_T2` prints every packet's extent.
     pub(crate) fn push_tile_part_cancellable(
         &mut self,
         payload: &'a [u8],
         cancel: Option<&(dyn Fn() -> bool + Sync)>,
     ) -> Result<()> {
+        if self.terminated_early {
+            return Ok(());
+        }
         let trace = packet_trace_enabled();
         let mut pos = 0usize;
         while pos < payload.len() {
@@ -666,137 +906,143 @@ impl<'a> TilePacketDecoder<'a> {
                 }
                 return Ok(());
             };
-            let packet_start = pos;
-            let sop_len = self.consume_sop(payload, packet_start)?;
-            let header_start = packet_start
-                .checked_add(sop_len)
-                .ok_or_else(|| invalid("SOP-adjusted packet offset overflow"))?;
-            let mut bio = PacketBioReader::new(
-                payload
-                    .get(header_start..)
-                    .ok_or_else(|| invalid("packet offset past tile-part payload"))?,
-            );
-            let packet_present = bio.read_bit()? != 0;
-            let mut contributions = std::mem::take(&mut self.contribution_scratch);
-            contributions.clear();
-
-            if packet_present {
-                for &band_index in &self.band_lookup[packet.component][packet.resolution as usize] {
-                    read_band_contributions(
-                        &mut bio,
-                        packet.layer,
-                        packet.precinct,
-                        band_index,
-                        self.code_block_style,
-                        &mut self.bands,
-                        &mut contributions,
-                    )?;
-                }
+            if self.can_early_exit_at(packet.resolution) {
+                self.terminated_early = true;
+                return Ok(());
             }
-
-            // Realign to the byte boundary that closes the bit-stuffed packet
-            // header (Annex B.10.1), consuming the trailing stuff byte when the
-            // header ends on 0xFF. Done for present and empty packets alike, as
-            // OpenJPEG does.
-            bio.inalign()?;
-            let packet_header_bytes = bio.bytes_consumed();
-            pos = header_start
-                .checked_add(packet_header_bytes)
-                .ok_or_else(|| invalid("packet header offset overflow"))?;
-            let eph_len = self.consume_eph(payload, pos)?;
-            pos = pos
-                .checked_add(eph_len)
-                .ok_or_else(|| invalid("EPH-adjusted packet offset overflow"))?;
-            let header_len = sop_len
-                .checked_add(packet_header_bytes)
-                .and_then(|len| len.checked_add(eph_len))
-                .ok_or_else(|| invalid("packet header length overflow"))?;
-            let body_len = contributions
-                .iter()
-                .try_fold(0usize, |total, contribution| {
-                    total
-                        .checked_add(contribution.length()?)
-                        .ok_or_else(|| invalid("packet body length overflow"))
-                })?;
-            let body_end = pos
-                .checked_add(body_len)
-                .ok_or_else(|| invalid("packet body offset overflow"))?;
-            let body = payload
-                .get(pos..body_end)
-                .ok_or_else(|| invalid("packet body extends past tile-part payload"))?;
-            let contribution_count = contributions.len();
-            if trace {
-                eprintln!(
-                    "t2 packet={} L={} R={} C={} P={} start={} header={} body={} contributions={} payload={}",
-                    self.next_packet_index,
-                    packet.layer,
-                    packet.resolution,
-                    packet.component,
-                    packet.precinct,
-                    packet_start,
-                    header_len,
-                    body_len,
-                    contribution_count,
-                    payload.len()
-                );
-            }
-            let merge_start = self.profile.then(Instant::now);
-            self.merge_contributions(packet, &mut contributions, body)?;
-            if let Some(start) = merge_start {
-                self.merge_ns = self
-                    .merge_ns
-                    .saturating_add(u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX));
-            }
-            self.contribution_scratch = contributions;
-            pos = body_end;
-            self.packet_stats.count = self
-                .packet_stats
-                .count
-                .checked_add(1)
-                .ok_or_else(|| invalid("decoded packet count overflow"))?;
-            self.packet_stats.header_bytes = self
-                .packet_stats
-                .header_bytes
-                .checked_add(header_len)
-                .ok_or_else(|| invalid("decoded packet-header byte count overflow"))?;
-            self.packet_stats.body_bytes = self
-                .packet_stats
-                .body_bytes
-                .checked_add(body_len)
-                .ok_or_else(|| invalid("decoded packet-body byte count overflow"))?;
-            self.packet_stats.contribution_count = self
-                .packet_stats
-                .contribution_count
-                .checked_add(contribution_count)
-                .ok_or_else(|| invalid("decoded contribution count overflow"))?;
-            #[cfg(test)]
-            if let Some(records) = &mut self.packet_records {
-                records.push(DecodedPacket {
-                    layer: packet.layer,
-                    resolution: packet.resolution,
-                    component: packet.component,
-                    precinct: packet.precinct,
-                    header_len,
-                    body_len,
-                    contribution_count,
-                });
-            }
-            if self.sop_markers {
-                // Nsop counts every packet in the coded tile, including a
-                // packet whose optional SOP segment is omitted (Annex A.8.1).
-                self.next_sop_sequence = self.next_sop_sequence.wrapping_add(1);
-            }
-            self.next_packet_index += 1;
+            pos = self.decode_one_packet(payload, pos, packet, trace)?;
         }
         Ok(())
     }
 
+    fn decode_one_packet(
+        &mut self,
+        payload: &'a [u8],
+        packet_start: usize,
+        packet: PacketPosition,
+        trace: bool,
+    ) -> Result<usize> {
+        let sop_len = self.consume_sop(payload, packet_start)?;
+        let header_start = packet_start
+            .checked_add(sop_len)
+            .ok_or_else(|| invalid("SOP-adjusted packet offset overflow"))?;
+        let mut bio = PacketBioReader::new(
+            payload
+                .get(header_start..)
+                .ok_or_else(|| invalid("packet offset past tile-part payload"))?,
+        );
+        let packet_present = bio.read_bit()? != 0;
+        let mut contributions = std::mem::take(&mut self.contribution_scratch);
+        contributions.clear();
+        self.contrib_segments.clear();
+
+        if packet_present {
+            for &band_index in &self.band_lookup[packet.component][packet.resolution as usize] {
+                read_band_contributions(
+                    &mut bio,
+                    packet.layer,
+                    packet.precinct,
+                    band_index,
+                    self.code_block_style,
+                    &mut self.bands,
+                    &mut self.tag_tree_nodes,
+                    &mut self.contrib_segments,
+                    &mut contributions,
+                )?;
+            }
+        }
+
+        bio.inalign()?;
+        let packet_header_bytes = bio.bytes_consumed();
+        let mut pos = header_start
+            .checked_add(packet_header_bytes)
+            .ok_or_else(|| invalid("packet header offset overflow"))?;
+        let eph_len = self.consume_eph(payload, pos)?;
+        pos = pos
+            .checked_add(eph_len)
+            .ok_or_else(|| invalid("EPH-adjusted packet offset overflow"))?;
+        let header_len = sop_len
+            .checked_add(packet_header_bytes)
+            .and_then(|len| len.checked_add(eph_len))
+            .ok_or_else(|| invalid("packet header length overflow"))?;
+        let contrib_segs = &self.contrib_segments;
+        let body_len = contributions
+            .iter()
+            .try_fold(0usize, |total, contribution| {
+                total
+                    .checked_add(contribution.length(contrib_segs)?)
+                    .ok_or_else(|| invalid("packet body length overflow"))
+            })?;
+        let body_end = pos
+            .checked_add(body_len)
+            .ok_or_else(|| invalid("packet body offset overflow"))?;
+        let body = payload
+            .get(pos..body_end)
+            .ok_or_else(|| invalid("packet body extends past tile-part payload"))?;
+        let contribution_count = contributions.len();
+        if trace {
+            eprintln!(
+                "t2 packet={} L={} R={} C={} P={} start={} header={} body={} contributions={} payload={}",
+                self.next_packet_index,
+                packet.layer,
+                packet.resolution,
+                packet.component,
+                packet.precinct,
+                packet_start,
+                header_len,
+                body_len,
+                contribution_count,
+                payload.len()
+            );
+        }
+        let merge_start = self.profile.then(Instant::now);
+        self.merge_contributions(packet, &mut contributions, body)?;
+        if let Some(start) = merge_start {
+            self.merge_ns = self
+                .merge_ns
+                .saturating_add(u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX));
+        }
+        self.contribution_scratch = contributions;
+        self.packet_stats.count = self
+            .packet_stats
+            .count
+            .checked_add(1)
+            .ok_or_else(|| invalid("decoded packet count overflow"))?;
+        self.packet_stats.header_bytes = self
+            .packet_stats
+            .header_bytes
+            .checked_add(header_len)
+            .ok_or_else(|| invalid("decoded packet-header byte count overflow"))?;
+        self.packet_stats.body_bytes = self
+            .packet_stats
+            .body_bytes
+            .checked_add(body_len)
+            .ok_or_else(|| invalid("decoded packet-body byte count overflow"))?;
+        self.packet_stats.contribution_count = self
+            .packet_stats
+            .contribution_count
+            .checked_add(contribution_count)
+            .ok_or_else(|| invalid("decoded contribution count overflow"))?;
+        #[cfg(test)]
+        if let Some(records) = &mut self.packet_records {
+            records.push(DecodedPacket {
+                layer: packet.layer,
+                resolution: packet.resolution,
+                component: packet.component,
+                precinct: packet.precinct,
+                header_len,
+                body_len,
+                contribution_count,
+            });
+        }
+        if self.sop_markers {
+            self.next_sop_sequence = self.next_sop_sequence.wrapping_add(1);
+        }
+        self.next_packet_index += 1;
+        Ok(body_end)
+    }
+
     /// Consume an SOP marker segment when COD permits it and one is present.
-    ///
-    /// Annex A.8.1 defines SOP as `FF91 Lsop Nsop`, with `Lsop=4`. The COD bit
-    /// means SOP segments may be used, so absence remains valid; a marker that
-    /// is present is validated and its packet sequence number must advance
-    /// modulo 65536.
     fn consume_sop(&mut self, payload: &[u8], pos: usize) -> Result<usize> {
         let marker_end = pos
             .checked_add(MARKER_SOP.len())
@@ -844,59 +1090,78 @@ impl<'a> TilePacketDecoder<'a> {
         }
     }
 
-    pub(crate) fn finish(mut self) -> Result<DecodedTilePackets<'a>> {
-        if let Some(next) = self.packet_positions.next()? {
+    #[cfg(test)]
+    pub(crate) fn finish(self) -> Result<DecodedTilePackets<'a>> {
+        let mut scratch = Tier2Scratch::new();
+        self.finish_into(&mut scratch)
+    }
+
+    pub(crate) fn finish_into(
+        mut self,
+        scratch: &mut Tier2Scratch,
+    ) -> Result<DecodedTilePackets<'a>> {
+        self.tag_tree_nodes.clear();
+        scratch.nodes = self.tag_tree_nodes;
+        self.contrib_segments.clear();
+        scratch.contrib_segments = self.contrib_segments;
+
+        if !self.terminated_early
+            && let Some(next) = self.packet_positions.next()?
+        {
             return Err(invalid(format!(
                 "tile packet sequence ended early at layer {} resolution {} component {} precinct {}",
                 next.layer, next.resolution, next.component, next.precinct
             )));
         }
 
-        let codeblocks = self
-            .order
-            .into_iter()
-            .map(|(band_index, block_index)| {
-                let block = self.bands[band_index].blocks[block_index]
-                    .merged
-                    .take()
-                    .expect("merged entry present for ordered key");
-                let segments = block
-                    .segments
-                    .into_vec()
-                    .into_iter()
-                    .map(|segment| {
-                        let data = match segment.chunks {
-                            InlineValues::One(chunk) => Cow::Borrowed(chunk),
-                            InlineValues::Many(chunks) => Cow::Owned(chunks.concat()),
-                        };
-                        DecodedCodewordSegment {
-                            passes: segment.passes,
-                            data,
-                        }
-                    })
-                    .collect();
-                DecodedCodeBlock {
-                    component: block.component,
-                    band_index: block.band_index,
-                    block_index: block.block_index,
-                    resolution: block.resolution,
-                    band: block.band,
-                    x0: block.x0,
-                    y0: block.y0,
-                    x1: block.x1,
-                    y1: block.y1,
-                    zero_bitplanes: block.zero_bitplanes,
-                    passes: block.passes,
-                    segments,
-                }
-            })
-            .collect();
+        let absent_blocks =
+            collect_absent_blocks(&self.bands, self.highest_resolution, self.active_components);
+
+        let mut segments = Vec::with_capacity(self.total_merged_segs);
+        let mut codeblocks = Vec::with_capacity(self.order.len());
+        for (band_index, block_index) in self.order {
+            let block = self.bands[band_index].blocks[block_index]
+                .merged
+                .take()
+                .ok_or_else(|| invalid("missing merged entry for ordered block"))?;
+            let segment_start = u32::try_from(segments.len())
+                .map_err(|_| invalid("merged codeword segment count overflow"))?;
+            let mut seg_idx = block.first_seg;
+            while seg_idx != ARENA_NONE {
+                let seg = self.merged_segs[seg_idx as usize];
+                let data = materialize_arena_chunks(&self.merged_chunks, seg)?;
+                segments.push(DecodedCodewordSegment {
+                    passes: seg.passes,
+                    data,
+                });
+                seg_idx = seg.next_seg;
+            }
+            let segment_len = u32::try_from(segments.len() - segment_start as usize)
+                .map_err(|_| invalid("code-block segment count overflow"))?;
+            codeblocks.push(DecodedCodeBlock {
+                component: block.component,
+                band_index: block.band_index,
+                block_index: block.block_index,
+                resolution: block.resolution,
+                band: block.band,
+                x0: block.x0,
+                y0: block.y0,
+                x1: block.x1,
+                y1: block.y1,
+                zero_bitplanes: block.zero_bitplanes,
+                passes: block.passes,
+                segment_start,
+                segment_len,
+            });
+        }
 
         Ok(DecodedTilePackets {
             packet_stats: self.packet_stats,
             #[cfg(test)]
             packets: self.packet_records.unwrap_or_default(),
             codeblocks,
+            segments,
+            absent_blocks,
         })
     }
 
@@ -907,76 +1172,215 @@ impl<'a> TilePacketDecoder<'a> {
         body: &'a [u8],
     ) -> Result<()> {
         let mut body_pos = 0usize;
+        let retain = packet.resolution <= self.highest_resolution
+            && packet.component < self.active_components;
         for contribution in contributions.drain(..) {
-            let retain = packet.resolution <= self.highest_resolution
-                && packet.component < self.active_components;
-            let mut new_segments = if retain && contribution.segments.len() > 1 {
-                let mut values = Vec::new();
-                values
-                    .try_reserve_exact(contribution.segments.len())
-                    .map_err(|_| invalid("merged segment allocation failed"))?;
-                Some(InlineValues::Many(values))
-            } else {
-                None
-            };
-            for segment in contribution.segments.as_slice() {
-                let end = body_pos
-                    .checked_add(segment.length)
-                    .ok_or_else(|| invalid("codeword-segment length overflow"))?;
-                let data = body
-                    .get(body_pos..end)
-                    .ok_or_else(|| invalid("codeword segment exceeds packet body"))?;
-                body_pos = end;
-                if !retain {
-                    continue;
-                }
-                let merged = MergedSegment {
-                    passes: segment.passes,
-                    terminated: segment.terminated,
-                    chunks: InlineValues::One(data),
-                };
-                match &mut new_segments {
-                    Some(new_segments) => new_segments.try_push(merged)?,
-                    None => new_segments = Some(InlineValues::One(merged)),
-                }
-            }
+            let seg_start = contribution.seg_start as usize;
+            let seg_end = seg_start + contribution.seg_len as usize;
             if !retain {
+                body_pos = skip_packet_contribution_segments(
+                    &self.contrib_segments[seg_start..seg_end],
+                    body_pos,
+                    body.len(),
+                )?;
                 continue;
             }
-            let new_segments = new_segments.expect("retained contribution has segment storage");
-            let band_state = &mut self.bands[contribution.band_index];
-            let band_component = band_state.component;
-            let band_orientation = band_state.band;
-            let block = &mut band_state.blocks[contribution.block_index];
-            let key = (contribution.band_index, contribution.block_index);
-            match &mut block.merged {
-                Some(existing) => {
-                    existing.passes += contribution.passes;
-                    append_layer_segments(existing, new_segments)?;
-                }
-                None => {
-                    self.order.push(key);
-                    block.merged = Some(MergedBlock {
-                        component: band_component,
-                        band_index: contribution.band_index,
-                        block_index: contribution.block_index,
-                        resolution: packet.resolution,
-                        band: band_orientation,
-                        x0: block.x0,
-                        y0: block.y0,
-                        x1: block.x1,
-                        y1: block.y1,
-                        // Signalled once, on first inclusion.
-                        zero_bitplanes: contribution.zero_bitplanes,
-                        passes: contribution.passes,
-                        segments: new_segments,
-                    });
-                }
-            }
+            self.merge_retained_contribution(
+                packet.resolution,
+                contribution,
+                seg_start..seg_end,
+                body,
+                &mut body_pos,
+            )?;
         }
         debug_assert_eq!(body_pos, body.len());
         Ok(())
     }
+
+    fn merge_retained_contribution(
+        &mut self,
+        resolution: u8,
+        contribution: Contribution,
+        seg_range: Range<usize>,
+        body: &'a [u8],
+        body_pos: &mut usize,
+    ) -> Result<()> {
+        let band_state = &mut self.bands[contribution.band_index];
+        let band_component = band_state.component;
+        let band_orientation = band_state.band;
+        let block = &mut band_state.blocks[contribution.block_index];
+        let mut merged = match block.merged {
+            Some(mut existing) => {
+                existing.passes += contribution.passes;
+                existing
+            }
+            None => {
+                self.order
+                    .push((contribution.band_index, contribution.block_index));
+                MergedBlock {
+                    component: band_component,
+                    band_index: contribution.band_index,
+                    block_index: contribution.block_index,
+                    resolution,
+                    band: band_orientation,
+                    x0: block.x0,
+                    y0: block.y0,
+                    x1: block.x1,
+                    y1: block.y1,
+                    zero_bitplanes: contribution.zero_bitplanes,
+                    passes: contribution.passes,
+                    first_seg: ARENA_NONE,
+                    last_seg: ARENA_NONE,
+                }
+            }
+        };
+
+        for seg_idx in seg_range {
+            let segment = self.contrib_segments[seg_idx];
+            let end = (*body_pos)
+                .checked_add(segment.length)
+                .ok_or_else(|| invalid("codeword-segment length overflow"))?;
+            let data = body
+                .get(*body_pos..end)
+                .ok_or_else(|| invalid("codeword segment exceeds packet body"))?;
+            *body_pos = end;
+            append_arena_piece(
+                &mut merged,
+                &mut self.merged_segs,
+                &mut self.merged_chunks,
+                &mut self.total_merged_segs,
+                segment.passes,
+                segment.terminated,
+                data,
+            )?;
+        }
+
+        block.merged = Some(merged);
+        Ok(())
+    }
+}
+
+fn materialize_arena_chunks<'a>(
+    chunks: &[ArenaChunk<'a>],
+    seg: ArenaMergedSeg,
+) -> Result<Cow<'a, [u8]>> {
+    if seg.chunk_count == 1 {
+        return Ok(Cow::Borrowed(chunks[seg.first_chunk as usize].data));
+    }
+    let mut total_len = 0usize;
+    let mut idx = seg.first_chunk;
+    while idx != ARENA_NONE {
+        let chunk = chunks[idx as usize];
+        total_len = total_len
+            .checked_add(chunk.data.len())
+            .ok_or_else(|| invalid("merged segment length overflow"))?;
+        idx = chunk.next_chunk;
+    }
+    let mut out = Vec::with_capacity(total_len);
+    let mut idx = seg.first_chunk;
+    while idx != ARENA_NONE {
+        let chunk = chunks[idx as usize];
+        out.extend_from_slice(chunk.data);
+        idx = chunk.next_chunk;
+    }
+    Ok(Cow::Owned(out))
+}
+
+fn append_arena_piece<'a>(
+    merged: &mut MergedBlock,
+    segs: &mut Vec<ArenaMergedSeg>,
+    chunks: &mut Vec<ArenaChunk<'a>>,
+    total_segs: &mut usize,
+    passes: u32,
+    terminated: bool,
+    data: &'a [u8],
+) -> Result<()> {
+    let chunk_idx = u32::try_from(chunks.len())
+        .map_err(|_| invalid("merged chunk arena capacity overflow"))?;
+    chunks.push(ArenaChunk {
+        data,
+        next_chunk: ARENA_NONE,
+    });
+    if merged.last_seg != ARENA_NONE && !segs[merged.last_seg as usize].terminated {
+        let prev = &mut segs[merged.last_seg as usize];
+        prev.passes += passes;
+        prev.terminated = terminated;
+        chunks[prev.last_chunk as usize].next_chunk = chunk_idx;
+        prev.last_chunk = chunk_idx;
+        prev.chunk_count += 1;
+        return Ok(());
+    }
+    let seg_idx = u32::try_from(segs.len())
+        .map_err(|_| invalid("merged segment arena capacity overflow"))?;
+    segs.push(ArenaMergedSeg {
+        passes,
+        terminated,
+        first_chunk: chunk_idx,
+        last_chunk: chunk_idx,
+        chunk_count: 1,
+        next_seg: ARENA_NONE,
+    });
+    if merged.last_seg == ARENA_NONE {
+        merged.first_seg = seg_idx;
+    } else {
+        segs[merged.last_seg as usize].next_seg = seg_idx;
+    }
+    merged.last_seg = seg_idx;
+    *total_segs += 1;
+    Ok(())
+}
+
+fn collect_absent_blocks(
+    bands: &[BandState],
+    highest_resolution: u8,
+    active_components: usize,
+) -> Vec<AbsentCodeBlock> {
+    let mut absent = Vec::new();
+    for band in bands {
+        if band.resolution > highest_resolution || band.component >= active_components {
+            continue;
+        }
+        if band.bounds_w == 0 || band.bounds_h == 0 {
+            continue;
+        }
+        let any_included = band.blocks.iter().any(|b| b.merged.is_some());
+        if !any_included {
+            // Subband has zero included blocks: emit coarse 64-row strips so
+            // parallel workers can zero it if the parent buffer is allocated
+            // (e.g. LH1 empty while HH1 is active), and skip completely if
+            // the subband buffer is `SubbandBuf::Zero`.
+            let strip_h = 64u32;
+            let mut y = 0u32;
+            while y < band.bounds_h {
+                let y1 = (y + strip_h).min(band.bounds_h);
+                absent.push(AbsentCodeBlock {
+                    component: band.component,
+                    resolution: band.resolution,
+                    band: band.band,
+                    x0: band.packed_x0,
+                    y0: band.packed_y0 + y,
+                    x1: band.packed_x0 + band.bounds_w,
+                    y1: band.packed_y0 + y1,
+                });
+                y = y1;
+            }
+            continue;
+        }
+        for b in &band.blocks {
+            if b.merged.is_none() && b.x0 < b.x1 && b.y0 < b.y1 {
+                absent.push(AbsentCodeBlock {
+                    component: band.component,
+                    resolution: band.resolution,
+                    band: band.band,
+                    x0: b.x0,
+                    y0: b.y0,
+                    x1: b.x1,
+                    y1: b.y1,
+                });
+            }
+        }
+    }
+    absent
 }
 
 /// Whether `JP2LAM_TRACE_T2` asks for a line per packet on stderr. Read once:
@@ -999,10 +1403,9 @@ pub(crate) fn parse_tile_part_payload<'a>(
     decoder.finish()
 }
 
-/// A code-block's contributions gathered across quality layers, before the
-/// segments are concatenated into a single MQ codeword segment.
-#[derive(Debug, Clone)]
-struct MergedBlock<'a> {
+/// A code-block's contributions gathered across quality layers.
+#[derive(Debug, Clone, Copy)]
+struct MergedBlock {
     component: usize,
     band_index: usize,
     block_index: usize,
@@ -1014,40 +1417,8 @@ struct MergedBlock<'a> {
     y1: u32,
     zero_bitplanes: u32,
     passes: u32,
-    segments: InlineValues<MergedSegment<'a>>,
-}
-
-#[derive(Debug, Clone)]
-struct MergedSegment<'a> {
-    passes: u32,
-    /// False while the segment's codeword is still open to a later layer.
-    terminated: bool,
-    chunks: InlineValues<&'a [u8]>,
-}
-
-/// Appends one layer's codeword pieces to a block's merged segments.
-///
-/// A segment left open by the previous layer continues with this layer's
-/// first piece; every piece after a termination starts a segment of its own.
-fn append_layer_segments<'a>(
-    existing: &mut MergedBlock<'a>,
-    new_segments: InlineValues<MergedSegment<'a>>,
-) -> Result<()> {
-    for piece in new_segments.into_vec() {
-        let open = existing
-            .segments
-            .last_mut()
-            .filter(|segment| !segment.terminated);
-        match open {
-            Some(segment) => {
-                segment.passes += piece.passes;
-                segment.terminated = piece.terminated;
-                segment.chunks.try_extend(piece.chunks)?;
-            }
-            None => existing.segments.try_push(piece)?,
-        }
-    }
-    Ok(())
+    first_seg: u32,
+    last_seg: u32,
 }
 
 fn validate_packet_scope(header: &CodestreamHeader) -> Result<()> {
@@ -1055,10 +1426,14 @@ fn validate_packet_scope(header: &CodestreamHeader) -> Result<()> {
     // packet plan, including the precinct-position axis.
     // The packet plan is component-count agnostic (it iterates the component
     // axis); 2 is admitted for Gray + in-data alpha.
-    if !matches!(header.siz.components.len(), 1 | 2 | 3 | 4) {
-        return Err(invalid(
-            "only 1-, 2-, 3-, and 4-component packet decoding is implemented",
-        ));
+    if header.siz.components.is_empty()
+        || header.siz.components.len() > usize::from(crate::model::MAX_CODESTREAM_COMPONENTS)
+    {
+        return Err(invalid(format!(
+            "unsupported component count {}: packet decoding supports 1..={} components",
+            header.siz.components.len(),
+            crate::model::MAX_CODESTREAM_COMPONENTS
+        )));
     }
     if header.cod.uses_precincts {
         let expected = usize::from(header.cod.decomposition_levels) + 1;
@@ -1079,13 +1454,16 @@ fn validate_packet_scope(header: &CodestreamHeader) -> Result<()> {
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn read_band_contributions(
     bio: &mut PacketBioReader<'_>,
     layer: u16,
     precinct_index: usize,
     band_index: usize,
     style: CodeBlockStyle,
-    bands: &mut [BandState<'_>],
+    bands: &mut [BandState],
+    tag_tree_nodes: &mut [TgtNode],
+    contrib_segments: &mut Vec<ContributionSegment>,
     contributions: &mut Vec<Contribution>,
 ) -> Result<()> {
     let band = bands
@@ -1100,9 +1478,12 @@ fn read_band_contributions(
         let included = if was_included {
             bio.read_bit()? != 0
         } else {
-            precinct
-                .inclusion
-                .decode(bio, leaf_index, i32::from(layer) + 1)?
+            precinct.inclusion.decode_in(
+                tag_tree_nodes,
+                bio,
+                leaf_index,
+                i32::from(layer) + 1,
+            )?
         };
 
         if !included {
@@ -1111,7 +1492,8 @@ fn read_band_contributions(
 
         let zero_bitplanes = read_zero_bitplanes(
             bio,
-            &mut precinct.zero_bitplanes,
+            &precinct.zero_bitplanes,
+            tag_tree_nodes,
             leaf_index,
             &mut band.blocks[block_index].zero_bitplanes,
         )?;
@@ -1123,12 +1505,13 @@ fn read_band_contributions(
             .checked_add(increment)
             .ok_or_else(|| invalid("codeword length-bit count overflow"))?;
         let first_pass = band.blocks[block_index].passes;
-        let segments = read_segment_lengths(
+        let (seg_start, seg_len) = read_segment_lengths(
             bio,
             style,
             first_pass,
             passes,
             band.blocks[block_index].numlenbits,
+            contrib_segments,
         )?;
         band.blocks[block_index].passes = first_pass
             .checked_add(passes)
@@ -1139,7 +1522,8 @@ fn read_band_contributions(
             block_index,
             zero_bitplanes,
             passes,
-            segments,
+            seg_start,
+            seg_len,
         });
     }
     Ok(())
@@ -1149,16 +1533,17 @@ fn read_band_contributions(
 /// or read now from the precinct's tag tree (B.10.5) and remembered.
 fn read_zero_bitplanes(
     bio: &mut PacketBioReader<'_>,
-    tree: &mut TagTreeReader,
+    tree: &TagTreeRange,
+    nodes: &mut [TgtNode],
     leaf_index: usize,
     known: &mut Option<u32>,
 ) -> Result<u32> {
     if let Some(value) = *known {
         return Ok(value);
     }
-    tree.decode(bio, leaf_index, 999)?;
+    tree.decode_in(nodes, bio, leaf_index, 999)?;
     let value = tree
-        .value(leaf_index)
+        .value_in(nodes, leaf_index)
         .ok_or_else(|| invalid("zero-bitplane tag tree did not terminate"))?;
     let value =
         u32::try_from(value).map_err(|_| invalid("negative zero-bitplane tag-tree value"))?;
@@ -1167,25 +1552,17 @@ fn read_zero_bitplanes(
 }
 
 /// Reads the codeword-segment lengths of a contribution of `passes` passes
-/// starting at pass `first_pass` (B.10.7): one length per codeword segment
-/// the contribution touches.
-///
-/// Terminations fall where the code-block style puts them (every pass with
-/// TERMALL, the Table D.9 points with bypass); a run that reaches the end of
-/// the contribution without one stays open for the next layer.
+/// starting at pass `first_pass` (B.10.7), appending into `contrib_segments`.
 fn read_segment_lengths(
     bio: &mut PacketBioReader<'_>,
     style: CodeBlockStyle,
     first_pass: u32,
     passes: u32,
     numlenbits: u32,
-) -> Result<InlineValues<ContributionSegment>> {
-    let mut segments: InlineValues<ContributionSegment> = InlineValues::One(ContributionSegment {
-        passes: 0,
-        length: 0,
-        terminated: false,
-    });
-    let mut first = true;
+    contrib_segments: &mut Vec<ContributionSegment>,
+) -> Result<(u32, u32)> {
+    let seg_start = u32::try_from(contrib_segments.len())
+        .map_err(|_| invalid("contribution segment count overflow"))?;
     let mut run = 0u32;
     for offset in 0..passes {
         run += 1;
@@ -1199,24 +1576,20 @@ fn read_segment_lengths(
         let len_bits = numlenbits
             .checked_add(floor_log2(run))
             .ok_or_else(|| invalid("codeword segment length-bit count overflow"))?;
-        let segment = ContributionSegment {
+        contrib_segments.push(ContributionSegment {
             passes: run,
             length: bio.read_bits_usize(len_bits)?,
             terminated,
-        };
-        if first {
-            segments = InlineValues::One(segment);
-            first = false;
-        } else {
-            segments.try_push(segment)?;
-        }
+        });
         run = 0;
     }
-    Ok(segments)
+    let seg_len = u32::try_from(contrib_segments.len() - seg_start as usize)
+        .map_err(|_| invalid("contribution segment count overflow"))?;
+    Ok((seg_start, seg_len))
 }
 
 fn build_band_lookup(
-    bands: &[BandState<'_>],
+    bands: &[BandState],
     component_count: usize,
     levels: u8,
 ) -> Vec<Vec<Vec<usize>>> {
@@ -1481,19 +1854,22 @@ fn precinct_reference_position(
     Ok((reference_x, reference_y))
 }
 
-fn build_band_states<'a>(
+#[cfg(test)]
+fn build_band_states(
     header: &CodestreamHeader,
     precinct_grids: &[Vec<PrecinctGrid>],
     max_code_blocks: usize,
-) -> Result<Vec<BandState<'a>>> {
-    build_precinct_band_states(header, precinct_grids, max_code_blocks)
+) -> Result<Vec<BandState>> {
+    let mut nodes = Vec::new();
+    build_band_states_in(header, precinct_grids, max_code_blocks, &mut nodes)
 }
 
-fn build_precinct_band_states<'a>(
+fn build_band_states_in(
     header: &CodestreamHeader,
     precinct_grids: &[Vec<PrecinctGrid>],
     max_code_blocks: usize,
-) -> Result<Vec<BandState<'a>>> {
+    tag_tree_nodes: &mut Vec<TgtNode>,
+) -> Result<Vec<BandState>> {
     let band_count = 1 + usize::from(header.cod.decomposition_levels) * 3;
     let mut bands = Vec::with_capacity(header.siz.components.len().saturating_mul(band_count));
     let mut remaining_code_blocks = max_code_blocks;
@@ -1510,19 +1886,21 @@ fn build_precinct_band_states<'a>(
                 geometry,
                 grid,
                 &mut remaining_code_blocks,
+                tag_tree_nodes,
             )?);
         }
     }
     Ok(bands)
 }
 
-fn build_precinct_band<'a>(
+fn build_precinct_band(
     header: &CodestreamHeader,
     component: usize,
     geometry: BandGeometry,
     grid: PrecinctGrid,
     remaining_code_blocks: &mut usize,
-) -> Result<BandState<'a>> {
+    tag_tree_nodes: &mut Vec<TgtNode>,
+) -> Result<BandState> {
     let band_pp_x = if geometry.resolution == 0 {
         grid.pp_x
     } else {
@@ -1575,8 +1953,8 @@ fn build_precinct_band<'a>(
         )?;
         precincts.push(BandPrecinctState {
             block_indices: first_block..blocks.len(),
-            inclusion: TagTreeReader::try_new(columns.max(1), rows.max(1))?,
-            zero_bitplanes: TagTreeReader::try_new(columns.max(1), rows.max(1))?,
+            inclusion: TagTreeRange::try_new_in(tag_tree_nodes, columns.max(1), rows.max(1))?,
+            zero_bitplanes: TagTreeRange::try_new_in(tag_tree_nodes, columns.max(1), rows.max(1))?,
         });
     }
 
@@ -1584,6 +1962,10 @@ fn build_precinct_band<'a>(
         component,
         resolution: geometry.resolution,
         band: geometry.band,
+        packed_x0: geometry.packed_x0,
+        packed_y0: geometry.packed_y0,
+        bounds_w: geometry.bounds.x1.saturating_sub(geometry.bounds.x0),
+        bounds_h: geometry.bounds.y1.saturating_sub(geometry.bounds.y0),
         blocks,
         precincts,
     })
@@ -1594,7 +1976,7 @@ fn build_precinct_band<'a>(
 /// Returns the cell's code-block grid size (columns, rows); an empty cell
 /// has none.
 fn push_precinct_blocks(
-    blocks: &mut Vec<BlockState<'_>>,
+    blocks: &mut Vec<BlockState>,
     cell: Rect,
     geometry: BandGeometry,
     (code_block_width, code_block_height): (u32, u32),
@@ -1674,7 +2056,7 @@ fn resolution_bounds(header: &CodestreamHeader, component: usize) -> Result<Vec<
     Ok(bounds)
 }
 
-fn band_geometries(header: &CodestreamHeader, component: usize) -> Result<Vec<BandGeometry>> {
+pub(crate) fn band_geometries(header: &CodestreamHeader, component: usize) -> Result<Vec<BandGeometry>> {
     let levels = header.cod.decomposition_levels;
     // All subband partitioning is in the tile-component reference grid, so a
     // subsampled chroma plane's HL/LH/HH bounds shrink with its own extent.
@@ -1825,6 +2207,128 @@ pub(crate) fn region_band_windows(
     Ok(windows)
 }
 
+/// Compute per-level synthesis windows and per-subband packed rectangles for a
+/// windowed ROI decode (`WindowedSplitSubbands`).
+pub(crate) fn region_dwt_windows(
+    header: &CodestreamHeader,
+    region_x0: u32,
+    region_y0: u32,
+    region_x1: u32,
+    region_y1: u32,
+    margin: u32,
+) -> Result<(
+    Vec<crate::dwt::WindowedLevelGeom>,
+    Vec<(usize, usize, usize, usize)>,
+)> {
+    let levels = header.cod.decomposition_levels;
+    let (tcx0, tcy0, tcx1, tcy1) = header.tile_component_bounds(0)?;
+    let sizes = resolution_ladder(tcx0, tcy0, tcx1 - tcx0, tcy1 - tcy0, levels);
+    let geometries = band_geometries(header, 0)?;
+    let margin = i64::from(margin);
+
+    let local_rx0 = i64::from(region_x0.saturating_sub(tcx0));
+    let local_ry0 = i64::from(region_y0.saturating_sub(tcy0));
+    let local_rx1 = i64::from(region_x1.saturating_sub(tcx0));
+    let local_ry1 = i64::from(region_y1.saturating_sub(tcy0));
+
+    let mut res_window = vec![(0i64, 0i64, 0i64, 0i64); usize::from(levels) + 1];
+    res_window[usize::from(levels)] = (local_rx0, local_ry0, local_rx1, local_ry1);
+    for r in (1..=levels).rev() {
+        let cur = res_window[usize::from(r)];
+        let (rw, rh) = sizes[usize::from(r)];
+        let cx0 = cur.0.clamp(0, i64::from(rw));
+        let cy0 = cur.1.clamp(0, i64::from(rh));
+        let cx1 = cur.2.clamp(0, i64::from(rw));
+        let cy1 = cur.3.clamp(0, i64::from(rh));
+        res_window[usize::from(r) - 1] = (
+            cx0.div_euclid(2) - margin,
+            cy0.div_euclid(2) - margin,
+            ceil_div_i64(cx1, 2) + margin,
+            ceil_div_i64(cy1, 2) + margin,
+        );
+    }
+
+    let mut band_rects = Vec::with_capacity(geometries.len());
+    if levels == 0 {
+        let (w0, h0) = sizes[0];
+        band_rects.push((
+            local_rx0.clamp(0, i64::from(w0)) as usize,
+            local_ry0.clamp(0, i64::from(h0)) as usize,
+            local_rx1.clamp(0, i64::from(w0)) as usize,
+            local_ry1.clamp(0, i64::from(h0)) as usize,
+        ));
+        return Ok((Vec::new(), band_rects));
+    }
+
+    let mut level_geoms = Vec::with_capacity(usize::from(levels));
+    for r in 1..=levels {
+        let idx = usize::from(r);
+        let (low_w_u, low_h_u) = sizes[idx - 1];
+        let (out_w_u, out_h_u) = sizes[idx];
+        let low_w_full = i64::from(low_w_u);
+        let low_h_full = i64::from(low_h_u);
+        let hi_w_full = i64::from(out_w_u - low_w_u);
+        let hi_h_full = i64::from(out_h_u - low_h_u);
+        let low_win = res_window[idx - 1];
+        let out_win = res_window[idx];
+
+        let max_wx0 = if hi_w_full > 0 { hi_w_full - 1 } else { 0 };
+        let max_wy0 = if hi_h_full > 0 { hi_h_full - 1 } else { 0 };
+        let wx0 = low_win.0.clamp(0, max_wx0);
+        let wy0 = low_win.1.clamp(0, max_wy0);
+        let low_wx1 = low_win.2.clamp(wx0, low_w_full);
+        let low_wy1 = low_win.3.clamp(wy0, low_h_full);
+        let hi_wx1 = low_win.2.clamp(wx0, hi_w_full);
+        let hi_wy1 = low_win.3.clamp(wy0, hi_h_full);
+
+        let geom = crate::dwt::WindowedLevelGeom {
+            wx0: wx0 as usize,
+            wy0: wy0 as usize,
+            low_w: (low_wx1 - wx0) as usize,
+            low_h: (low_wy1 - wy0) as usize,
+            hi_w: (hi_wx1 - wx0) as usize,
+            hi_h: (hi_wy1 - wy0) as usize,
+            out_x0: out_win.0.clamp(0, i64::from(out_w_u)) as usize,
+            out_y0: out_win.1.clamp(0, i64::from(out_h_u)) as usize,
+            out_x1: out_win.2.clamp(0, i64::from(out_w_u)) as usize,
+            out_y1: out_win.3.clamp(0, i64::from(out_h_u)) as usize,
+        };
+        if r == 1 {
+            let g0 = geometries[0];
+            band_rects.push((
+                g0.packed_x0 as usize + geom.wx0,
+                g0.packed_y0 as usize + geom.wy0,
+                g0.packed_x0 as usize + geom.wx0 + geom.low_w,
+                g0.packed_y0 as usize + geom.wy0 + geom.low_h,
+            ));
+        }
+        let base = 1 + (idx - 1) * 3;
+        let g_hl = geometries[base];
+        band_rects.push((
+            g_hl.packed_x0 as usize + geom.wx0,
+            g_hl.packed_y0 as usize + geom.wy0,
+            g_hl.packed_x0 as usize + geom.wx0 + geom.hi_w,
+            g_hl.packed_y0 as usize + geom.wy0 + geom.low_h,
+        ));
+        let g_lh = geometries[base + 1];
+        band_rects.push((
+            g_lh.packed_x0 as usize + geom.wx0,
+            g_lh.packed_y0 as usize + geom.wy0,
+            g_lh.packed_x0 as usize + geom.wx0 + geom.low_w,
+            g_lh.packed_y0 as usize + geom.wy0 + geom.hi_h,
+        ));
+        let g_hh = geometries[base + 2];
+        band_rects.push((
+            g_hh.packed_x0 as usize + geom.wx0,
+            g_hh.packed_y0 as usize + geom.wy0,
+            g_hh.packed_x0 as usize + geom.wx0 + geom.hi_w,
+            g_hh.packed_y0 as usize + geom.wy0 + geom.hi_h,
+        ));
+        level_geoms.push(geom);
+    }
+    Ok((level_geoms, band_rects))
+}
+
 fn subband_axis_bounds(start: u32, end: u32, scale: i64, offset: i64) -> Result<(u32, u32)> {
     let start = ceil_div_i64(i64::from(start) - offset, scale);
     let end = ceil_div_i64(i64::from(end) - offset, scale);
@@ -1855,12 +2359,18 @@ fn floor_log2(v: u32) -> u32 {
     if v == 0 { 0 } else { 31 - v.leading_zeros() }
 }
 
+#[inline(always)]
+fn has_ff_byte(word: u64) -> bool {
+    let v = !word;
+    (v.wrapping_sub(0x0101_0101_0101_0101) & !v & 0x8080_8080_8080_8080) != 0
+}
+
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct PacketBioReader<'a> {
     bytes: &'a [u8],
     pos: usize,
-    reg: u8,
-    ct: u8,
+    buf: u64,
+    bits: u32,
     previous_was_ff: bool,
 }
 
@@ -1869,97 +2379,265 @@ impl<'a> PacketBioReader<'a> {
         Self {
             bytes,
             pos: 0,
-            reg: 0,
-            ct: 0,
+            buf: 0,
+            bits: 0,
             previous_was_ff: false,
         }
     }
 
+    #[inline(always)]
     pub(crate) fn read_bit(&mut self) -> Result<u32> {
-        if self.ct == 0 {
-            self.bytein()?;
+        if self.bits == 0 {
+            self.fill_for(1)?;
         }
-        self.ct -= 1;
-        Ok(u32::from((self.reg >> self.ct) & 1))
+        let bit = (self.buf >> 63) as u32;
+        self.buf <<= 1;
+        self.bits -= 1;
+        Ok(bit)
     }
 
+    #[inline(always)]
     pub(crate) fn read_bits(&mut self, count: u32) -> Result<u32> {
-        let mut value = 0u32;
-        for _ in 0..count {
-            value = (value << 1) | self.read_bit()?;
+        if count == 0 {
+            return Ok(0);
         }
-        Ok(value)
+        if count > 32 {
+            let mut rem = count;
+            while rem > 32 {
+                let step = (rem - 32).min(32);
+                let _ = self.read_bits_u64(step)?;
+                rem -= step;
+            }
+            return Ok(self.read_bits_u64(32)? as u32);
+        }
+        Ok(self.read_bits_u64(count)? as u32)
     }
 
     fn read_bits_usize(&mut self, count: u32) -> Result<usize> {
         let mut value = 0usize;
-        for _ in 0..count {
-            let bit = self.read_bit()? as usize;
-            value = value
-                .checked_mul(2)
-                .and_then(|value| value.checked_add(bit))
-                .ok_or_else(|| invalid("packet-header integer exceeds usize"))?;
+        let mut rem = count;
+        while rem > 0 {
+            let step = rem.min(32);
+            let chunk = self.read_bits_u64(step)? as usize;
+            if step >= usize::BITS {
+                if value != 0 {
+                    return Err(invalid("packet-header integer exceeds usize"));
+                }
+                value = chunk;
+            } else if (value >> (usize::BITS - step)) != 0 {
+                return Err(invalid("packet-header integer exceeds usize"));
+            } else {
+                value = (value << step) | chunk;
+            }
+            rem -= step;
         }
         Ok(value)
     }
 
+    #[inline(always)]
+    fn read_bits_u64(&mut self, count: u32) -> Result<u64> {
+        debug_assert!(count > 0 && count <= 32);
+        if self.bits < count {
+            self.fill_for(count)?;
+        }
+        let value = self.buf >> (64 - count);
+        self.buf <<= count;
+        self.bits -= count;
+        Ok(value)
+    }
+
     pub(crate) fn bytes_consumed(&self) -> usize {
-        self.pos
+        self.pos - (self.bits / 8) as usize
     }
 
     /// Byte-align the reader at the end of a packet header (ISO/IEC 15444-1
     /// Annex B.10.1), mirroring OpenJPEG's `opj_bio_inalign`.
-    ///
-    /// The packet header is a bit-stuffed segment: the encoder inserts a stuff
-    /// bit (a leading 0) after every 0xFF so a 0xFF byte is always followed by a
-    /// byte whose top bit is clear. When the *last byte consumed* by the header
-    /// is 0xFF, that trailing stuff byte belongs to the header and must be
-    /// consumed before the packet body begins. Skipping it counts the header one
-    /// byte short and slices the body one byte early, desynchronising every later
-    /// packet of the tile (and leaving a spurious trailing byte). For headers not
-    /// ending on 0xFF this is a no-op, which is why it only bites the rare packet
-    /// whose header happens to terminate on 0xFF.
     fn inalign(&mut self) -> Result<()> {
-        if self.reg == 0xff {
-            self.bytein()?;
+        let unused_bytes = (self.bits / 8) as usize;
+        self.pos -= unused_bytes;
+        self.bits = 0;
+        self.buf = 0;
+        if unused_bytes == 0 && self.previous_was_ff {
+            let _ = *self
+                .bytes
+                .get(self.pos)
+                .ok_or_else(|| invalid("packet header ended before requested bit"))?;
+            self.pos += 1;
         }
-        self.ct = 0;
+        self.previous_was_ff = false;
         Ok(())
     }
 
-    fn bytein(&mut self) -> Result<()> {
+    #[inline(never)]
+    fn fill_for(&mut self, need: u32) -> Result<()> {
+        if self.bits == 0
+            && !self.previous_was_ff
+            && let Some(chunk) = self.bytes.get(self.pos..self.pos + 8)
+        {
+            let word = u64::from_be_bytes([
+                chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+            ]);
+            if !has_ff_byte(word) {
+                self.buf = word;
+                self.bits = 64;
+                self.pos += 8;
+                return Ok(());
+            }
+        }
+        while !self.previous_was_ff && self.bits <= 56 {
+            let Some(&byte) = self.bytes.get(self.pos) else {
+                break;
+            };
+            if byte == 0xff {
+                break;
+            }
+            self.pos += 1;
+            self.buf |= u64::from(byte) << (56 - self.bits);
+            self.bits += 8;
+        }
+        while self.bits < need {
+            self.bytein_one()?;
+        }
+        Ok(())
+    }
+
+    fn bytein_one(&mut self) -> Result<()> {
         let byte = *self
             .bytes
             .get(self.pos)
             .ok_or_else(|| invalid("packet header ended before requested bit"))?;
         self.pos += 1;
-        self.reg = byte;
-        self.ct = if self.previous_was_ff { 7 } else { 8 };
+        let cap = if self.previous_was_ff { 7 } else { 8 };
+        let payload = if self.previous_was_ff {
+            u64::from(byte & 0x7f)
+        } else {
+            u64::from(byte)
+        };
+        self.buf |= payload << (64 - self.bits - cap);
+        self.bits += cap;
         self.previous_was_ff = byte == 0xff;
         Ok(())
     }
 }
 
-#[derive(Debug, Clone)]
-pub(crate) struct TagTreeReader {
-    nodes: Vec<TgtNode>,
+fn compute_resolution_roi_flags(
+    all_bands: &[BandState],
+    band_indices: &[usize],
+    windows: &[RegionBandWindow],
+) -> Vec<bool> {
+    let precinct_count = band_indices
+        .iter()
+        .map(|&bi| all_bands[bi].precincts.len())
+        .max()
+        .unwrap_or(0);
+    let mut flags = vec![false; precinct_count];
+    for &band_index in band_indices {
+        let band = &all_bands[band_index];
+        for (p_idx, prec) in band.precincts.iter().enumerate() {
+            if !flags[p_idx] && precinct_intersects_windows(band, prec.block_indices.clone(), windows)
+            {
+                flags[p_idx] = true;
+            }
+        }
+    }
+    flags
 }
 
-#[derive(Debug, Clone)]
-struct TgtNode {
+fn precinct_intersects_windows(
+    band: &BandState,
+    block_indices: Range<usize>,
+    windows: &[RegionBandWindow],
+) -> bool {
+    for block_idx in block_indices {
+        let block = &band.blocks[block_idx];
+        for w in windows {
+            if w.resolution == band.resolution
+                && w.band == band.band
+                && block.x0 < w.x1
+                && block.x1 > w.x0
+                && block.y0 < w.y1
+                && block.y1 > w.y0
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+struct PltCheckpoint {
+    bands: Vec<BandState>,
+    tag_tree_nodes: Vec<TgtNode>,
+    merged_segs_len: usize,
+    merged_chunks_len: usize,
+    total_merged_segs: usize,
+    next_sop_sequence: u16,
+    packet_positions: PacketProgression,
+    next_packet_index: usize,
+    packet_stats: PacketStats,
+    #[cfg(test)]
+    packet_records_len: Option<usize>,
+    order_len: usize,
+    merge_ns: u64,
+    terminated_early: bool,
+}
+
+fn parse_valid_tile_part_plt(
+    header_segments: &[&[u8]],
+    payload_len: usize,
+    remaining_packets: usize,
+) -> Option<Vec<u32>> {
+    let mut parts = Vec::new();
+    let mut single_tile_part = false;
+    for &segment in header_segments {
+        let marker = segment.get(0..2).map(|m| u16::from_be_bytes([m[0], m[1]]));
+        if marker == Some(crate::j2k::MARKER_SOT) && segment.len() >= 12 {
+            single_tile_part = segment[11] == 1;
+            continue;
+        }
+        if marker != Some(crate::j2k::MARKER_PLT) {
+            continue;
+        }
+        let parsed = crate::j2k::decode_markers::parse_plt_segment(segment)?;
+        parts.push(parsed);
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    parts.sort_by_key(|(zplt, _)| *zplt);
+    let lengths: Vec<u32> = parts.into_iter().flat_map(|(_, ls)| ls).collect();
+    if lengths.is_empty() || lengths.len() > remaining_packets {
+        return None;
+    }
+    if single_tile_part && lengths.len() != remaining_packets {
+        return None;
+    }
+    let mut sum = 0usize;
+    for &len in &lengths {
+        if len == 0 {
+            return None;
+        }
+        sum = sum.checked_add(len as usize)?;
+    }
+    (sum == payload_len).then_some(lengths)
+}
+
+#[derive(Debug, Clone, Copy)]
+struct TagTreeRange {
+    start: u32,
+    len: u32,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct TgtNode {
     parent: u32,
     value: i32,
     low: i32,
     known: bool,
 }
 
-impl TagTreeReader {
-    #[cfg(test)]
-    pub(crate) fn new(numleafsh: usize, numleafsv: usize) -> Self {
-        Self::try_new(numleafsh, numleafsv).expect("valid tag-tree dimensions")
-    }
-
-    pub(crate) fn try_new(numleafsh: usize, numleafsv: usize) -> Result<Self> {
+impl TagTreeRange {
+    fn try_new_in(nodes: &mut Vec<TgtNode>, numleafsh: usize, numleafsv: usize) -> Result<Self> {
         if numleafsh == 0
             || numleafsv == 0
             || numleafsh > i32::MAX as usize
@@ -1989,48 +2667,58 @@ impl TagTreeReader {
         if numnodes > u32::MAX as usize {
             return Err(invalid("tag-tree node count exceeds u32 parent indices"));
         }
+        let start = u32::try_from(nodes.len())
+            .map_err(|_| invalid("tag-tree arena node count exceeds u32"))?;
+        let start_usize = nodes.len();
         let node = TgtNode {
             parent: TGT_NO_PARENT,
             value: i32::MAX,
             low: 0,
             known: false,
         };
-        let mut nodes = Vec::new();
         nodes
-            .try_reserve_exact(numnodes)
+            .try_reserve(numnodes)
             .map_err(|_| invalid("tag-tree node allocation failed"))?;
-        nodes.resize(numnodes, node);
-        link_parents(&mut nodes, numleafsh, numleafsv, numlvls, &nplh, &nplv);
-        Ok(Self { nodes })
+        nodes.resize(start_usize + numnodes, node);
+        link_parents(
+            &mut nodes[start_usize..start_usize + numnodes],
+            numleafsh,
+            numleafsv,
+            numlvls,
+            &nplh,
+            &nplv,
+        );
+        Ok(Self {
+            start,
+            len: numnodes as u32,
+        })
     }
 
-    /// Decode whether `leafno` is included below `threshold`.
-    ///
-    /// Returns `true` when the decoded tag-tree value is less than the supplied
-    /// threshold. The decoded value remains stored in the tree so later packets
-    /// can continue from the Annex B.10.2 `low` state.
-    pub(crate) fn decode(
-        &mut self,
+    fn decode_in(
+        self,
+        nodes: &mut [TgtNode],
         bio: &mut PacketBioReader<'_>,
         leafno: usize,
         threshold: i32,
     ) -> Result<bool> {
-        if leafno >= self.nodes.len() {
+        let start = self.start as usize;
+        let slice = &mut nodes[start..start + self.len as usize];
+        if leafno >= slice.len() {
             return Err(invalid("tag-tree leaf index out of range"));
         }
 
         let mut stack = [0usize; 32];
         let mut depth = 0usize;
         let mut node_idx = leafno;
-        while self.nodes[node_idx].parent != TGT_NO_PARENT {
+        while slice[node_idx].parent != TGT_NO_PARENT {
             stack[depth] = node_idx;
             depth += 1;
-            node_idx = self.nodes[node_idx].parent as usize;
+            node_idx = slice[node_idx].parent as usize;
         }
 
         let mut low = 0i32;
         loop {
-            low = decode_tag_tree_node(&mut self.nodes[node_idx], bio, low, threshold)?;
+            low = decode_tag_tree_node(&mut slice[node_idx], bio, low, threshold)?;
 
             if depth == 0 {
                 break;
@@ -2039,13 +2727,47 @@ impl TagTreeReader {
             node_idx = stack[depth];
         }
 
-        Ok(self.nodes[leafno].known && self.nodes[leafno].value < threshold)
+        Ok(slice[leafno].known && slice[leafno].value < threshold)
+    }
+
+    fn value_in(self, nodes: &[TgtNode], leafno: usize) -> Option<i32> {
+        let start = self.start as usize;
+        nodes[start..start + self.len as usize]
+            .get(leafno)
+            .and_then(|node| node.known.then_some(node.value))
+    }
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone)]
+pub(crate) struct TagTreeReader {
+    nodes: Vec<TgtNode>,
+    range: TagTreeRange,
+}
+
+#[cfg(test)]
+impl TagTreeReader {
+    pub(crate) fn new(numleafsh: usize, numleafsv: usize) -> Self {
+        Self::try_new(numleafsh, numleafsv).expect("valid tag-tree dimensions")
+    }
+
+    pub(crate) fn try_new(numleafsh: usize, numleafsv: usize) -> Result<Self> {
+        let mut nodes = Vec::new();
+        let range = TagTreeRange::try_new_in(&mut nodes, numleafsh, numleafsv)?;
+        Ok(Self { nodes, range })
+    }
+
+    pub(crate) fn decode(
+        &mut self,
+        bio: &mut PacketBioReader<'_>,
+        leafno: usize,
+        threshold: i32,
+    ) -> Result<bool> {
+        self.range.decode_in(&mut self.nodes, bio, leafno, threshold)
     }
 
     pub(crate) fn value(&self, leafno: usize) -> Option<i32> {
-        self.nodes
-            .get(leafno)
-            .and_then(|node| node.known.then_some(node.value))
+        self.range.value_in(&self.nodes, leafno)
     }
 }
 
@@ -2605,8 +3327,9 @@ mod tests {
         assert_eq!(decoded.packet_stats.contribution_count, 1);
         assert_eq!(decoded.codeblocks.len(), 1);
         assert_eq!(decoded.codeblocks[0].passes, 1);
-        assert_eq!(decoded.codeblocks[0].segments.len(), 1);
-        assert!(decoded.codeblocks[0].segments[0].data.is_empty());
+        let segs = decoded.block_segments(&decoded.codeblocks[0]);
+        assert_eq!(segs.len(), 1);
+        assert!(segs[0].data.is_empty());
     }
 
     #[test]
@@ -2624,11 +3347,12 @@ mod tests {
         assert_eq!(decoded.codeblocks.len(), 1);
         let block = &decoded.codeblocks[0];
         assert_eq!(block.passes, 2);
-        assert_eq!(block.segments.len(), 2);
-        assert_eq!(block.segments[0].passes, 1);
-        assert_eq!(block.segments[0].data.as_ref(), &[0xaa]);
-        assert_eq!(block.segments[1].passes, 1);
-        assert_eq!(block.segments[1].data.as_ref(), &[0xbb, 0xcc]);
+        let segs = decoded.block_segments(block);
+        assert_eq!(segs.len(), 2);
+        assert_eq!(segs[0].passes, 1);
+        assert_eq!(segs[0].data.as_ref(), &[0xaa]);
+        assert_eq!(segs[1].passes, 1);
+        assert_eq!(segs[1].data.as_ref(), &[0xbb, 0xcc]);
     }
 
     #[test]
@@ -2646,9 +3370,10 @@ mod tests {
         assert_eq!(decoded.packet_stats.contribution_count, 2);
         let block = &decoded.codeblocks[0];
         assert_eq!(block.passes, 2);
-        assert_eq!(block.segments.len(), 1);
-        assert_eq!(block.segments[0].passes, 2);
-        assert_eq!(block.segments[0].data.as_ref(), &[0xaa, 0xbb]);
+        let segs = decoded.block_segments(block);
+        assert_eq!(segs.len(), 1);
+        assert_eq!(segs[0].passes, 2);
+        assert_eq!(segs[0].data.as_ref(), &[0xaa, 0xbb]);
     }
 
     #[test]
@@ -2838,5 +3563,226 @@ mod tests {
             7
         ];
         header
+    }
+
+    #[test]
+    fn packet_bio_reader_64bit_parity() {
+        // Dense mix of non-0xFF runs, isolated 0xFF, consecutive 0xFF 0xFF,
+        // and multi-bit reads spanning fast/slow refill boundaries.
+        let payload = [
+            0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC, 0xDE, 0x00, 0xFF, 0x5A, 0xFF, 0x7F, 0x81, 0xFF,
+            0xFF, 0x3C, 0x42, 0x7E, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0xFF, 0x00,
+        ];
+        // Build reference bit stream per JPEG 2000 B.10.1.
+        let mut expected_bits = Vec::new();
+        let mut prev_ff = false;
+        for &b in &payload {
+            let cap = if prev_ff { 7 } else { 8 };
+            for shift in (0..cap).rev() {
+                expected_bits.push((b >> shift) & 1);
+            }
+            prev_ff = b == 0xFF;
+        }
+        for chunk_pattern in [
+            &[1u32, 3, 7, 13, 19, 32, 5, 11, 17, 29, 8, 24][..],
+            &[31, 31, 16, 15, 7, 7, 7, 1, 2, 3, 4, 5, 6][..],
+        ] {
+            let mut bio = PacketBioReader::new(&payload);
+            let mut bit_off = 0usize;
+            for &count in chunk_pattern {
+                if bit_off + count as usize > expected_bits.len() {
+                    break;
+                }
+                let got = bio.read_bits(count).unwrap();
+                let mut exp = 0u32;
+                for &b in &expected_bits[bit_off..bit_off + count as usize] {
+                    exp = (exp << 1) | u32::from(b);
+                }
+                assert_eq!(got, exp, "count={count} at bit_off={bit_off}");
+                bit_off += count as usize;
+            }
+        }
+    }
+
+    fn encode_varint_plt(lengths: &[u32]) -> Vec<u8> {
+        let mut seg = vec![0xFF, 0x58, 0x00, 0x00, 0x00];
+        for &len in lengths {
+            let mut buf = [0u8; 5];
+            let mut n = 0usize;
+            let mut v = len;
+            loop {
+                buf[n] = (v & 0x7f) as u8;
+                n += 1;
+                v >>= 7;
+                if v == 0 {
+                    break;
+                }
+            }
+            for i in (0..n).rev() {
+                let mut b = buf[i];
+                if i > 0 {
+                    b |= 0x80;
+                }
+                seg.push(b);
+            }
+        }
+        let lplt = (seg.len() - 2) as u16;
+        seg[2..4].copy_from_slice(&lplt.to_be_bytes());
+        seg
+    }
+
+    #[test]
+    fn plt_fast_jump_and_malformed_fallback_parity() {
+        let (w, h) = (96u32, 80u32);
+        let mut rgb = Vec::with_capacity((w * h * 3) as usize);
+        for i in 0..(w * h) as usize {
+            rgb.push(((i * 7) & 0xff) as u8);
+            rgb.push(((i * 13) & 0xff) as u8);
+            rgb.push(((i * 19) & 0xff) as u8);
+        }
+        let img = crate::Image::from_rgb_bytes(w, h, &rgb).unwrap();
+        let encoded = crate::encode(
+            &img,
+            &crate::EncodeOptions {
+                format: crate::OutputFormat::J2k,
+                rate_control: Some(crate::RateControl::ApproxQuality(78)),
+                coding: crate::CodingOptions {
+                    decomposition_levels: Some(3),
+                    code_block_size: Some((16, 16)),
+                    progression_order: ProgressionOrder::Rpcl,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let view = crate::decode::codestream::parse_codestream_view(&encoded, usize::MAX).unwrap();
+        let tp = &view.tile_parts[0];
+        let header = crate::j2k::decode_markers::CodestreamHeader::from_marker_segments(
+            view.main_header_segments.iter().copied(),
+            tp.header,
+            1,
+        )
+        .unwrap();
+        let tile_header = crate::decode::tile_local_header(&header, 0, 0, w, h);
+
+        // Measure exact packet lengths with a full sequential decode.
+        let mut meas = TilePacketDecoder::new_with_limits(
+            &tile_header,
+            false,
+            3,
+            &crate::DecodeLimits::default(),
+        )
+        .unwrap();
+        let mut pkt_lengths = Vec::new();
+        let mut pos = 0usize;
+        while pos < tp.payload.len() {
+            let Some(pkt) = meas.packet_positions.next().unwrap() else {
+                break;
+            };
+            let next_pos = meas.decode_one_packet(tp.payload, pos, pkt, false).unwrap();
+            pkt_lengths.push((next_pos - pos) as u32);
+            pos = next_pos;
+        }
+        assert_eq!(pos, tp.payload.len());
+        let plt_seg = encode_varint_plt(&pkt_lengths);
+
+        // Test PLT fast-jump with: reduced resolution (1), active_components=1, and ROI window.
+        // At resolution 1 for 96x80 with 3 levels, HL1 spans packed coords (12..24, 0..10)
+        // and LL0 spans (0..12, 0..10).
+        let roi_win = vec![
+            super::RegionBandWindow {
+                resolution: 0,
+                band: crate::plan::BandOrientation::Ll,
+                x0: 0,
+                y0: 0,
+                x1: 12,
+                y1: 10,
+            },
+            super::RegionBandWindow {
+                resolution: 1,
+                band: crate::plan::BandOrientation::Hl,
+                x0: 12,
+                y0: 0,
+                x1: 24,
+                y1: 10,
+            },
+        ];
+        let mut seq = TilePacketDecoder::new_with_limits(
+            &tile_header,
+            false,
+            1,
+            &crate::DecodeLimits::default(),
+        )
+        .unwrap();
+        seq.set_active_components(1);
+        seq.set_roi_windows(&roi_win);
+        seq.push_tile_part(tp.payload).unwrap();
+        let mut seq_pkts = seq.finish().unwrap();
+        seq_pkts.codeblocks.retain(|b| {
+            roi_win.iter().any(|w| {
+                w.resolution == b.resolution
+                    && w.band == b.band
+                    && b.x0 < w.x1
+                    && w.x0 < b.x1
+                    && b.y0 < w.y1
+                    && w.y0 < b.y1
+            })
+        });
+
+        let mut plt_dec = TilePacketDecoder::new_with_limits(
+            &tile_header,
+            false,
+            1,
+            &crate::DecodeLimits::default(),
+        )
+        .unwrap();
+        plt_dec.set_active_components(1);
+        plt_dec.set_roi_windows(&roi_win);
+        plt_dec
+            .push_tile_part_with_plt_cancellable(tp.payload, &[&plt_seg], None)
+            .unwrap();
+        assert!(plt_dec.terminated_early);
+        let mut plt_pkts = plt_dec.finish().unwrap();
+        plt_pkts.codeblocks.retain(|b| {
+            roi_win.iter().any(|w| {
+                w.resolution == b.resolution
+                    && w.band == b.band
+                    && b.x0 < w.x1
+                    && w.x0 < b.x1
+                    && b.y0 < w.y1
+                    && w.y0 < b.y1
+            })
+        });
+        assert!(!plt_pkts.codeblocks.is_empty());
+        assert_eq!(plt_pkts.codeblocks, seq_pkts.codeblocks);
+
+        // Malformed PLT (wrong sum and zero entry) falls back gracefully to sequential.
+        let bad_plt = encode_varint_plt(&[1, 0, 2]);
+        let mut fb_dec = TilePacketDecoder::new_with_limits(
+            &tile_header,
+            false,
+            1,
+            &crate::DecodeLimits::default(),
+        )
+        .unwrap();
+        fb_dec.set_active_components(1);
+        fb_dec.set_roi_windows(&roi_win);
+        fb_dec
+            .push_tile_part_with_plt_cancellable(tp.payload, &[&bad_plt], None)
+            .unwrap();
+        let mut fb_pkts = fb_dec.finish().unwrap();
+        fb_pkts.codeblocks.retain(|b| {
+            roi_win.iter().any(|w| {
+                w.resolution == b.resolution
+                    && w.band == b.band
+                    && b.x0 < w.x1
+                    && w.x0 < b.x1
+                    && b.y0 < w.y1
+                    && w.y0 < b.y1
+            })
+        });
+        assert_eq!(fb_pkts.codeblocks, seq_pkts.codeblocks);
     }
 }

@@ -265,23 +265,7 @@ pub(crate) fn write_tac(
             }
             samples.clear();
             for plate in &mut plates {
-                let data = match plate.decoder.read_chunk(strip).map_err(failed)? {
-                    DecodingResult::U8(data) => data,
-                    _ => {
-                        return Err(failed(format!(
-                            "{} did not decode as 8-bit grayscale",
-                            plate.path.display()
-                        )));
-                    }
-                };
-                if data.len() != expected {
-                    return Err(failed(format!(
-                        "{} strip {strip} has {} samples, expected {expected}",
-                        plate.path.display(),
-                        data.len()
-                    )));
-                }
-                samples.push(data);
+                samples.push(read_plate_strip(plate, strip, expected)?);
             }
             row.clear();
             row.reserve(
@@ -306,6 +290,30 @@ pub(crate) fn write_tac(
     tac_writer.flush().map_err(failed)?;
     tac_writer.get_ref().sync_all().map_err(failed)?;
     Ok((width, height, max_units))
+}
+
+fn read_plate_strip(
+    plate: &mut Plate,
+    strip: u32,
+    expected: usize,
+) -> Result<Vec<u8>, SeparationError> {
+    let data = match plate.decoder.read_chunk(strip).map_err(failed)? {
+        DecodingResult::U8(data) => data,
+        _ => {
+            return Err(failed(format!(
+                "{} did not decode as 8-bit grayscale",
+                plate.path.display()
+            )));
+        }
+    };
+    if data.len() != expected {
+        return Err(failed(format!(
+            "{} strip {strip} has {} samples, expected {expected}",
+            plate.path.display(),
+            data.len()
+        )));
+    }
+    Ok(data)
 }
 
 fn rows_per_strip(

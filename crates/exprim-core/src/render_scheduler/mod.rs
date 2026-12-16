@@ -601,6 +601,9 @@ fn render_job(
 ///
 /// [`PageComplexity::estimated_peak_bytes`]: crate::page_ir::PageComplexity::estimated_peak_bytes
 /// [`PageComplexity::estimated_image_decode_peak_bytes`]: crate::page_ir::PageComplexity::estimated_image_decode_peak_bytes
+/// [`PageComplexity::offscreen_bytes`]: crate::page_ir::PageComplexity::offscreen_bytes
+/// [`PageComplexity::tiling_bytes`]: crate::page_ir::PageComplexity::tiling_bytes
+/// [`PageComplexity::path_clip_count`]: crate::page_ir::PageComplexity::path_clip_count
 pub fn estimate_job_bytes(request: &RenderRequest) -> u64 {
     let pixels =
         u64::from(request.output_size.width).saturating_mul(u64::from(request.output_size.height));

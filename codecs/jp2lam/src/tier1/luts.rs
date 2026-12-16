@@ -108,3 +108,14 @@ pub(crate) const LUT_SPB: [u8; 256] = [
     1, 1, 0, 0, 1, 1, 0, 0, 0, 1, 0, 1, 0, 1, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 1, 0, 1, 0, 1, 0, 1,
     0, 0, 0, 0, 1, 1, 1, 1, 0, 1, 0, 0, 1, 1, 0, 1, 0, 0, 0, 0, 1, 1, 1, 1, 0, 1, 0, 1, 1, 1, 1, 1,
 ];
+
+/// Fused sign-coding context and prediction bit: `(LUT_CTXNO_SC[i] << 1) | LUT_SPB[i]`.
+pub(crate) const LUT_SC_CTX_SPB: [u8; 256] = {
+    let mut table = [0u8; 256];
+    let mut i = 0;
+    while i < 256 {
+        table[i] = (LUT_CTXNO_SC[i] << 1) | LUT_SPB[i];
+        i += 1;
+    }
+    table
+};

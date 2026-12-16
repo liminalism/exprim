@@ -1,5 +1,8 @@
 use crate::error::{Jp2LamError, Result};
-use crate::model::{ColorSpace, EncodeOptions, Image, ImageView, SamplePrecision};
+use crate::model::{
+    ColorSpace, EncodeOptions, EncodeRequest, ExtendedColorEncoding, Image, ImageView,
+    LinearSrgbTransform, SamplePrecision,
+};
 use crate::plan::EncodingPlan;
 
 pub(crate) struct EncodeContext<'a> {
@@ -11,6 +14,7 @@ pub(crate) struct EncodeContext<'a> {
     /// into the display box - so the search scores its candidates against this
     /// instead. `None` on every other path, which is the hot path.
     pub metric_reference: Option<ImageView<'a>>,
+    pub linear_transform: Option<&'a dyn LinearSrgbTransform>,
 }
 
 impl<'a> EncodeContext<'a> {
@@ -25,6 +29,21 @@ impl<'a> EncodeContext<'a> {
             image,
             plan,
             metric_reference: None,
+            linear_transform: None,
+        })
+    }
+
+    pub(crate) fn new_view_with_request(
+        image: ImageView<'a>,
+        request: &EncodeRequest<'a>,
+    ) -> Result<Self> {
+        let _p = crate::encode::profile_enter("context::new_view_with_request");
+        let plan = EncodingPlan::build_view_with_request(&image, request)?;
+        Ok(Self {
+            image,
+            plan,
+            metric_reference: None,
+            linear_transform: request.linear_transform,
         })
     }
 
@@ -34,6 +53,7 @@ impl<'a> EncodeContext<'a> {
             image: self.image.clone(),
             plan,
             metric_reference: self.metric_reference.clone(),
+            linear_transform: self.linear_transform,
         }
     }
 
@@ -71,6 +91,12 @@ impl<'a> EncodeContext<'a> {
         height: u32,
     ) -> Result<Vec<i32>> {
         validate_component_rect(&self.image, index, x0, y0, width, height)?;
+        if matches!(
+            self.plan.extended_color_encoding,
+            ExtendedColorEncoding::Sycc
+        ) {
+            return self.load_raw_component_rect_i32(index, x0, y0, width, height);
+        }
         match self.image.colorspace {
             ColorSpace::Gray | ColorSpace::Rgb | ColorSpace::Srgb | ColorSpace::Cmyk => {
                 self.load_raw_component_rect_i32(index, x0, y0, width, height)

@@ -1,9 +1,47 @@
-use super::text_region::{log2up, symbol_id_from_dense_maps};
+use super::text_region::{
+    PlacedExtent, compute_instance_strip_coords, log2up, plan_text_region_geometry,
+    select_optimal_ds_offset, symbol_id_from_dense_maps,
+};
 use super::types::SymbolInstance;
 use crate::jbig2arith::{IntProc, Jbig2ArithCoder};
 use crate::jbig2structs::{Jbig2Config, TextRegionParams};
 use crate::jbig2sym::BitImage;
 use anyhow::{Result, anyhow};
+
+#[derive(Clone)]
+struct RefinedInstance {
+    strip_base: i32,
+    s: i32,
+    t_offset: i32,
+    symbol_id: u32,
+    s_advance: i32,
+    needs_refinement: bool,
+    orig_idx: usize,
+}
+
+fn select_refine_template(instances: &[SymbolInstance], config: &Jbig2Config) -> u8 {
+    if config.text_refine_template != 0 {
+        return config.text_refine_template.min(1);
+    }
+    if !(config.symbol_mode && config.uses_v064_symbol_optimizations()) {
+        return 0;
+    }
+    let mut refined_count = 0usize;
+    let mut refined_pixels = 0u64;
+    for inst in instances {
+        if inst.needs_refinement {
+            refined_count += 1;
+            refined_pixels = refined_pixels.saturating_add(
+                (inst.instance_bitmap.width as u64).saturating_mul(inst.instance_bitmap.height as u64),
+            );
+        }
+    }
+    if refined_count <= 32 || refined_pixels < 8_192 {
+        1
+    } else {
+        0
+    }
+}
 
 /// Encodes a text region with Soft Pattern Matching (SPM / refinement coding).
 ///
@@ -34,134 +72,93 @@ pub fn encode_text_region_with_refinement(
     let mut payload = Vec::new();
     let mut coder = Jbig2ArithCoder::new();
 
-    // Compute region bounds. For refined instances, use the actual instance
-    // bitmap size (which may be larger than the prototype) so the region is
-    // large enough to hold the refined glyphs.
-    let mut min_x = u32::MAX;
-    let mut min_y = u32::MAX;
-    let mut max_x_coord = 0u32;
-    let mut max_y_coord = 0u32;
+    // Compute region bounds and placed extents. For refined instances, use the
+    // actual trimmed instance bitmap size (which may differ from the prototype).
+    let extents: Vec<PlacedExtent> = instances
+        .iter()
+        .map(|instance| {
+            let (w, h) = if instance.needs_refinement {
+                let (_, trimmed) = instance.instance_bitmap.trim();
+                (trimmed.width as u32, trimmed.height as u32)
+            } else {
+                let sym = &all_symbols[instance.symbol_index];
+                (sym.width as u32, sym.height as u32)
+            };
+            PlacedExtent {
+                x: instance.position.x,
+                y: instance.position.y,
+                w,
+                h,
+            }
+        })
+        .collect();
 
-    for instance in instances {
-        let (w, h) = if instance.needs_refinement {
-            let (_, trimmed) = instance.instance_bitmap.trim();
-            (trimmed.width as u32, trimmed.height as u32)
-        } else {
-            let sym = &all_symbols[instance.symbol_index];
-            (sym.width as u32, sym.height as u32)
-        };
+    let geom = plan_text_region_geometry(&extents, config);
+    let strip_width = geom.strip_width;
+    let refine_template = select_refine_template(instances, config);
 
-        min_x = min_x.min(instance.position.x);
-        min_y = min_y.min(instance.position.y);
-        max_x_coord = max_x_coord.max(instance.position.x + w);
-        max_y_coord = max_y_coord.max(instance.position.y + h);
+    let mut encoded_instances = Vec::with_capacity(instances.len());
+    for (orig_idx, (instance, &ext)) in instances.iter().zip(&extents).enumerate() {
+        let gs_idx = instance.symbol_index;
+        let symbol_id = symbol_id_from_dense_maps(
+            gs_idx,
+            global_sym_to_dict_pos,
+            num_global_dict_symbols,
+            local_sym_to_dict_pos,
+        )
+        .ok_or_else(|| {
+            anyhow!(
+                "Symbol instance (global_symbols index {}) not found in any dictionary!",
+                gs_idx
+            )
+        })?;
+
+        let (strip_base, s, t_offset, s_advance) = compute_instance_strip_coords(ext, &geom);
+        encoded_instances.push(RefinedInstance {
+            strip_base,
+            s,
+            t_offset,
+            symbol_id,
+            s_advance,
+            needs_refinement: instance.needs_refinement,
+            orig_idx,
+        });
     }
 
-    let region_width = max_x_coord.saturating_sub(min_x);
-    let region_height = max_y_coord.saturating_sub(min_y);
+    encoded_instances.sort_by_key(|e| (e.strip_base, e.s));
+    let ds_offset = select_optimal_ds_offset(
+        encoded_instances
+            .iter()
+            .map(|e| (e.strip_base, e.s, e.s_advance)),
+        config,
+    );
 
     // SBREFINE=1 in the text region params
     let params = TextRegionParams {
-        width: region_width,
-        height: region_height,
-        x: min_x,
-        y: min_y,
-        ds_offset: config.text_ds_offset,
+        width: geom.region_width,
+        height: geom.region_height,
+        x: geom.region_x,
+        y: geom.region_y,
+        ds_offset,
         refine: true, // SBREFINE = 1
-        log_strips: config.text_log_strips,
-        ref_corner: config.text_ref_corner,
-        transposed: config.text_transposed,
+        log_strips: geom.log_strips,
+        ref_corner: geom.ref_corner,
+        transposed: geom.transposed,
         comb_op: config.text_comb_op,
-        refine_template: config.text_refine_template,
+        refine_template,
     };
 
     payload.extend(params.to_bytes());
     payload.extend_from_slice(&(instances.len() as u32).to_be_bytes());
 
     // T.88 §7.4.3.1.7 / §6.5.8.2.3 (SDHUFF=0): arithmetic text-region IAID uses
-    // SBSYMCODELEN = ceil(log2(SBNUMSYMS)) with NO floor of 1. The formulas differ
-    // only at SBNUMSYMS == 1, where the decoder reads zero ID bits; emitting a
-    // spurious 1-bit IAID there desyncs the arithmetic decoder for every later
-    // symbol (S-coordinate corruption). encode_iaid is skipped when this is 0.
+    // SBSYMCODELEN = ceil(log2(SBNUMSYMS)) with NO floor of 1.
     let symbol_id_bits = log2up(num_total_dict_symbols.max(1));
 
-    // Prepare instances with dictionary mapping (same structure as non-refinement)
-    #[derive(Clone)]
-    struct RefinedInstance {
-        strip_base: i32,
-        x: i32,
-        t_offset: i32,
-        symbol_id: u32,
-        /// Width of the bitmap actually placed into the region (WI in T.88
-        /// §6.4.5). For a refined instance this is the refined/trimmed width
-        /// (GRW = WOI + RDWI), which may differ from the prototype width; for a
-        /// direct substitution it is the prototype width. The decoder advances
-        /// CURS by WI-1 (§6.4.5 step 3c xi), so the S-delta encoding must use
-        /// this placed width, not the prototype width.
-        placed_width: i32,
-        // Refinement data
-        needs_refinement: bool,
-        /// Index into original instances array (for accessing instance_bitmap)
-        orig_idx: usize,
-    }
-
-    let strip_width = 1i32 << params.log_strips.min(3);
-    let mut encoded_instances = Vec::with_capacity(instances.len());
-
-    for (orig_idx, instance) in instances.iter().enumerate() {
-        let gs_idx = instance.symbol_index;
-        let sym = &all_symbols[gs_idx];
-
-        let symbol_id = if let Some(symbol_id) = symbol_id_from_dense_maps(
-            gs_idx,
-            global_sym_to_dict_pos,
-            num_global_dict_symbols,
-            local_sym_to_dict_pos,
-        ) {
-            symbol_id
-        } else {
-            anyhow::bail!(
-                "Symbol instance (global_symbols index {}) not found in any dictionary!",
-                gs_idx
-            );
-        };
-
-        // T.88 §6.4.5: the bitmap placed for this instance (IBI) is the refined
-        // trimmed bitmap when RI=1 (its width GRW = WOI + RDWI may differ from
-        // the prototype), otherwise the prototype symbol. CURS advances by
-        // WI-1 with WI the placed width, so the S-delta encoding below must use
-        // this width to stay in sync with any conformant decoder.
-        let placed_width = if instance.needs_refinement {
-            let (_, trimmed) = instance.instance_bitmap.trim();
-            trimmed.width as i32
-        } else {
-            sym.width as i32
-        };
-
-        let abs = instance.position;
-        let rel_x = abs.x as i32 - min_x as i32;
-        // REFCORNER=TOPLEFT (value 1): T is the top of the original bounding box.
-        let rel_y = abs.y as i32 - min_y as i32;
-        let strip_base = (rel_y / strip_width) * strip_width;
-        let t_offset = rel_y - strip_base;
-
-        encoded_instances.push(RefinedInstance {
-            strip_base,
-            x: rel_x,
-            t_offset,
-            symbol_id,
-            placed_width,
-            needs_refinement: instance.needs_refinement,
-            orig_idx,
-        });
-    }
-
-    encoded_instances.sort_by_key(|e| (e.strip_base, e.x));
-
-    // Encode strip-by-strip, symbol-by-symbol (same loop structure as non-refinement)
     let mut strip_t = 0i32;
     let mut first_s = 0i32;
     let mut idx = 0usize;
+    let sbdsoffset = params.ds_offset as i32;
 
     // Default refinement AT pixel: (-1, -1), matching jbig2enc convention
     let grat: [(i8, i8); 1] = [(-1, -1)];
@@ -172,7 +169,7 @@ pub fn encode_text_region_with_refinement(
     while idx < encoded_instances.len() {
         let current_strip = encoded_instances[idx].strip_base;
         let delta_t = current_strip - strip_t;
-        coder.encode_integer(IntProc::Iadt, delta_t / strip_width)?;
+        coder.encode_integer(IntProc::Iadt, delta_t.div_euclid(strip_width))?;
         strip_t = current_strip;
 
         let mut first_symbol_in_strip = true;
@@ -181,15 +178,16 @@ pub fn encode_text_region_with_refinement(
         while idx < encoded_instances.len() && encoded_instances[idx].strip_base == current_strip {
             let item = &encoded_instances[idx];
             if first_symbol_in_strip {
-                let delta_fs = item.x - first_s;
+                let delta_fs = item.s - first_s;
                 coder.encode_integer(IntProc::Iafs, delta_fs)?;
                 first_s += delta_fs;
                 current_s = first_s;
                 first_symbol_in_strip = false;
             } else {
-                let delta_s = item.x - current_s;
+                // Bug B8 fix: T.88 §6.4.5 step 4d computes CURS = CURS + IADS + SBDSOFFSET.
+                let delta_s = item.s - current_s - sbdsoffset;
                 coder.encode_integer(IntProc::Iads, delta_s)?;
-                current_s += delta_s;
+                current_s += delta_s + sbdsoffset;
             }
 
             if strip_width > 1 {
@@ -210,14 +208,14 @@ pub fn encode_text_region_with_refinement(
                     &mut coder,
                     &instances[item.orig_idx],
                     all_symbols,
-                    config,
+                    refine_template,
                     &grat,
                 )?;
             }
 
-            // §6.4.5 step 3c xi): CURS += WI - 1 where WI is the *placed* bitmap
-            // width (the refined width for RI=1 instances), matching the decoder.
-            current_s += item.placed_width - 1;
+            // §6.4.5 step 3c xi): CURS += advance where advance is the *placed*
+            // bitmap extent along S minus 1, matching the decoder.
+            current_s += item.s_advance;
             idx += 1;
         }
         coder.encode_oob(IntProc::Iads)?;
@@ -235,7 +233,7 @@ fn encode_instance_refinement(
     coder: &mut Jbig2ArithCoder,
     orig_instance: &SymbolInstance,
     all_symbols: &[BitImage],
-    config: &Jbig2Config,
+    refine_template: u8,
     grat: &[(i8, i8); 1],
 ) -> Result<()> {
     // Get the original instance data and the prototype
@@ -251,35 +249,35 @@ fn encode_instance_refinement(
     coder.encode_integer(IntProc::Iardw, rdwi)?;
     coder.encode_integer(IntProc::Iardh, rdhi)?;
 
-    // Position offsets for aligning the reference within the target.
-    // Per §6.4.11.3.2: GRDX = (RDWI/2) + RDXI, GRDY = (RDHI/2) + RDYI
-    // Use the pre-computed alignment offsets from clustering
-    let rdxi = orig_instance.refinement_dx;
-    let mut rdyi = orig_instance.refinement_dy;
-    // A reference may legally lie outside the target, but PDFium's
-    // optimized refinement decoder normalizes vertical offsets
-    // outside the reference height to zero. Choose that alignment
-    // explicitly and encode the target with the same alignment so
-    // every decoder reads identical contexts. Pixel content and
-    // placement are unchanged; only the reference predictor moves.
-    let requested_grdy = i64::from(rdhi.div_euclid(2)) + i64::from(rdyi);
-    if requested_grdy <= -(prototype.height as i64) || requested_grdy >= prototype.height as i64 {
-        rdyi = -rdhi.div_euclid(2);
+    // Bug B9 fix: `Comparator` outputs `(dx, dy)` in `GRDX/GRDY` space, whereas
+    // §6.4.11.3.2 decodes `GRDX = floor(RDWI / 2) + RDXI` and `GRDY = floor(RDHI / 2) + RDYI`.
+    // Convert desired GRDX/GRDY into IARDX/IARDY space after applying the PDFium
+    // short-reference guard to desired_grdy.
+    let desired_grdx = orig_instance.refinement_dx;
+    let mut desired_grdy = orig_instance.refinement_dy;
+    let proto_h = i64::from(prototype.height as u32);
+    if i64::from(desired_grdy) <= -proto_h || i64::from(desired_grdy) >= proto_h {
+        desired_grdy = 0;
     }
+
+    let rdxi = desired_grdx
+        .checked_sub(rdwi.div_euclid(2))
+        .ok_or_else(|| anyhow!("refinement horizontal offset overflow"))?;
+    let rdyi = desired_grdy
+        .checked_sub(rdhi.div_euclid(2))
+        .ok_or_else(|| anyhow!("refinement vertical offset overflow"))?;
 
     coder.encode_integer(IntProc::Iardx, rdxi)?;
     coder.encode_integer(IntProc::Iardy, rdyi)?;
 
-    // Compute GRDX/GRDY for the refinement region.
-    // §6.4.11.3.2 / §6.3: GRREFERENCEDX = floor(RDW/2) + RDX. Rust's `/`
-    // truncates toward zero, which differs from floor for negative RDW
-    // (instance narrower/shorter than the prototype) and would shift the
-    // reference by one pixel vs the decoder. Use floor division.
     let grdx = rdwi
         .div_euclid(2)
         .checked_add(rdxi)
         .ok_or_else(|| anyhow!("refinement horizontal offset overflow"))?;
-    let grdy = rdhi.div_euclid(2) + rdyi;
+    let grdy = rdhi
+        .div_euclid(2)
+        .checked_add(rdyi)
+        .ok_or_else(|| anyhow!("refinement vertical offset overflow"))?;
 
     // Encode the refinement region: pixel-by-pixel difference
     // between the trimmed instance and the prototype
@@ -288,7 +286,7 @@ fn encode_instance_refinement(
         prototype,
         grdx,
         grdy,
-        config.text_refine_template,
+        refine_template,
         grat,
     )?;
 

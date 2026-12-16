@@ -1230,196 +1230,217 @@ fn store_chunk_u16(active: &[[f32; 4]], dst: &mut [u16], out_ch: usize) {
 
 fn run_stages_chunk_f32(stages: &[Stage], active: &mut [[f32; 4]]) {
     for stage in stages {
-        match stage {
-            Stage::InputLutU16 { f64_curves, .. } | Stage::Curves(f64_curves) => {
-                for (ch, curve) in f64_curves.iter().enumerate() {
-                    if !curve.is_identity() {
-                        curve.eval_chunk_f32(active, ch);
-                    }
-                }
+        run_stage_chunk_f32(stage, active);
+    }
+}
+
+fn run_stage_chunk_f32(stage: &Stage, active: &mut [[f32; 4]]) {
+    match stage {
+        Stage::InputLutU16 { f64_curves, .. } | Stage::Curves(f64_curves) => {
+            eval_curves_chunk_f32(f64_curves, active);
+        }
+        Stage::InvCurves(curves) => eval_inv_curves_chunk_f32(curves, active),
+        Stage::Affine3x4 {
+            linear_f32: m,
+            offset_f32: t,
+            ..
+        } => eval_affine_chunk_f32(m, t, active),
+        Stage::Clut(clut) => clut.eval_chunk_f32(active),
+        Stage::LabNormToLab(enc) => eval_lab_norm_to_lab_chunk_f32(*enc, active),
+        Stage::LabToLabNorm(enc) => eval_lab_to_lab_norm_chunk_f32(*enc, active),
+        Stage::PcsXyzNormToXyz => {
+            for px in active.iter_mut() {
+                px[0] = clamp_unit_f32(px[0]) * PCS_XYZ_DECODE_F32;
+                px[1] = clamp_unit_f32(px[1]) * PCS_XYZ_DECODE_F32;
+                px[2] = clamp_unit_f32(px[2]) * PCS_XYZ_DECODE_F32;
             }
-            Stage::InvCurves(curves) => {
-                for (ch, curve) in curves.iter().enumerate() {
-                    if !curve.is_identity() {
-                        curve.eval_inv_chunk_f32(active, ch);
-                    }
-                }
+        }
+        Stage::XyzToPcsXyzNorm => {
+            for px in active.iter_mut() {
+                px[0] = clamp_unit_f32(px[0] * PCS_XYZ_ENCODE_F32);
+                px[1] = clamp_unit_f32(px[1] * PCS_XYZ_ENCODE_F32);
+                px[2] = clamp_unit_f32(px[2] * PCS_XYZ_ENCODE_F32);
             }
-            Stage::Affine3x4 {
-                linear_f32: m,
-                offset_f32: t,
-                ..
-            } => {
-                for px in active.iter_mut() {
-                    let (x, y, z) = (px[0], px[1], px[2]);
-                    px[0] = m[0][0] * x + m[0][1] * y + m[0][2] * z + t[0];
-                    px[1] = m[1][0] * x + m[1][1] * y + m[1][2] * z + t[1];
-                    px[2] = m[2][0] * x + m[2][1] * y + m[2][2] * z + t[2];
-                }
+        }
+        Stage::LabToXyzD50 => eval_lab_to_xyz_d50_chunk_f32(active),
+        Stage::XyzD50ToLab => eval_xyz_d50_to_lab_chunk_f32(active),
+        Stage::XyzD50ToLabNorm(enc) => eval_xyz_d50_to_lab_norm_chunk_f32(*enc, active),
+        Stage::LabNormToXyzD50(enc) => eval_lab_norm_to_xyz_d50_chunk_f32(*enc, active),
+        Stage::GrayYToXyzD50 => {
+            const D50_X: f32 = IccD50::XYZ[0] as f32;
+            const D50_Y: f32 = IccD50::XYZ[1] as f32;
+            const D50_Z: f32 = IccD50::XYZ[2] as f32;
+            for px in active.iter_mut() {
+                let y = clamp_unit_f32(px[0]);
+                px[0] = y * D50_X;
+                px[1] = y * D50_Y;
+                px[2] = y * D50_Z;
             }
-            Stage::Clut(clut) => clut.eval_chunk_f32(active),
-            Stage::LabNormToLab(LabEncoding::V4FullRange) => {
-                for px in active.iter_mut() {
-                    px[0] = 100.0 * clamp_unit_f32(px[0]);
-                    px[1] = 255.0 * clamp_unit_f32(px[1]) - 128.0;
-                    px[2] = 255.0 * clamp_unit_f32(px[2]) - 128.0;
-                }
+        }
+        Stage::XyzD50ToGrayY => {
+            for px in active.iter_mut() {
+                px[0] = clamp_unit_f32(px[1]);
             }
-            Stage::LabNormToLab(LabEncoding::V2Lut16) => {
-                for px in active.iter_mut() {
-                    px[0] = V2_L_DECODE_F32 * clamp_unit_f32(px[0]);
-                    px[1] = V2_AB_DECODE_F32 * clamp_unit_f32(px[1]) - 128.0;
-                    px[2] = V2_AB_DECODE_F32 * clamp_unit_f32(px[2]) - 128.0;
-                }
+        }
+        Stage::GrayYToLabD50 => {
+            for px in active.iter_mut() {
+                let y = clamp_unit_f32(px[0]);
+                px[0] = 116.0 * lab_f_f32(y) - 16.0;
+                px[1] = 0.0;
+                px[2] = 0.0;
             }
-            Stage::LabToLabNorm(LabEncoding::V4FullRange) => {
-                const INV_100: f32 = 1.0 / 100.0;
-                const INV_255: f32 = 1.0 / 255.0;
-                for px in active.iter_mut() {
-                    px[0] = clamp_unit_f32(px[0] * INV_100);
-                    px[1] = clamp_unit_f32((px[1] + 128.0) * INV_255);
-                    px[2] = clamp_unit_f32((px[2] + 128.0) * INV_255);
-                }
+        }
+        Stage::LabD50ToGrayY => {
+            const INV_116: f32 = 1.0 / 116.0;
+            for px in active.iter_mut() {
+                let fy = (px[0] + 16.0) * INV_116;
+                px[0] = clamp_unit_f32(lab_f_inv_f32(fy));
             }
-            Stage::LabToLabNorm(LabEncoding::V2Lut16) => {
-                for px in active.iter_mut() {
-                    px[0] = clamp_unit_f32(px[0] * V2_L_ENCODE_F32);
-                    px[1] = clamp_unit_f32((px[1] + 128.0) * V2_AB_ENCODE_F32);
-                    px[2] = clamp_unit_f32((px[2] + 128.0) * V2_AB_ENCODE_F32);
-                }
-            }
-            Stage::PcsXyzNormToXyz => {
-                for px in active.iter_mut() {
-                    px[0] = clamp_unit_f32(px[0]) * PCS_XYZ_DECODE_F32;
-                    px[1] = clamp_unit_f32(px[1]) * PCS_XYZ_DECODE_F32;
-                    px[2] = clamp_unit_f32(px[2]) * PCS_XYZ_DECODE_F32;
-                }
-            }
-            Stage::XyzToPcsXyzNorm => {
-                for px in active.iter_mut() {
-                    px[0] = clamp_unit_f32(px[0] * PCS_XYZ_ENCODE_F32);
-                    px[1] = clamp_unit_f32(px[1] * PCS_XYZ_ENCODE_F32);
-                    px[2] = clamp_unit_f32(px[2] * PCS_XYZ_ENCODE_F32);
-                }
-            }
-            Stage::LabToXyzD50 => {
-                const D50_X: f32 = IccD50::XYZ[0] as f32;
-                const D50_Y: f32 = IccD50::XYZ[1] as f32;
-                const D50_Z: f32 = IccD50::XYZ[2] as f32;
-                const INV_116: f32 = 1.0 / 116.0;
-                const INV_500: f32 = 1.0 / 500.0;
-                const INV_200: f32 = 1.0 / 200.0;
-                for px in active.iter_mut() {
-                    let fy = (px[0] + 16.0) * INV_116;
-                    let fx = fy + px[1] * INV_500;
-                    let fz = fy - px[2] * INV_200;
-                    px[0] = D50_X * lab_f_inv_f32(fx);
-                    px[1] = D50_Y * lab_f_inv_f32(fy);
-                    px[2] = D50_Z * lab_f_inv_f32(fz);
-                }
-            }
-            Stage::XyzD50ToLab => {
-                const INV_D50_X: f32 = (1.0 / IccD50::XYZ[0]) as f32;
-                const INV_D50_Y: f32 = (1.0 / IccD50::XYZ[1]) as f32;
-                const INV_D50_Z: f32 = (1.0 / IccD50::XYZ[2]) as f32;
-                for px in active.iter_mut() {
-                    let fx = lab_f_f32(px[0] * INV_D50_X);
-                    let fy = lab_f_f32(px[1] * INV_D50_Y);
-                    let fz = lab_f_f32(px[2] * INV_D50_Z);
-                    px[0] = 116.0 * fy - 16.0;
-                    px[1] = 500.0 * (fx - fy);
-                    px[2] = 200.0 * (fy - fz);
-                }
-            }
-            Stage::XyzD50ToLabNorm(LabEncoding::V4FullRange) => {
-                const INV_D50_X: f32 = (1.0 / IccD50::XYZ[0]) as f32;
-                const INV_D50_Y: f32 = (1.0 / IccD50::XYZ[1]) as f32;
-                const INV_D50_Z: f32 = (1.0 / IccD50::XYZ[2]) as f32;
-                const INV_100: f32 = 1.0 / 100.0;
-                const INV_255: f32 = 1.0 / 255.0;
-                for px in active.iter_mut() {
-                    let fx = lab_f_f32(px[0] * INV_D50_X);
-                    let fy = lab_f_f32(px[1] * INV_D50_Y);
-                    let fz = lab_f_f32(px[2] * INV_D50_Z);
-                    px[0] = clamp_unit_f32((116.0 * fy - 16.0) * INV_100);
-                    px[1] = clamp_unit_f32((500.0 * (fx - fy) + 128.0) * INV_255);
-                    px[2] = clamp_unit_f32((200.0 * (fy - fz) + 128.0) * INV_255);
-                }
-            }
-            Stage::XyzD50ToLabNorm(LabEncoding::V2Lut16) => {
-                const INV_D50_X: f32 = (1.0 / IccD50::XYZ[0]) as f32;
-                const INV_D50_Y: f32 = (1.0 / IccD50::XYZ[1]) as f32;
-                const INV_D50_Z: f32 = (1.0 / IccD50::XYZ[2]) as f32;
-                for px in active.iter_mut() {
-                    let fx = lab_f_f32(px[0] * INV_D50_X);
-                    let fy = lab_f_f32(px[1] * INV_D50_Y);
-                    let fz = lab_f_f32(px[2] * INV_D50_Z);
-                    px[0] = clamp_unit_f32((116.0 * fy - 16.0) * V2_L_ENCODE_F32);
-                    px[1] = clamp_unit_f32((500.0 * (fx - fy) + 128.0) * V2_AB_ENCODE_F32);
-                    px[2] = clamp_unit_f32((200.0 * (fy - fz) + 128.0) * V2_AB_ENCODE_F32);
-                }
-            }
-            Stage::LabNormToXyzD50(enc) => {
-                const D50_X: f32 = IccD50::XYZ[0] as f32;
-                const D50_Y: f32 = IccD50::XYZ[1] as f32;
-                const D50_Z: f32 = IccD50::XYZ[2] as f32;
-                const INV_116: f32 = 1.0 / 116.0;
-                const INV_500: f32 = 1.0 / 500.0;
-                const INV_200: f32 = 1.0 / 200.0;
-                let (l_scale, ab_scale) = match enc {
-                    LabEncoding::V4FullRange => (100.0f32, 255.0f32),
-                    LabEncoding::V2Lut16 => (V2_L_DECODE_F32, V2_AB_DECODE_F32),
-                };
-                for px in active.iter_mut() {
-                    let l = l_scale * clamp_unit_f32(px[0]);
-                    let a = ab_scale * clamp_unit_f32(px[1]) - 128.0;
-                    let b = ab_scale * clamp_unit_f32(px[2]) - 128.0;
-                    let fy = (l + 16.0) * INV_116;
-                    let fx = fy + a * INV_500;
-                    let fz = fy - b * INV_200;
-                    px[0] = D50_X * lab_f_inv_f32(fx);
-                    px[1] = D50_Y * lab_f_inv_f32(fy);
-                    px[2] = D50_Z * lab_f_inv_f32(fz);
-                }
-            }
-            Stage::GrayYToXyzD50 => {
-                const D50_X: f32 = IccD50::XYZ[0] as f32;
-                const D50_Y: f32 = IccD50::XYZ[1] as f32;
-                const D50_Z: f32 = IccD50::XYZ[2] as f32;
-                for px in active.iter_mut() {
-                    let y = clamp_unit_f32(px[0]);
-                    px[0] = y * D50_X;
-                    px[1] = y * D50_Y;
-                    px[2] = y * D50_Z;
-                }
-            }
-            Stage::XyzD50ToGrayY => {
-                for px in active.iter_mut() {
-                    px[0] = clamp_unit_f32(px[1]);
-                }
-            }
-            Stage::GrayYToLabD50 => {
-                for px in active.iter_mut() {
-                    let y = clamp_unit_f32(px[0]);
-                    px[0] = 116.0 * lab_f_f32(y) - 16.0;
-                    px[1] = 0.0;
-                    px[2] = 0.0;
-                }
-            }
-            Stage::LabD50ToGrayY => {
-                const INV_116: f32 = 1.0 / 116.0;
-                for px in active.iter_mut() {
-                    let fy = (px[0] + 16.0) * INV_116;
-                    px[0] = clamp_unit_f32(lab_f_inv_f32(fy));
-                }
-            }
-            Stage::ClampUnit(ch) => {
-                for px in active.iter_mut() {
-                    for slot in px.iter_mut().take(*ch) {
-                        *slot = clamp_unit_f32(*slot);
-                    }
-                }
-            }
+        }
+        Stage::ClampUnit(ch) => eval_clamp_unit_chunk_f32(*ch, active),
+    }
+}
+
+#[inline]
+fn eval_curves_chunk_f32(curves: &[OwnedCurve], active: &mut [[f32; 4]]) {
+    for (ch, curve) in curves.iter().enumerate() {
+        if !curve.is_identity() {
+            curve.eval_chunk_f32(active, ch);
+        }
+    }
+}
+
+#[inline]
+fn eval_inv_curves_chunk_f32(curves: &[OwnedCurve], active: &mut [[f32; 4]]) {
+    for (ch, curve) in curves.iter().enumerate() {
+        if !curve.is_identity() {
+            curve.eval_inv_chunk_f32(active, ch);
+        }
+    }
+}
+
+#[inline]
+fn eval_affine_chunk_f32(m: &[[f32; 3]; 3], t: &[f32; 3], active: &mut [[f32; 4]]) {
+    for px in active.iter_mut() {
+        let (x, y, z) = (px[0], px[1], px[2]);
+        px[0] = m[0][0] * x + m[0][1] * y + m[0][2] * z + t[0];
+        px[1] = m[1][0] * x + m[1][1] * y + m[1][2] * z + t[1];
+        px[2] = m[2][0] * x + m[2][1] * y + m[2][2] * z + t[2];
+    }
+}
+
+#[inline]
+fn eval_lab_norm_to_lab_chunk_f32(enc: LabEncoding, active: &mut [[f32; 4]]) {
+    let (l_scale, ab_scale) = match enc {
+        LabEncoding::V4FullRange => (100.0f32, 255.0f32),
+        LabEncoding::V2Lut16 => (V2_L_DECODE_F32, V2_AB_DECODE_F32),
+    };
+    for px in active.iter_mut() {
+        px[0] = l_scale * clamp_unit_f32(px[0]);
+        px[1] = ab_scale * clamp_unit_f32(px[1]) - 128.0;
+        px[2] = ab_scale * clamp_unit_f32(px[2]) - 128.0;
+    }
+}
+
+#[inline]
+fn eval_lab_to_lab_norm_chunk_f32(enc: LabEncoding, active: &mut [[f32; 4]]) {
+    const INV_100: f32 = 1.0 / 100.0;
+    const INV_255: f32 = 1.0 / 255.0;
+    let (l_scale, ab_scale) = match enc {
+        LabEncoding::V4FullRange => (INV_100, INV_255),
+        LabEncoding::V2Lut16 => (V2_L_ENCODE_F32, V2_AB_ENCODE_F32),
+    };
+    for px in active.iter_mut() {
+        px[0] = clamp_unit_f32(px[0] * l_scale);
+        px[1] = clamp_unit_f32((px[1] + 128.0) * ab_scale);
+        px[2] = clamp_unit_f32((px[2] + 128.0) * ab_scale);
+    }
+}
+
+#[inline]
+fn eval_lab_to_xyz_d50_chunk_f32(active: &mut [[f32; 4]]) {
+    const D50_X: f32 = IccD50::XYZ[0] as f32;
+    const D50_Y: f32 = IccD50::XYZ[1] as f32;
+    const D50_Z: f32 = IccD50::XYZ[2] as f32;
+    const INV_116: f32 = 1.0 / 116.0;
+    const INV_500: f32 = 1.0 / 500.0;
+    const INV_200: f32 = 1.0 / 200.0;
+    for px in active.iter_mut() {
+        let fy = (px[0] + 16.0) * INV_116;
+        let fx = fy + px[1] * INV_500;
+        let fz = fy - px[2] * INV_200;
+        px[0] = D50_X * lab_f_inv_f32(fx);
+        px[1] = D50_Y * lab_f_inv_f32(fy);
+        px[2] = D50_Z * lab_f_inv_f32(fz);
+    }
+}
+
+#[inline]
+fn eval_xyz_d50_to_lab_chunk_f32(active: &mut [[f32; 4]]) {
+    const INV_D50_X: f32 = (1.0 / IccD50::XYZ[0]) as f32;
+    const INV_D50_Y: f32 = (1.0 / IccD50::XYZ[1]) as f32;
+    const INV_D50_Z: f32 = (1.0 / IccD50::XYZ[2]) as f32;
+    for px in active.iter_mut() {
+        let fx = lab_f_f32(px[0] * INV_D50_X);
+        let fy = lab_f_f32(px[1] * INV_D50_Y);
+        let fz = lab_f_f32(px[2] * INV_D50_Z);
+        px[0] = 116.0 * fy - 16.0;
+        px[1] = 500.0 * (fx - fy);
+        px[2] = 200.0 * (fy - fz);
+    }
+}
+
+#[inline]
+fn eval_xyz_d50_to_lab_norm_chunk_f32(enc: LabEncoding, active: &mut [[f32; 4]]) {
+    const INV_D50_X: f32 = (1.0 / IccD50::XYZ[0]) as f32;
+    const INV_D50_Y: f32 = (1.0 / IccD50::XYZ[1]) as f32;
+    const INV_D50_Z: f32 = (1.0 / IccD50::XYZ[2]) as f32;
+    const INV_100: f32 = 1.0 / 100.0;
+    const INV_255: f32 = 1.0 / 255.0;
+    let (l_scale, ab_scale) = match enc {
+        LabEncoding::V4FullRange => (INV_100, INV_255),
+        LabEncoding::V2Lut16 => (V2_L_ENCODE_F32, V2_AB_ENCODE_F32),
+    };
+    for px in active.iter_mut() {
+        let fx = lab_f_f32(px[0] * INV_D50_X);
+        let fy = lab_f_f32(px[1] * INV_D50_Y);
+        let fz = lab_f_f32(px[2] * INV_D50_Z);
+        px[0] = clamp_unit_f32((116.0 * fy - 16.0) * l_scale);
+        px[1] = clamp_unit_f32((500.0 * (fx - fy) + 128.0) * ab_scale);
+        px[2] = clamp_unit_f32((200.0 * (fy - fz) + 128.0) * ab_scale);
+    }
+}
+
+#[inline]
+fn eval_lab_norm_to_xyz_d50_chunk_f32(enc: LabEncoding, active: &mut [[f32; 4]]) {
+    const D50_X: f32 = IccD50::XYZ[0] as f32;
+    const D50_Y: f32 = IccD50::XYZ[1] as f32;
+    const D50_Z: f32 = IccD50::XYZ[2] as f32;
+    const INV_116: f32 = 1.0 / 116.0;
+    const INV_500: f32 = 1.0 / 500.0;
+    const INV_200: f32 = 1.0 / 200.0;
+    let (l_scale, ab_scale) = match enc {
+        LabEncoding::V4FullRange => (100.0f32, 255.0f32),
+        LabEncoding::V2Lut16 => (V2_L_DECODE_F32, V2_AB_DECODE_F32),
+    };
+    for px in active.iter_mut() {
+        let l = l_scale * clamp_unit_f32(px[0]);
+        let a = ab_scale * clamp_unit_f32(px[1]) - 128.0;
+        let b = ab_scale * clamp_unit_f32(px[2]) - 128.0;
+        let fy = (l + 16.0) * INV_116;
+        let fx = fy + a * INV_500;
+        let fz = fy - b * INV_200;
+        px[0] = D50_X * lab_f_inv_f32(fx);
+        px[1] = D50_Y * lab_f_inv_f32(fy);
+        px[2] = D50_Z * lab_f_inv_f32(fz);
+    }
+}
+
+#[inline]
+fn eval_clamp_unit_chunk_f32(ch: usize, active: &mut [[f32; 4]]) {
+    for px in active.iter_mut() {
+        for slot in px.iter_mut().take(ch) {
+            *slot = clamp_unit_f32(*slot);
         }
     }
 }
@@ -1671,6 +1692,32 @@ fn build_inv_curves_shared(curves: &[Curve<'_>; 3]) -> Vec<OwnedCurve> {
     result
 }
 
+fn push_fused_affine(fused: &mut Vec<Stage>, next_aff: AffineMatrix) {
+    if next_aff.is_identity() {
+        return;
+    }
+    if let Some(Stage::Affine3x4 {
+        linear: prev_lin,
+        offset: prev_off,
+        ..
+    }) = fused.last()
+    {
+        let combined = chad::compose_affine(
+            &AffineMatrix {
+                linear: *prev_lin,
+                offset: *prev_off,
+            },
+            &next_aff,
+        );
+        fused.pop();
+        if !combined.is_identity() {
+            fused.push(Stage::affine(combined));
+        }
+        return;
+    }
+    fused.push(Stage::affine(next_aff));
+}
+
 fn optimize_stages(raw_stages: Vec<Stage>, promote_input_u16: bool) -> Vec<Stage> {
     let mut fused: Vec<Stage> = Vec::with_capacity(raw_stages.len());
     for stage in raw_stages {
@@ -1678,30 +1725,7 @@ fn optimize_stages(raw_stages: Vec<Stage>, promote_input_u16: bool) -> Vec<Stage
             Stage::Curves(ref c) if c.iter().all(OwnedCurve::is_identity) => continue,
             Stage::InvCurves(ref c) if c.iter().all(OwnedCurve::is_identity) => continue,
             Stage::Affine3x4 { linear, offset, .. } => {
-                let next_aff = AffineMatrix { linear, offset };
-                if next_aff.is_identity() {
-                    continue;
-                }
-                if let Some(Stage::Affine3x4 {
-                    linear: prev_lin,
-                    offset: prev_off,
-                    ..
-                }) = fused.last()
-                {
-                    let combined = chad::compose_affine(
-                        &AffineMatrix {
-                            linear: *prev_lin,
-                            offset: *prev_off,
-                        },
-                        &next_aff,
-                    );
-                    fused.pop();
-                    if !combined.is_identity() {
-                        fused.push(Stage::affine(combined));
-                    }
-                    continue;
-                }
-                fused.push(Stage::affine(next_aff));
+                push_fused_affine(&mut fused, AffineMatrix { linear, offset });
             }
             other => fused.push(other),
         }

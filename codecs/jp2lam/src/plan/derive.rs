@@ -1,18 +1,21 @@
 use crate::dwt::norms::{irreversible_expounded_quant, reversible_exponent};
-use crate::model::{ColorSpace, ImageView};
+use crate::model::{ExtendedColorSpace, ImageView};
 
 use super::{
     BandOrientation, CodeBlockSize, ComponentPlan, EncodeLane, QuantizationStyle, SubbandQuant,
     WaveletTransform,
 };
 
-pub(super) fn derive_lane(color_space: ColorSpace, is_lossless: bool) -> EncodeLane {
+pub(super) fn derive_lane(color_space: ExtendedColorSpace, is_lossless: bool) -> EncodeLane {
     match (color_space.encoding_domain(), is_lossless) {
-        (ColorSpace::Gray, true) => EncodeLane::GrayLossless,
-        (ColorSpace::Gray, false) => EncodeLane::GrayLossy,
-        (ColorSpace::Srgb, true) => EncodeLane::RgbLossless,
-        (ColorSpace::Srgb, false) => EncodeLane::RgbLossy,
-        _ => EncodeLane::RgbLossy,
+        (ExtendedColorSpace::Gray, true) => EncodeLane::GrayLossless,
+        (ExtendedColorSpace::Gray, false) => EncodeLane::GrayLossy,
+        (ExtendedColorSpace::Srgb, true) => EncodeLane::RgbLossless,
+        (ExtendedColorSpace::Srgb, false) => EncodeLane::RgbLossy,
+        (ExtendedColorSpace::Cmyk, true) => EncodeLane::CmykLossless,
+        (ExtendedColorSpace::Cmyk, false) => EncodeLane::CmykLossy,
+        (_, true) => EncodeLane::MultiComponentLossless,
+        (_, false) => EncodeLane::MultiComponentLossy,
     }
 }
 
@@ -136,16 +139,15 @@ fn scale_one_quant(sq: &SubbandQuant, scale: f64) -> SubbandQuant {
     }
 }
 
-pub(super) fn max_target_decompositions(color_space: ColorSpace) -> u32 {
+pub(super) fn max_target_decompositions(color_space: ExtendedColorSpace) -> u32 {
     match color_space.encoding_domain() {
-        ColorSpace::Gray => 5,
-        ColorSpace::Srgb => 6,
+        ExtendedColorSpace::Gray => 5,
         _ => 6,
     }
 }
 
-pub(super) fn use_mct(color_space: ColorSpace) -> bool {
-    matches!(color_space.encoding_domain(), ColorSpace::Srgb)
+pub(super) fn use_mct(color_space: ExtendedColorSpace) -> bool {
+    color_space.is_mct_rgb_domain()
 }
 
 /// Maximum useful decomposition levels for an image of the given dimensions.

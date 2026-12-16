@@ -9,6 +9,7 @@ pub mod export;
 #[cfg(feature = "proof")]
 pub mod f16;
 mod inventory;
+pub mod jp2_color;
 pub mod native_plates;
 #[cfg(feature = "separation")]
 pub mod plate_proof;
@@ -42,6 +43,7 @@ pub use inventory::{
     DrawInventory, IccSummary, InspectionReport, OutputIntentSummary, PageBoxes, PageInventory,
     PaintInventory, SpotColorant,
 };
+pub use jp2_color::NativeLinearSrgbTransform;
 pub use native_plates::{NativePlateOptions, PixelDrawContribution};
 pub use plates::{PlateBlendMode, PlateStrip};
 pub use profile::{

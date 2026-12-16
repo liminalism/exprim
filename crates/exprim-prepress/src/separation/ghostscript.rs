@@ -395,29 +395,28 @@ fn run_command_cancellable(
 }
 
 fn spawn_pipe_drain<R: Read + Send + 'static>(
-    mut reader: R,
+    reader: R,
 ) -> std::io::Result<thread::JoinHandle<Vec<u8>>> {
     thread::Builder::new()
         .name("gs-pipe-drain".into())
-        .spawn(move || {
-            let mut captured = Vec::new();
-            let mut buf = [0u8; 8192];
-            loop {
-                match reader.read(&mut buf) {
-                    Ok(0) => break,
-                    Ok(read) => {
-                        if captured.len() < MAX_CAPTURE_BYTES {
-                            let remaining = MAX_CAPTURE_BYTES - captured.len();
-                            let take = read.min(remaining);
-                            captured.extend_from_slice(&buf[..take]);
-                        }
-                    }
-                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
-                    Err(_) => break,
-                }
+        .spawn(move || drain_pipe(reader))
+}
+
+fn drain_pipe<R: Read>(mut reader: R) -> Vec<u8> {
+    let mut captured = Vec::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(read) => {
+                let take = read.min(MAX_CAPTURE_BYTES.saturating_sub(captured.len()));
+                captured.extend_from_slice(&buf[..take]);
             }
-            captured
-        })
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    captured
 }
 
 fn join_drain(handle: Option<thread::JoinHandle<Vec<u8>>>) -> Vec<u8> {

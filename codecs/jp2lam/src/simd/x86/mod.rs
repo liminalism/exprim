@@ -41,6 +41,7 @@ mod avx2 {
     pub(super) fn setup(primitives: &mut Primitives) {
         primitives.dwt.inverse_97_2d_owned = inverse_97_2d_owned;
         primitives.dwt.inverse_53_2d = inverse_53_2d;
+        primitives.color.inverse_ict = inverse_ict;
         primitives.color.inverse_rct = inverse_rct;
         primitives.kernel = Kernel::Avx2;
         primitives.backend = "avx2";
@@ -122,6 +123,40 @@ mod avx2 {
         } else {
             m
         }
+    }
+
+    fn inverse_ict(y: &mut [f32], cb: &mut [f32], cr: &mut [f32]) {
+        // SAFETY: `setup` only installs `inverse_ict` after runtime AVX2 detection.
+        unsafe { inverse_ict_avx2(y, cb, cr) }
+    }
+
+    #[target_feature(enable = "avx2")]
+    unsafe fn inverse_ict_avx2(y: &mut [f32], cb: &mut [f32], cr: &mut [f32]) {
+        let n = y.len().min(cb.len()).min(cr.len());
+        let c_r = _mm256_set1_ps(1.402f32);
+        let c_g1 = _mm256_set1_ps(0.344_13f32);
+        let c_g2 = _mm256_set1_ps(0.714_14f32);
+        let c_b = _mm256_set1_ps(1.772f32);
+        let mut i = 0usize;
+        while i + 8 <= n {
+            // SAFETY: `i + 8 <= n`; non-FMA `_mm256_mul_ps` + `_mm256_add_ps`/`_mm256_sub_ps`.
+            unsafe {
+                let yy = _mm256_loadu_ps(y.as_ptr().add(i));
+                let cbb = _mm256_loadu_ps(cb.as_ptr().add(i));
+                let crr = _mm256_loadu_ps(cr.as_ptr().add(i));
+                let r = _mm256_add_ps(yy, _mm256_mul_ps(c_r, crr));
+                let g = _mm256_sub_ps(
+                    _mm256_sub_ps(yy, _mm256_mul_ps(c_g1, cbb)),
+                    _mm256_mul_ps(c_g2, crr),
+                );
+                let b = _mm256_add_ps(yy, _mm256_mul_ps(c_b, cbb));
+                _mm256_storeu_ps(y.as_mut_ptr().add(i), r);
+                _mm256_storeu_ps(cb.as_mut_ptr().add(i), g);
+                _mm256_storeu_ps(cr.as_mut_ptr().add(i), b);
+            }
+            i += 8;
+        }
+        crate::simd::scalar::inverse_ict(&mut y[i..n], &mut cb[i..n], &mut cr[i..n]);
     }
 
     fn inverse_rct(y: &mut [i32], db: &mut [i32], dr: &mut [i32]) {

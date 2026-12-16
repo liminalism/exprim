@@ -1,7 +1,9 @@
 use crate::error::{Jp2LamError, Result};
 #[cfg(test)]
 use crate::model::Image;
-use crate::model::ImageView;
+use crate::model::{
+    ChannelRole, ComponentWaveletOverride, ExtendedColorSpace, ImageView, MAX_CODESTREAM_COMPONENTS,
+};
 
 /// Only used by the `#[cfg(test)]`-gated `EncodingPlan::build`; live callers
 /// go through `validate_image_view` via `EncodingPlan::build_view` instead.
@@ -69,18 +71,59 @@ pub(super) fn validate_image(image: &Image) -> Result<()> {
 }
 
 pub(super) fn validate_image_view(image: &ImageView<'_>) -> Result<()> {
+    validate_image_view_for_request(
+        image,
+        ExtendedColorSpace::from(image.colorspace),
+        None,
+        None,
+    )
+}
+
+pub(super) fn validate_image_view_for_request(
+    image: &ImageView<'_>,
+    colorspace: ExtendedColorSpace,
+    channel_roles: Option<&[ChannelRole]>,
+    component_transforms: Option<&[ComponentWaveletOverride]>,
+) -> Result<()> {
     if image.width == 0 || image.height == 0 {
         return Err(Jp2LamError::InvalidInput(
             "image dimensions must be non-zero".to_string(),
         ));
     }
-
-    let colour = image.colorspace.component_count();
-    if image.components.len() != colour && image.components.len() != colour + 1 {
+    if image.components.is_empty()
+        || image.components.len() > usize::from(MAX_CODESTREAM_COMPONENTS)
+    {
         return Err(Jp2LamError::InvalidInput(format!(
-            "{:?} images must have {colour} component(s), or {} with an alpha channel",
-            image.colorspace,
-            colour + 1
+            "component count {} is outside 1..={MAX_CODESTREAM_COMPONENTS}",
+            image.components.len()
+        )));
+    }
+
+    let colour = colorspace.component_count();
+    if colour == 0 || colour > usize::from(MAX_CODESTREAM_COMPONENTS) {
+        return Err(Jp2LamError::InvalidInput(format!(
+            "{colorspace:?} color channel count {colour} is invalid"
+        )));
+    }
+    let count_ok = if let Some(roles) = channel_roles {
+        roles.len() == image.components.len() && image.components.len() >= colour
+    } else {
+        image.components.len() == colour || image.components.len() == colour + 1
+    };
+    if !count_ok {
+        return Err(Jp2LamError::InvalidInput(format!(
+            "{colorspace:?} images must have {colour} component(s), or {} with an alpha channel (got {})",
+            colour + 1,
+            image.components.len()
+        )));
+    }
+    if let Some(overrides) = component_transforms
+        && overrides.len() != image.components.len()
+    {
+        return Err(Jp2LamError::InvalidInput(format!(
+            "component transform override count {} does not match {} image components",
+            overrides.len(),
+            image.components.len()
         )));
     }
 
@@ -108,16 +151,6 @@ pub(super) fn validate_image_view(image: &ImageView<'_>) -> Result<()> {
                 component.dx, component.dy
             )));
         }
-    }
-
-    if image.colorspace.component_count() == 3
-        && image.components[..3]
-            .iter()
-            .any(|component| component.precision != image.components[0].precision)
-    {
-        return Err(Jp2LamError::InvalidInput(
-            "RGB component transformation requires equal component precision".into(),
-        ));
     }
 
     Ok(())

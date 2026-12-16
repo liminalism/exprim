@@ -76,3 +76,4 @@ dev-notes/render-refinement/scoping-20261108/harness/g0-corpus.local.json
 /docs/benchmarks/
 tools/render-bench/corpus.local.json
 tools/render-probe/g0-corpus.local.json
+.bailiwick/

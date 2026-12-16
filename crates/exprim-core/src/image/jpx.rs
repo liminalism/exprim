@@ -28,13 +28,75 @@ use std::cell::RefCell;
 use std::sync::Arc;
 
 use jp2lam::{
-    ColorSpace, DEFAULT_DECODE_BUFFER_POOL_BYTES, DecodeConcurrency,
-    DecodeLimits as Jp2DecodeLimits, DecodeOutputFormat, DecodeRequest, DecodeResolution,
-    DecodeResult, DecodeTarget, Jp2BufferPool, PreparedJp2,
+    ChannelRole, ColorSpace, DEFAULT_DECODE_BUFFER_POOL_BYTES, DecodeConcurrency,
+    DecodeLimits as Jp2DecodeLimits, DecodeOutputFormat, DecodeRegion, DecodeRequest,
+    DecodeResolution, DecodeResult, DecodeTarget, ExtendedColorSpace, Jp2BufferPool, PreparedJp2,
 };
 
+use crate::color::{ColorSpaceDesc, ColorSpaceFamily};
 use crate::image::codec::{DecodeLimits, DecodedFormat, DecodedImage, ImageCodec};
 use crate::image::{DecodeParameters, ImageDescriptor, ImageError, StreamFilter};
+
+/// Container color space reported by a JP2/JPX stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JpxColorSpace {
+    Gray,
+    Rgb,
+    Srgb,
+    Cmyk,
+    Yuv,
+    YCbCr,
+    CieLab,
+    DeviceN(u16),
+}
+
+impl From<ExtendedColorSpace> for JpxColorSpace {
+    fn from(cs: ExtendedColorSpace) -> Self {
+        match cs {
+            ExtendedColorSpace::Gray => Self::Gray,
+            ExtendedColorSpace::Rgb => Self::Rgb,
+            ExtendedColorSpace::Srgb => Self::Srgb,
+            ExtendedColorSpace::Cmyk => Self::Cmyk,
+            ExtendedColorSpace::Yuv => Self::Yuv,
+            ExtendedColorSpace::YCbCr => Self::YCbCr,
+            ExtendedColorSpace::CieLab => Self::CieLab,
+            ExtendedColorSpace::DeviceN(n) => Self::DeviceN(n),
+            _ => Self::Rgb,
+        }
+    }
+}
+
+/// Channel role reported by a JP2/JPX `cdef` box.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JpxChannelRole {
+    Color(u16),
+    UnassociatedAlpha,
+    PremultipliedAlpha,
+    UnspecifiedAuxiliary,
+}
+
+impl From<ChannelRole> for JpxChannelRole {
+    fn from(role: ChannelRole) -> Self {
+        match role {
+            ChannelRole::Color(c) => Self::Color(c),
+            ChannelRole::UnassociatedAlpha => Self::UnassociatedAlpha,
+            ChannelRole::PremultipliedAlpha => Self::PremultipliedAlpha,
+            ChannelRole::UnspecifiedAuxiliary | _ => Self::UnspecifiedAuxiliary,
+        }
+    }
+}
+
+/// Color-space and embedded ICC metadata retained from a JP2/JPX stream.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JpxColorMetadata {
+    pub width: u32,
+    pub height: u32,
+    pub component_count: usize,
+    pub colorspace: JpxColorSpace,
+    pub icc_profile: Option<Vec<u8>>,
+    pub channel_roles: Vec<JpxChannelRole>,
+    pub has_alpha: bool,
+}
 
 /// Shared zero-capacity placeholder attached to idle thread-local decoders so
 /// worker threads never hold strong references to a dropped [`JpxCodec`]'s
@@ -235,137 +297,18 @@ impl ImageCodec for JpxCodec {
         params: &DecodeParameters,
         limits: &DecodeLimits,
     ) -> Result<DecodedImage, ImageError> {
-        limits.check_input(data.len())?;
-        // Parse the JP2 container and codestream framing once into a borrowed
-        // `PreparedJp2` handle: zero ICC copy, zero duplicate header/tile-part
-        // parse when `decode_prepared_into_cancellable` runs below.
-        let codec_limits = decoder_limits(limits);
-        let prepared = jp2lam::prepare_jp2(data, &codec_limits)
-            .map_err(|e| ImageError::Decode(format!("JPX: {e}")))?;
-        if limits.is_cancelled() {
-            return Err(ImageError::Cancelled);
-        }
+        self.decode_with_optional_region(data, descriptor, params, None, limits)
+    }
 
-        let (width, height) = (prepared.width(), prepared.height());
-        if width == 0 || height == 0 {
-            return Err(ImageError::Decode("JPX: zero dimension".into()));
-        }
-        if u64::from(width) * u64::from(height) > limits.max_pixels {
-            return Err(ImageError::TooLarge { width, height });
-        }
-
-        let all_8bit = prepared
-            .codestream()
-            .siz
-            .components
-            .iter()
-            .all(|component| component.precision == 8);
-        let has_palette = prepared.container_palette_channels().is_some();
-        let ignore_container_palette = has_palette
-            && descriptor
-                .color_space
-                .as_ref()
-                .is_some_and(|cs| cs.family == crate::color::ColorSpaceFamily::Indexed);
-
-        let (format, channels) = if ignore_container_palette {
-            (DecodedFormat::Gray8, 1usize)
-        } else {
-            match prepared.colorspace() {
-                ColorSpace::Gray
-                    if prepared.codestream().siz.components.len() == 2
-                        && descriptor
-                            .color_space
-                            .as_ref()
-                            .is_some_and(|cs| cs.components == 2) =>
-                {
-                    (DecodedFormat::Multi2, 2usize)
-                }
-                ColorSpace::Gray
-                    if prepared.in_data_alpha().is_some()
-                        && (!params.ignore_alpha || !all_8bit || has_palette) =>
-                {
-                    (DecodedFormat::GrayA8, 2usize)
-                }
-                ColorSpace::Gray => (DecodedFormat::Gray8, 1usize),
-                ColorSpace::Srgb
-                    if prepared.in_data_alpha().is_some()
-                        && (!params.ignore_alpha || !all_8bit || has_palette) =>
-                {
-                    (DecodedFormat::Rgba8, 4usize)
-                }
-                ColorSpace::Srgb => (DecodedFormat::Rgb8, 3usize),
-                ColorSpace::YCbCr => (DecodedFormat::Rgb8, 3usize),
-                ColorSpace::Cmyk => (DecodedFormat::Cmyk8, 4usize),
-                other => {
-                    return Err(ImageError::Decode(format!(
-                        "JPX: unsupported colorspace {other:?}"
-                    )));
-                }
-            }
-        };
-
-        let resolution = decode_resolution(params);
-
-        let in_flight = InFlightGuard::enter();
-        let concurrency =
-            jpx_concurrency_override().unwrap_or_else(|| load_aware_budget(in_flight.current()));
-
-        let packed_direct = all_8bit && (!has_palette || ignore_container_palette);
-        let decoded_dims = if packed_direct {
-            Some(
-                prepared
-                    .decoded_dimensions(resolution)
-                    .map_err(|e| ImageError::Decode(format!("JPX: {e}")))?,
-            )
-        } else {
-            None
-        };
-        let trace_start = jpx_decode_trace_enabled().then(std::time::Instant::now);
-        let result = if let Some((decoded_width, decoded_height)) = decoded_dims {
-            self.decode_packed(
-                &prepared,
-                resolution,
-                format,
-                channels,
-                decoded_width,
-                decoded_height,
-                limits,
-                concurrency,
-                ignore_container_palette,
-            )
-        } else {
-            self.decode_native_interleaved(
-                &prepared,
-                resolution,
-                format,
-                channels,
-                width,
-                height,
-                limits,
-                concurrency,
-                ignore_container_palette,
-            )
-        };
-        let in_flight_now = in_flight.current();
-        drop(in_flight);
-        if let (Some(started), Ok(image)) = (trace_start, &result) {
-            eprintln!(
-                "[jpx-trace] src={}x{} out={}x{} fmt={:?} path={} conc={:?} in_flight={} elapsed_ms={:.3}",
-                width,
-                height,
-                image.width,
-                image.height,
-                image.format,
-                if packed_direct { "packed" } else { "planar" },
-                concurrency,
-                in_flight_now,
-                started.elapsed().as_secs_f64() * 1000.0
-            );
-        }
-        if limits.is_cancelled() {
-            return Err(ImageError::Cancelled);
-        }
-        result
+    fn decode_region(
+        &self,
+        data: &[u8],
+        descriptor: &ImageDescriptor,
+        params: &DecodeParameters,
+        region: (u32, u32, u32, u32),
+        limits: &DecodeLimits,
+    ) -> Result<DecodedImage, ImageError> {
+        self.decode_with_optional_region(data, descriptor, params, Some(region), limits)
     }
 
     /// The wavelet levels the decode drops for this draw, read from the main
@@ -435,6 +378,174 @@ impl JpxCodec {
         self.pool.idle_bytes()
     }
 
+    /// Inspect container color space, channel roles, and embedded ICC profile
+    /// bytes (across both JP2 `METH=2` and JPX `METH=3`) without decoding pixels.
+    pub fn inspect_color_metadata(
+        &self,
+        data: &[u8],
+        limits: &DecodeLimits,
+    ) -> Result<JpxColorMetadata, ImageError> {
+        limits.check_input(data.len())?;
+        let codec_limits = decoder_limits(limits);
+        let prepared = jp2lam::prepare_jp2(data, &codec_limits)
+            .map_err(|e| ImageError::Decode(format!("JPX: {e}")))?;
+        if limits.is_cancelled() {
+            return Err(ImageError::Cancelled);
+        }
+        Ok(JpxColorMetadata {
+            width: prepared.width(),
+            height: prepared.height(),
+            component_count: prepared.codestream().siz.components.len(),
+            colorspace: JpxColorSpace::from(prepared.extended_colorspace()),
+            icc_profile: prepared.icc_profile_bytes().map(|bytes| bytes.to_vec()),
+            channel_roles: prepared
+                .channel_roles()
+                .iter()
+                .copied()
+                .map(JpxChannelRole::from)
+                .collect(),
+            has_alpha: prepared.in_data_alpha().is_some(),
+        })
+    }
+
+    fn decode_with_optional_region(
+        &self,
+        data: &[u8],
+        descriptor: &ImageDescriptor,
+        params: &DecodeParameters,
+        region: Option<(u32, u32, u32, u32)>,
+        limits: &DecodeLimits,
+    ) -> Result<DecodedImage, ImageError> {
+        limits.check_input(data.len())?;
+        // Parse the JP2 container and codestream framing once into a borrowed
+        // `PreparedJp2` handle: zero ICC copy, zero duplicate header/tile-part
+        // parse when `decode_prepared_into_cancellable` runs below.
+        let codec_limits = decoder_limits(limits);
+        let prepared = jp2lam::prepare_jp2(data, &codec_limits)
+            .map_err(|e| ImageError::Decode(format!("JPX: {e}")))?;
+        if limits.is_cancelled() {
+            return Err(ImageError::Cancelled);
+        }
+
+        let (width, height) = (prepared.width(), prepared.height());
+        if width == 0 || height == 0 {
+            return Err(ImageError::Decode("JPX: zero dimension".into()));
+        }
+        if region.is_some()
+            && descriptor.width > 0
+            && descriptor.height > 0
+            && (descriptor.width != width || descriptor.height != height)
+        {
+            return Err(ImageError::Decode(format!(
+                "JPX: descriptor {}x{} differs from codestream {width}x{height}",
+                descriptor.width, descriptor.height
+            )));
+        }
+        if u64::from(width) * u64::from(height) > limits.max_pixels {
+            return Err(ImageError::TooLarge { width, height });
+        }
+
+        let all_8bit = prepared
+            .codestream()
+            .siz
+            .components
+            .iter()
+            .all(|component| component.precision == 8);
+        let has_palette = prepared.container_palette_channels().is_some();
+        let ignore_container_palette = has_palette
+            && descriptor
+                .color_space
+                .as_ref()
+                .is_some_and(|cs| cs.family == ColorSpaceFamily::Indexed);
+
+        let (format, channels) = resolve_jpx_output_format(
+            &prepared,
+            descriptor,
+            params,
+            all_8bit,
+            has_palette,
+            ignore_container_palette,
+        )?;
+
+        let resolution = decode_resolution(params);
+        let (full_region, region_dims) = match region {
+            Some(rect) => {
+                let (projected, dims) = project_decoded_region(&prepared, resolution, rect)?;
+                (Some(projected), Some(dims))
+            }
+            None => (None, None),
+        };
+
+        let in_flight = InFlightGuard::enter();
+        let concurrency =
+            jpx_concurrency_override().unwrap_or_else(|| load_aware_budget(in_flight.current()));
+
+        let packed_direct = all_8bit
+            && (!has_palette || ignore_container_palette)
+            && format_supports_packed_direct(
+                format,
+                prepared.colorspace(),
+                ignore_container_palette,
+            );
+        let decoded_dims = if packed_direct {
+            Some(match region_dims {
+                Some(dims) => dims,
+                None => prepared
+                    .decoded_dimensions(resolution)
+                    .map_err(|e| ImageError::Decode(format!("JPX: {e}")))?,
+            })
+        } else {
+            None
+        };
+        let trace_start = jpx_decode_trace_enabled().then(std::time::Instant::now);
+        let result = if let Some((decoded_width, decoded_height)) = decoded_dims {
+            self.decode_packed(
+                &prepared,
+                resolution,
+                full_region,
+                format,
+                channels,
+                decoded_width,
+                decoded_height,
+                limits,
+                concurrency,
+                ignore_container_palette,
+            )
+        } else {
+            self.decode_native_interleaved(
+                &prepared,
+                resolution,
+                full_region,
+                format,
+                channels,
+                params.ignore_alpha,
+                limits,
+                concurrency,
+                ignore_container_palette,
+            )
+        };
+        let in_flight_now = in_flight.current();
+        drop(in_flight);
+        if let (Some(started), Ok(image)) = (trace_start, &result) {
+            eprintln!(
+                "[jpx-trace] src={}x{} out={}x{} fmt={:?} path={} conc={:?} in_flight={} elapsed_ms={:.3}",
+                width,
+                height,
+                image.width,
+                image.height,
+                image.format,
+                if packed_direct { "packed" } else { "planar" },
+                concurrency,
+                in_flight_now,
+                started.elapsed().as_secs_f64() * 1000.0
+            );
+        }
+        if limits.is_cancelled() {
+            return Err(ImageError::Cancelled);
+        }
+        result
+    }
+
     /// Decode straight into a packed 8-bit raster (the fast path for 8-bit
     /// components).
     #[allow(clippy::too_many_arguments)]
@@ -442,6 +553,7 @@ impl JpxCodec {
         &self,
         prepared: &PreparedJp2<'_>,
         resolution: DecodeResolution,
+        region: Option<DecodeRegion>,
         format: DecodedFormat,
         channels: usize,
         width: u32,
@@ -465,7 +577,7 @@ impl JpxCodec {
         let request = DecodeRequest {
             resolution,
             output,
-            region: None,
+            region,
             concurrency,
             ignore_container_palette,
             limits: decoder_limits(limits),
@@ -528,10 +640,10 @@ impl JpxCodec {
         &self,
         prepared: &PreparedJp2<'_>,
         resolution: DecodeResolution,
+        region: Option<DecodeRegion>,
         format: DecodedFormat,
         channels: usize,
-        _width: u32,
-        _height: u32,
+        ignore_alpha: bool,
         limits: &DecodeLimits,
         concurrency: DecodeConcurrency,
         ignore_container_palette: bool,
@@ -539,7 +651,7 @@ impl JpxCodec {
         let request = DecodeRequest {
             resolution,
             output: DecodeOutputFormat::NativePlanarI32,
-            region: None,
+            region,
             concurrency,
             ignore_container_palette,
             limits: decoder_limits(limits),
@@ -579,14 +691,10 @@ impl JpxCodec {
         if width == 0 || height == 0 {
             return Err(ImageError::Decode("JPX: zero dimension".into()));
         }
-        let ncomp = image.components.len();
-        if ncomp != channels {
-            return Err(ImageError::Decode(format!(
-                "JPX: {format:?} expects {channels} components, decoded {ncomp}"
-            )));
-        }
+        let active_indices =
+            select_native_components(prepared, &image.components, channels, ignore_alpha, format)?;
         let stride = (width as usize)
-            .checked_mul(ncomp)
+            .checked_mul(channels)
             .ok_or_else(|| ImageError::Decode("JPX: stride overflow".into()))?;
         let bytes = stride
             .checked_mul(height as usize)
@@ -612,8 +720,9 @@ impl JpxCodec {
         // carrier; widening it to 240 makes the renderer clamp nearly every
         // sample to `/HiVal` and collapses the image to one palette color
         // (pdf.js issue12213).
-        let preserve_palette_indices = ignore_container_palette && ncomp == 1;
-        for (ci, comp) in image.components.iter().enumerate() {
+        let preserve_palette_indices = ignore_container_palette && channels == 1;
+        for (ci, &comp_idx) in active_indices.iter().enumerate() {
+            let comp = &image.components[comp_idx];
             if comp.data.len() < pixels {
                 return Err(ImageError::Decode("JPX: short component plane".into()));
             }
@@ -639,7 +748,7 @@ impl JpxCodec {
                 let row = y * width as usize;
                 for x in 0..width as usize {
                     let i = row + x;
-                    out_data[i * ncomp + ci] = component_sample_to_u8(
+                    out_data[i * channels + ci] = component_sample_to_u8(
                         comp.data[i],
                         comp.precision,
                         max_sample,
@@ -658,6 +767,370 @@ impl JpxCodec {
             data: out,
         })
     }
+}
+
+fn select_native_components(
+    prepared: &PreparedJp2<'_>,
+    components: &[jp2lam::Component],
+    channels: usize,
+    ignore_alpha: bool,
+    format: DecodedFormat,
+) -> Result<Vec<usize>, ImageError> {
+    let ncomp = components.len();
+    if ncomp == channels {
+        return Ok((0..channels).collect());
+    }
+    if ignore_alpha && ncomp == channels + 1 {
+        if let Some(alpha) = prepared.in_data_alpha() {
+            let alpha_idx = usize::from(alpha.component);
+            let selected: Vec<usize> = (0..ncomp).filter(|&i| i != alpha_idx).collect();
+            if selected.len() == channels {
+                return Ok(selected);
+            }
+        }
+        return Ok((0..channels).collect());
+    }
+    Err(ImageError::Decode(format!(
+        "JPX: {format:?} expects {channels} components, decoded {ncomp}"
+    )))
+}
+
+fn format_supports_packed_direct(
+    format: DecodedFormat,
+    colorspace: ColorSpace,
+    ignore_container_palette: bool,
+) -> bool {
+    if ignore_container_palette && format == DecodedFormat::Gray8 {
+        return true;
+    }
+    match format {
+        DecodedFormat::Gray8 | DecodedFormat::GrayA8 | DecodedFormat::Multi2 => {
+            colorspace == ColorSpace::Gray
+        }
+        DecodedFormat::Rgb8 | DecodedFormat::Rgba8 => {
+            matches!(colorspace, ColorSpace::Srgb | ColorSpace::YCbCr)
+        }
+        DecodedFormat::Cmyk8 => colorspace == ColorSpace::Cmyk,
+        DecodedFormat::Mono1 | DecodedFormat::Gray16 => false,
+    }
+}
+
+fn resolve_jpx_output_format(
+    prepared: &PreparedJp2<'_>,
+    descriptor: &ImageDescriptor,
+    params: &DecodeParameters,
+    all_8bit: bool,
+    has_palette: bool,
+    ignore_container_palette: bool,
+) -> Result<(DecodedFormat, usize), ImageError> {
+    if ignore_container_palette {
+        return Ok((DecodedFormat::Gray8, 1));
+    }
+    let ncomp = prepared.codestream().siz.components.len();
+    let has_alpha = prepared.in_data_alpha().is_some();
+    let want_alpha = has_alpha && (!params.ignore_alpha || !all_8bit || has_palette);
+    let ext_cs = prepared.extended_colorspace();
+    let legacy_cs = prepared.colorspace();
+
+    match (ext_cs, legacy_cs) {
+        (ExtendedColorSpace::Gray, ColorSpace::Gray) if ncomp == 2 => {
+            let is_duotone = descriptor
+                .color_space
+                .as_ref()
+                .is_some_and(|cs| cs.components == 2);
+            if is_duotone {
+                Ok((DecodedFormat::Multi2, 2))
+            } else if want_alpha {
+                Ok((DecodedFormat::GrayA8, 2))
+            } else if has_alpha {
+                Ok((DecodedFormat::Gray8, 1))
+            } else {
+                fallback_from_descriptor_or_container(
+                    prepared,
+                    descriptor.color_space.as_ref(),
+                    params,
+                    ncomp,
+                    has_alpha,
+                    want_alpha,
+                )
+            }
+        }
+        (ExtendedColorSpace::Gray, ColorSpace::Gray) if ncomp == 1 => Ok((DecodedFormat::Gray8, 1)),
+        (ExtendedColorSpace::Srgb, ColorSpace::Srgb)
+            if ncomp == 3 || (ncomp == 4 && has_alpha) =>
+        {
+            if ncomp == 4 && want_alpha {
+                Ok((DecodedFormat::Rgba8, 4))
+            } else {
+                Ok((DecodedFormat::Rgb8, 3))
+            }
+        }
+        (
+            ExtendedColorSpace::YCbCr | ExtendedColorSpace::Yuv,
+            ColorSpace::YCbCr | ColorSpace::Yuv,
+        ) if ncomp == 3 => Ok((DecodedFormat::Rgb8, 3)),
+        (ExtendedColorSpace::Cmyk, ColorSpace::Cmyk)
+            if ncomp == 4 || (ncomp == 5 && has_alpha) =>
+        {
+            if ncomp == 5 && !params.ignore_alpha {
+                Err(ImageError::Decode(
+                    "JPX: 5-component CMYK+alpha cannot be represented in DecodedFormat".into(),
+                ))
+            } else {
+                Ok((DecodedFormat::Cmyk8, 4))
+            }
+        }
+        _ => fallback_from_descriptor_or_container(
+            prepared,
+            descriptor.color_space.as_ref(),
+            params,
+            ncomp,
+            has_alpha,
+            want_alpha,
+        ),
+    }
+}
+
+fn fallback_from_descriptor_or_container(
+    prepared: &PreparedJp2<'_>,
+    descriptor_cs: Option<&ColorSpaceDesc>,
+    params: &DecodeParameters,
+    ncomp: usize,
+    has_alpha: bool,
+    want_alpha: bool,
+) -> Result<(DecodedFormat, usize), ImageError> {
+    if let Some(cs) = descriptor_cs {
+        return resolve_from_pdf_descriptor(cs, params, ncomp, has_alpha, want_alpha);
+    }
+    if let Some(icc) = prepared.icc_profile_bytes()
+        && let Some(sig) = icc.get(16..20)
+        && let Some(resolved) = resolve_from_icc_space(sig, params, ncomp, has_alpha, want_alpha)?
+    {
+        return Ok(resolved);
+    }
+    match prepared.extended_colorspace() {
+        ExtendedColorSpace::CieLab | ExtendedColorSpace::Rgb if ncomp == 3 => {
+            Ok((DecodedFormat::Rgb8, 3))
+        }
+        ExtendedColorSpace::CieLab | ExtendedColorSpace::Rgb if ncomp == 4 && has_alpha => {
+            if want_alpha {
+                Ok((DecodedFormat::Rgba8, 4))
+            } else {
+                Ok((DecodedFormat::Rgb8, 3))
+            }
+        }
+        ExtendedColorSpace::DeviceN(1) if ncomp == 1 => Ok((DecodedFormat::Gray8, 1)),
+        ExtendedColorSpace::DeviceN(2) if ncomp == 2 => {
+            if has_alpha && !params.ignore_alpha {
+                Ok((DecodedFormat::GrayA8, 2))
+            } else {
+                Ok((DecodedFormat::Multi2, 2))
+            }
+        }
+        ExtendedColorSpace::DeviceN(3) if ncomp == 3 => Ok((DecodedFormat::Rgb8, 3)),
+        ExtendedColorSpace::DeviceN(4) if ncomp == 4 => {
+            if has_alpha && want_alpha {
+                Ok((DecodedFormat::Rgba8, 4))
+            } else {
+                Ok((DecodedFormat::Cmyk8, 4))
+            }
+        }
+        ExtendedColorSpace::DeviceN(4) if ncomp == 5 && has_alpha => {
+            if params.ignore_alpha {
+                Ok((DecodedFormat::Cmyk8, 4))
+            } else {
+                Err(ImageError::Decode(
+                    "JPX: 5-component CMYK+alpha cannot be represented in DecodedFormat".into(),
+                ))
+            }
+        }
+        other => Err(ImageError::Decode(format!(
+            "JPX: unsupported colorspace {other:?} ({ncomp} components)"
+        ))),
+    }
+}
+
+fn resolve_from_pdf_descriptor(
+    cs: &ColorSpaceDesc,
+    params: &DecodeParameters,
+    ncomp: usize,
+    has_alpha: bool,
+    want_alpha: bool,
+) -> Result<(DecodedFormat, usize), ImageError> {
+    let expected = match cs.family {
+        ColorSpaceFamily::DeviceGray | ColorSpaceFamily::CalGray => 1usize,
+        ColorSpaceFamily::DeviceRgb | ColorSpaceFamily::CalRgb | ColorSpaceFamily::Lab => 3usize,
+        ColorSpaceFamily::DeviceCmyk => 4usize,
+        ColorSpaceFamily::IccBased
+        | ColorSpaceFamily::DeviceN
+        | ColorSpaceFamily::Separation
+        | ColorSpaceFamily::Indexed => usize::from(cs.components),
+        ColorSpaceFamily::Pattern => {
+            return Err(ImageError::Decode(
+                "JPX: Pattern color space is not valid for image samples".into(),
+            ));
+        }
+    };
+    let alpha_pair = has_alpha && ncomp == expected + 1;
+    if ncomp != expected && !alpha_pair {
+        return Err(ImageError::Decode(format!(
+            "JPX: component count {ncomp} does not match PDF {:?} ({expected})",
+            cs.family
+        )));
+    }
+    match expected {
+        1 => {
+            if alpha_pair && want_alpha {
+                Ok((DecodedFormat::GrayA8, 2))
+            } else {
+                Ok((DecodedFormat::Gray8, 1))
+            }
+        }
+        2 => {
+            if has_alpha && !params.ignore_alpha {
+                Ok((DecodedFormat::GrayA8, 2))
+            } else {
+                Ok((DecodedFormat::Multi2, 2))
+            }
+        }
+        3 => {
+            if alpha_pair && want_alpha {
+                Ok((DecodedFormat::Rgba8, 4))
+            } else {
+                Ok((DecodedFormat::Rgb8, 3))
+            }
+        }
+        4 => {
+            if alpha_pair {
+                if params.ignore_alpha {
+                    Ok((DecodedFormat::Cmyk8, 4))
+                } else {
+                    Err(ImageError::Decode(
+                        "JPX: 5-component CMYK+alpha cannot be represented in DecodedFormat".into(),
+                    ))
+                }
+            } else if has_alpha && want_alpha {
+                Ok((DecodedFormat::Rgba8, 4))
+            } else {
+                Ok((DecodedFormat::Cmyk8, 4))
+            }
+        }
+        _ => Err(ImageError::Decode(format!(
+            "JPX: unsupported PDF {:?} component count {expected}",
+            cs.family
+        ))),
+    }
+}
+
+fn resolve_from_icc_space(
+    sig: &[u8],
+    params: &DecodeParameters,
+    ncomp: usize,
+    has_alpha: bool,
+    want_alpha: bool,
+) -> Result<Option<(DecodedFormat, usize)>, ImageError> {
+    match sig {
+        b"GRAY" if ncomp == 1 || (ncomp == 2 && has_alpha) => {
+            if ncomp == 2 && want_alpha {
+                Ok(Some((DecodedFormat::GrayA8, 2)))
+            } else {
+                Ok(Some((DecodedFormat::Gray8, 1)))
+            }
+        }
+        b"RGB " | b"Lab " if ncomp == 3 || (ncomp == 4 && has_alpha) => {
+            if ncomp == 4 && want_alpha {
+                Ok(Some((DecodedFormat::Rgba8, 4)))
+            } else {
+                Ok(Some((DecodedFormat::Rgb8, 3)))
+            }
+        }
+        b"CMYK" if ncomp == 4 || (ncomp == 5 && has_alpha) => {
+            if ncomp == 5 && !params.ignore_alpha {
+                Err(ImageError::Decode(
+                    "JPX: 5-component CMYK+alpha cannot be represented in DecodedFormat".into(),
+                ))
+            } else {
+                Ok(Some((DecodedFormat::Cmyk8, 4)))
+            }
+        }
+        _ => Ok(None),
+    }
+}
+
+fn project_decoded_region(
+    prepared: &PreparedJp2<'_>,
+    resolution: DecodeResolution,
+    region: (u32, u32, u32, u32),
+) -> Result<(DecodeRegion, (u32, u32)), ImageError> {
+    let (rx, ry, rw, rh) = region;
+    if rw == 0 || rh == 0 {
+        return Err(ImageError::Decode("JPX: empty decode region".into()));
+    }
+    let (dec_w, dec_h) = prepared
+        .decoded_dimensions(resolution)
+        .map_err(|e| ImageError::Decode(format!("JPX: {e}")))?;
+    if rx >= dec_w || ry >= dec_h {
+        return Err(ImageError::Decode(
+            "JPX: decode region lies outside decoded bounds".into(),
+        ));
+    }
+    let rw = rw.min(dec_w - rx);
+    let rh = rh.min(dec_h - ry);
+    let reduce_levels = prepared
+        .reduce_levels(resolution)
+        .map_err(|e| ImageError::Decode(format!("JPX: {e}")))?;
+    if reduce_levels == 0 {
+        return Ok((
+            DecodeRegion {
+                x: rx,
+                y: ry,
+                width: rw,
+                height: rh,
+            },
+            (rw, rh),
+        ));
+    }
+    let siz = &prepared.codestream().siz;
+    let (full_x, full_w) = project_axis_to_full(siz.x_origin, siz.width, rx, rw, reduce_levels)?;
+    let (full_y, full_h) = project_axis_to_full(siz.y_origin, siz.height, ry, rh, reduce_levels)?;
+    Ok((
+        DecodeRegion {
+            x: full_x,
+            y: full_y,
+            width: full_w,
+            height: full_h,
+        },
+        (rw, rh),
+    ))
+}
+
+fn project_axis_to_full(
+    origin: u32,
+    extent: u32,
+    dec_start: u32,
+    dec_len: u32,
+    reduce_levels: u8,
+) -> Result<(u32, u32), ImageError> {
+    let shift = u32::from(reduce_levels);
+    if shift >= 31 {
+        return Ok((0, extent));
+    }
+    let mut img_rx0 = origin;
+    let mut img_rx1 = origin.saturating_add(extent);
+    for _ in 0..reduce_levels {
+        img_rx0 = img_rx0.div_ceil(2);
+        img_rx1 = img_rx1.div_ceil(2);
+    }
+    let target_ax0 = u64::from(img_rx0) + u64::from(dec_start);
+    let target_ax1 = target_ax0 + u64::from(dec_len);
+    let abs_x0 = (target_ax0 << shift).max(u64::from(origin));
+    let abs_x1 = (target_ax1 << shift).min(u64::from(origin) + u64::from(extent));
+    let full_x = u32::try_from(abs_x0 - u64::from(origin))
+        .map_err(|_| ImageError::Decode("JPX: region x overflow".into()))?;
+    let full_w = u32::try_from(abs_x1.saturating_sub(abs_x0).max(1))
+        .map_err(|_| ImageError::Decode("JPX: region width overflow".into()))?
+        .min(extent.saturating_sub(full_x));
+    Ok((full_x, full_w))
 }
 
 /// Allocate the renderer's final shared JPX output directly. The allocation is
@@ -710,8 +1183,14 @@ fn component_sample_to_u8(
 
 #[cfg(test)]
 mod tests {
-    use super::{component_sample_to_u8, decoder_limits, load_aware_budget, parse_jpx_concurrency};
-    use crate::image::codec::DecodeLimits;
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+    use super::{
+        JpxCodec, JpxColorSpace, component_sample_to_u8, decoder_limits, load_aware_budget,
+        parse_jpx_concurrency,
+    };
+    use crate::color::{ColorSpaceDesc, ColorSpaceFamily};
+    use crate::image::codec::{DecodeLimits, DecodedFormat, ImageCodec};
+    use crate::image::{DecodeParameters, ImageDescriptor, ImageError, StreamFilter};
     use jp2lam::DecodeConcurrency;
 
     #[test]
@@ -773,5 +1252,258 @@ mod tests {
         assert_eq!(mapped.max_pixels, 1234);
         assert_eq!(mapped.max_input_bytes, 2048);
         assert_eq!(mapped.max_working_bytes, 3072);
+    }
+
+    fn base_descriptor(
+        width: u32,
+        height: u32,
+        bpc: u8,
+        cs: Option<ColorSpaceDesc>,
+    ) -> ImageDescriptor {
+        ImageDescriptor {
+            width,
+            height,
+            bits_per_component: bpc,
+            color_space: cs,
+            is_mask: false,
+            interpolate: false,
+            filters: vec![StreamFilter::Jpx],
+            object: None,
+        }
+    }
+
+    #[test]
+    fn decode_region_matches_full_decode_crop_at_full_and_reduced_resolutions() {
+        let w = 64u32;
+        let h = 64u32;
+        let mut rgb = Vec::with_capacity((w * h * 3) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                rgb.push(((x * 4) & 0xff) as u8);
+                rgb.push(((y * 4) & 0xff) as u8);
+                rgb.push((((x + y) * 2) & 0xff) as u8);
+            }
+        }
+        let img = jp2lam::Image::from_rgb_bytes(w, h, &rgb).expect("rgb image");
+        let options = jp2lam::EncodeOptions {
+            rate_control: Some(jp2lam::RateControl::Lossless),
+            ..Default::default()
+        };
+        let encoded = jp2lam::encode(&img, &options).expect("encode");
+        let codec = JpxCodec::default();
+        let desc = base_descriptor(w, h, 8, None);
+        let limits = DecodeLimits::default();
+
+        // Full resolution region decode
+        let full = codec
+            .decode(&encoded, &desc, &DecodeParameters::default(), &limits)
+            .expect("full decode");
+        let region = (12, 16, 20, 24);
+        let cropped = codec
+            .decode_region(&encoded, &desc, &DecodeParameters::default(), region, &limits)
+            .expect("region decode");
+        assert_eq!((cropped.width, cropped.height), (20, 24));
+        assert_eq!(cropped.format, DecodedFormat::Rgb8);
+        for row in 0..24usize {
+            let full_off = ((16 + row) * full.width as usize + 12) * 3;
+            let crop_off = row * cropped.stride;
+            assert_eq!(
+                &cropped.data[crop_off..crop_off + 20 * 3],
+                &full.data[full_off..full_off + 20 * 3]
+            );
+        }
+
+        // Reduced resolution region decode (64x64 -> 32x32)
+        let red_params = DecodeParameters {
+            target_size: Some((24, 24)),
+            ..Default::default()
+        };
+        let full_red = codec
+            .decode(&encoded, &desc, &red_params, &limits)
+            .expect("reduced full decode");
+        assert_eq!((full_red.width, full_red.height), (32, 32));
+        let red_region = (4, 6, 12, 10);
+        let crop_red = codec
+            .decode_region(&encoded, &desc, &red_params, red_region, &limits)
+            .expect("reduced region decode");
+        assert_eq!((crop_red.width, crop_red.height), (12, 10));
+        for row in 0..10usize {
+            let full_off = ((6 + row) * full_red.width as usize + 4) * 3;
+            let crop_off = row * crop_red.stride;
+            assert_eq!(
+                &crop_red.data[crop_off..crop_off + 12 * 3],
+                &full_red.data[full_off..full_off + 12 * 3]
+            );
+        }
+
+        // Mismatched descriptor dimensions are rejected on decode_region so callers
+        // never project UV coordinates against the wrong SIZ grid.
+        let mismatched = base_descriptor(w * 2, h * 2, 8, None);
+        let err = codec.decode_region(&encoded, &mismatched, &DecodeParameters::default(), region, &limits);
+        assert!(matches!(err, Err(ImageError::Decode(_))));
+    }
+
+    #[test]
+    fn cielab_devicen_cmyk_alpha_and_icc_retention_work_cleanly() {
+        let w = 16u32;
+        let h = 16u32;
+        let codec = JpxCodec::default();
+        let limits = DecodeLimits::default();
+
+        // 1) CIELab with PDF /Lab fallback
+        let lab_samples: Vec<u8> = (0..(w * h * 3) as usize).map(|i| (i * 7) as u8).collect();
+        let lab_img = jp2lam::Image::from_rgb_bytes(w, h, &lab_samples).expect("lab carrier");
+        let lab_req = jp2lam::EncodeRequest::new(jp2lam::EncodeOptions::default())
+            .with_color_space(jp2lam::ExtendedColorSpace::CieLab)
+            .with_color_encoding(jp2lam::ExtendedColorEncoding::CieLab { default_d50: true });
+        let lab_bytes = jp2lam::encode_with_request(&lab_img, &lab_req).expect("encode lab");
+        let lab_meta = codec
+            .inspect_color_metadata(&lab_bytes, &limits)
+            .expect("inspect lab");
+        assert_eq!(lab_meta.colorspace, JpxColorSpace::CieLab);
+        let lab_desc = base_descriptor(
+            w,
+            h,
+            8,
+            Some(ColorSpaceDesc {
+                family: ColorSpaceFamily::Lab,
+                components: 3,
+                object: None,
+            }),
+        );
+        let lab_out = codec
+            .decode(&lab_bytes, &lab_desc, &DecodeParameters::default(), &limits)
+            .expect("decode lab");
+        assert_eq!(lab_out.format, DecodedFormat::Rgb8);
+
+        // 2) DeviceN(2) -> Multi2 fallback
+        let comps2 = vec![
+            jp2lam::Component {
+                data: vec![64; (w * h) as usize],
+                width: w,
+                height: h,
+                precision: 8,
+                signed: false,
+                dx: 1,
+                dy: 1,
+            },
+            jp2lam::Component {
+                data: vec![192; (w * h) as usize],
+                width: w,
+                height: h,
+                precision: 8,
+                signed: false,
+                dx: 1,
+                dy: 1,
+            },
+        ];
+        let img2 = jp2lam::Image {
+            width: w,
+            height: h,
+            colorspace: jp2lam::ColorSpace::Gray,
+            components: comps2,
+        };
+        let req2 = jp2lam::EncodeRequest::new(jp2lam::EncodeOptions::default())
+            .with_color_space(jp2lam::ExtendedColorSpace::DeviceN(2))
+            .with_color_encoding(jp2lam::ExtendedColorEncoding::DeviceN { channels: 2 });
+        let bytes2 = jp2lam::encode_with_request(&img2, &req2).expect("encode devicen 2");
+        let desc2 = base_descriptor(
+            w,
+            h,
+            8,
+            Some(ColorSpaceDesc {
+                family: ColorSpaceFamily::DeviceN,
+                components: 2,
+                object: None,
+            }),
+        );
+        let out2 = codec
+            .decode(&bytes2, &desc2, &DecodeParameters::default(), &limits)
+            .expect("decode devicen 2");
+        assert_eq!(out2.format, DecodedFormat::Multi2);
+
+        // 3) 5-comp CMYK+Alpha: ignore_alpha=true -> Cmyk8, ignore_alpha=false -> ImageError::Decode
+        let cmyka = vec![40u8; (w * h * 5) as usize];
+        let view_cmyka =
+            jp2lam::ImageView::from_cmyk_alpha8_interleaved(w, h, &cmyka).expect("cmyka view");
+        let req_cmyka = jp2lam::EncodeRequest::new(jp2lam::EncodeOptions::default())
+            .with_color_space(jp2lam::ExtendedColorSpace::Cmyk)
+            .with_color_encoding(jp2lam::ExtendedColorEncoding::Cmyk)
+            .with_channel_roles(vec![
+                jp2lam::ChannelRole::Color(1),
+                jp2lam::ChannelRole::Color(2),
+                jp2lam::ChannelRole::Color(3),
+                jp2lam::ChannelRole::Color(4),
+                jp2lam::ChannelRole::UnassociatedAlpha,
+            ]);
+        let bytes_cmyka =
+            jp2lam::encode_view_with_request(view_cmyka, &req_cmyka).expect("encode cmyka");
+        let cmyk_desc = base_descriptor(
+            w,
+            h,
+            8,
+            Some(ColorSpaceDesc {
+                family: ColorSpaceFamily::DeviceCmyk,
+                components: 4,
+                object: None,
+            }),
+        );
+        let out_cmyk = codec
+            .decode(
+                &bytes_cmyka,
+                &cmyk_desc,
+                &DecodeParameters {
+                    ignore_alpha: true,
+                    ..Default::default()
+                },
+                &limits,
+            )
+            .expect("decode cmyk+a ignoring alpha");
+        assert_eq!(out_cmyk.format, DecodedFormat::Cmyk8);
+        let err_cmyka = codec.decode(
+            &bytes_cmyka,
+            &cmyk_desc,
+            &DecodeParameters {
+                ignore_alpha: false,
+                ..Default::default()
+            },
+            &limits,
+        );
+        assert!(matches!(err_cmyka, Err(ImageError::Decode(_))));
+
+        // 4) ICC retention (both standard METH=3 and legacy METH=2)
+        let fake_icc = {
+            let mut icc = vec![0u8; 132];
+            icc[0..4].copy_from_slice(&132u32.to_be_bytes());
+            icc[12..16].copy_from_slice(b"prtr");
+            icc[16..20].copy_from_slice(b"CMYK");
+            icc[20..24].copy_from_slice(b"XYZ ");
+            icc[36..40].copy_from_slice(b"acsp");
+            icc
+        };
+        let cmyk_img =
+            jp2lam::Image::from_cmyk_bytes(w, h, &vec![50u8; (w * h * 4) as usize]).expect("cmyk");
+        for enc in [
+            jp2lam::ExtendedColorEncoding::any_icc(
+                fake_icc.clone(),
+                jp2lam::ExtendedIccComponentModel::Cmyk,
+            )
+            .expect("any_icc"),
+            jp2lam::ExtendedColorEncoding::legacy_jp2_icc(
+                fake_icc.clone(),
+                jp2lam::ExtendedIccComponentModel::Cmyk,
+            )
+            .expect("legacy_icc"),
+        ] {
+            let req = jp2lam::EncodeRequest::new(jp2lam::EncodeOptions::default())
+                .with_color_space(jp2lam::ExtendedColorSpace::Cmyk)
+                .with_color_encoding(enc);
+            let encoded = jp2lam::encode_with_request(&cmyk_img, &req).expect("encode icc");
+            let meta = codec
+                .inspect_color_metadata(&encoded, &limits)
+                .expect("inspect icc");
+            assert_eq!(meta.colorspace, JpxColorSpace::Cmyk);
+            assert_eq!(meta.icc_profile.as_deref(), Some(fake_icc.as_slice()));
+        }
     }
 }

@@ -14,52 +14,108 @@
 
 use std::sync::Mutex;
 
-/// Default maximum bytes retained in an idle [`Jp2BufferPool`] (128 MiB).
+/// Default maximum bytes retained in an idle [`Jp2BufferPool`] (192 MiB).
 ///
-/// Sized to hold the three colour components' subband planes (`~110 MB`) plus
-/// coarse-level scratch of a 300 dpi letter/A4 scan without retaining
-/// per-worker copies across a thread pool.
-pub const DEFAULT_DECODE_BUFFER_POOL_BYTES: usize = 128 * 1024 * 1024;
+/// Sized to hold the working subband planes and coarse-level scratch of a
+/// high-resolution colour page without evicting resident allocations back to
+/// the OS allocator mid-decode.
+pub const DEFAULT_DECODE_BUFFER_POOL_BYTES: usize = 192 * 1024 * 1024;
 
 /// Minimum buffer capacity (in 4-byte elements = 64 KiB) eligible for pooling.
 /// Smaller buffers stay in the thread-local small-block heap without touching
 /// the pool lock or bucket table.
 const MIN_POOLED_ELEMENTS: usize = 16 * 1024;
 
-/// Maximum distinct `(kind, capacity_bucket)` classes kept at once so a
+/// Maximum distinct geometric size-class buckets kept at once so a
 /// long-lived pool moving across unrelated image geometries evicts stale sizes
-/// even before reaching `cap_bytes`. One odd-dimension 5-level tile uses up to
-/// six subband sizes, so twelve covers two distinct geometries simultaneously.
-const MAX_POOL_BUCKETS: usize = 12;
+/// even before reaching `cap_bytes`.
+const MAX_POOL_BUCKETS: usize = 24;
 
-enum ParkedPlane {
-    F32(Vec<f32>),
-    I32(Vec<i32>),
+#[inline]
+fn vec_byte_capacity(buf: &Vec<u32>) -> usize {
+    buf.capacity().saturating_mul(std::mem::size_of::<u32>())
 }
 
-impl ParkedPlane {
-    #[inline]
-    fn byte_capacity(&self) -> usize {
-        match self {
-            Self::F32(buf) => buf.capacity().saturating_mul(std::mem::size_of::<f32>()),
-            Self::I32(buf) => buf.capacity().saturating_mul(std::mem::size_of::<i32>()),
-        }
+/// Geometric ~12.5% size-class bucket for `cap`.
+#[inline]
+fn bucket_key(cap: usize) -> u16 {
+    if cap == 0 {
+        return 0;
     }
+    let msb = usize::BITS - 1 - cap.leading_zeros();
+    let sub_bin = (cap >> msb.saturating_sub(3)) & 0x7;
+    ((msb as u16) << 3) | (sub_bin as u16)
+}
 
-    #[inline]
-    fn bucket_key(&self) -> (u8, usize) {
-        match self {
-            Self::F32(buf) => (0, buf.capacity() >> 10),
-            Self::I32(buf) => (1, buf.capacity() >> 10),
-        }
+#[inline]
+fn f32_vec_into_u32(buf: Vec<f32>) -> Vec<u32> {
+    const {
+        assert!(std::mem::size_of::<f32>() == std::mem::size_of::<u32>());
+        assert!(std::mem::align_of::<f32>() == std::mem::align_of::<u32>());
     }
+    let mut buf = std::mem::ManuallyDrop::new(buf);
+    let len = buf.len();
+    let cap = buf.capacity();
+    let ptr = buf.as_mut_ptr().cast::<u32>();
+    // SAFETY: `f32` and `u32` both have size 4 and alignment 4, `f32` has no
+    // Drop glue, all bit patterns in `0..len` are valid initialized `u32`
+    // values, and `ManuallyDrop` prevents double-free of `buf`.
+    unsafe { Vec::from_raw_parts(ptr, len, cap) }
+}
+
+#[inline]
+fn i32_vec_into_u32(buf: Vec<i32>) -> Vec<u32> {
+    const {
+        assert!(std::mem::size_of::<i32>() == std::mem::size_of::<u32>());
+        assert!(std::mem::align_of::<i32>() == std::mem::align_of::<u32>());
+    }
+    let mut buf = std::mem::ManuallyDrop::new(buf);
+    let len = buf.len();
+    let cap = buf.capacity();
+    let ptr = buf.as_mut_ptr().cast::<u32>();
+    // SAFETY: `i32` and `u32` both have size 4 and alignment 4, `i32` has no
+    // Drop glue, all bit patterns in `0..len` are valid initialized `u32`
+    // values, and `ManuallyDrop` prevents double-free of `buf`.
+    unsafe { Vec::from_raw_parts(ptr, len, cap) }
+}
+
+#[inline]
+fn u32_vec_into_f32(buf: Vec<u32>) -> Vec<f32> {
+    const {
+        assert!(std::mem::size_of::<f32>() == std::mem::size_of::<u32>());
+        assert!(std::mem::align_of::<f32>() == std::mem::align_of::<u32>());
+    }
+    let mut buf = std::mem::ManuallyDrop::new(buf);
+    let len = buf.len();
+    let cap = buf.capacity();
+    let ptr = buf.as_mut_ptr().cast::<f32>();
+    // SAFETY: `u32` and `f32` both have size 4 and alignment 4, `u32` has no
+    // Drop glue, every 32-bit pattern in `0..len` is a valid initialized `f32`
+    // value, and `ManuallyDrop` prevents double-free of `buf`.
+    unsafe { Vec::from_raw_parts(ptr, len, cap) }
+}
+
+#[inline]
+fn u32_vec_into_i32(buf: Vec<u32>) -> Vec<i32> {
+    const {
+        assert!(std::mem::size_of::<i32>() == std::mem::size_of::<u32>());
+        assert!(std::mem::align_of::<i32>() == std::mem::align_of::<u32>());
+    }
+    let mut buf = std::mem::ManuallyDrop::new(buf);
+    let len = buf.len();
+    let cap = buf.capacity();
+    let ptr = buf.as_mut_ptr().cast::<i32>();
+    // SAFETY: `u32` and `i32` both have size 4 and alignment 4, `u32` has no
+    // Drop glue, every 32-bit pattern in `0..len` is a valid initialized `i32`
+    // value, and `ManuallyDrop` prevents double-free of `buf`.
+    unsafe { Vec::from_raw_parts(ptr, len, cap) }
 }
 
 #[derive(Default)]
 struct PoolState {
     /// Oldest first; lookups scan from the back so the most recently used
-    /// (warmest in cache/TLB) buffer is reused first.
-    planes: Vec<ParkedPlane>,
+    /// (warmest in cache/TLB) matching buffer is reused first.
+    planes: Vec<Vec<u32>>,
     total_bytes: usize,
 }
 
@@ -138,83 +194,33 @@ impl Jp2BufferPool {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    fn take_raw_f32(&self, len: usize) -> Option<Vec<f32>> {
+    fn take_raw_u32(&self, len: usize) -> Option<Vec<u32>> {
         if self.cap_bytes == 0 || len < MIN_POOLED_ELEMENTS {
             return None;
         }
         let max_cap = max_reusable_capacity(len);
         let mut state = self.lock();
-        let index = state.planes.iter().rposition(|plane| match plane {
-            ParkedPlane::F32(buf) => buf.capacity() >= len && buf.capacity() <= max_cap,
-            ParkedPlane::I32(_) => false,
-        })?;
-        let plane = state.planes.remove(index);
-        state.total_bytes = state.total_bytes.saturating_sub(plane.byte_capacity());
-        match plane {
-            ParkedPlane::F32(buf) => Some(buf),
-            ParkedPlane::I32(_) => None,
-        }
-    }
-
-    fn take_raw_i32(&self, len: usize) -> Option<Vec<i32>> {
-        if self.cap_bytes == 0 || len < MIN_POOLED_ELEMENTS {
-            return None;
-        }
-        let max_cap = max_reusable_capacity(len);
-        let mut state = self.lock();
-        let index = state.planes.iter().rposition(|plane| match plane {
-            ParkedPlane::I32(buf) => buf.capacity() >= len && buf.capacity() <= max_cap,
-            ParkedPlane::F32(_) => false,
-        })?;
-        let plane = state.planes.remove(index);
-        state.total_bytes = state.total_bytes.saturating_sub(plane.byte_capacity());
-        match plane {
-            ParkedPlane::I32(buf) => Some(buf),
-            ParkedPlane::F32(_) => None,
-        }
-    }
-
-    /// Take a `Vec<f32>` of length `len` whose elements are all `+0.0`.
-    pub(crate) fn take_zeroed_f32(&self, len: usize) -> Vec<f32> {
-        if let Some(mut buf) = self.take_raw_f32(len) {
-            buf.clear();
-            buf.resize(len, 0.0);
-            buf
-        } else {
-            vec![0.0f32; len]
-        }
-    }
-
-    /// Take a `Vec<f32>` of length `len` when the caller will overwrite every
-    /// element `0..len` before reading it.
-    pub(crate) fn take_for_overwrite_f32(&self, len: usize) -> Vec<f32> {
-        if let Some(mut buf) = self.take_raw_f32(len) {
-            if buf.len() >= len {
-                buf.truncate(len);
-            } else {
-                buf.resize(len, 0.0);
+        let mut best: Option<(usize, usize)> = None;
+        for (idx, buf) in state.planes.iter().enumerate().rev() {
+            let cap = buf.capacity();
+            if cap < len || cap > max_cap {
+                continue;
             }
-            buf
-        } else {
-            vec![0.0f32; len]
+            if best.is_none_or(|(_, best_cap)| cap < best_cap) {
+                best = Some((idx, cap));
+                if cap == len {
+                    break;
+                }
+            }
         }
+        let (index, _) = best?;
+        let buf = state.planes.remove(index);
+        state.total_bytes = state.total_bytes.saturating_sub(vec_byte_capacity(&buf));
+        Some(buf)
     }
 
-    /// Take a `Vec<i32>` of length `len` whose elements are all `0`.
-    pub(crate) fn take_zeroed_i32(&self, len: usize) -> Vec<i32> {
-        if let Some(mut buf) = self.take_raw_i32(len) {
-            buf.clear();
-            buf.resize(len, 0);
-            buf
-        } else {
-            vec![0i32; len]
-        }
-    }
-
-    /// Take a `Vec<i32>` of length `len` when the caller will overwrite every
-    /// element `0..len` before reading it.
-    pub(crate) fn take_for_overwrite_i32(&self, len: usize) -> Vec<i32> {
-        if let Some(mut buf) = self.take_raw_i32(len) {
+    fn take_unscrubbed_u32(&self, len: usize) -> Vec<u32> {
+        if let Some(mut buf) = self.take_raw_u32(len) {
             if buf.len() >= len {
                 buf.truncate(len);
             } else {
@@ -222,61 +228,111 @@ impl Jp2BufferPool {
             }
             buf
         } else {
+            vec![0u32; len]
+        }
+    }
+
+    /// Take a `Vec<f32>` of length `len` whose elements are all `+0.0`.
+    pub(crate) fn take_zeroed_f32(&self, len: usize) -> Vec<f32> {
+        if let Some(mut buf) = self.take_raw_u32(len) {
+            buf.clear();
+            buf.resize(len, 0);
+            u32_vec_into_f32(buf)
+        } else {
+            vec![0.0f32; len]
+        }
+    }
+
+    /// Take a `Vec<f32>` of length `len` without scrubbing recycled elements.
+    /// Callers must overwrite every active element and zero any gaps before reading.
+    pub(crate) fn take_unscrubbed_f32(&self, len: usize) -> Vec<f32> {
+        u32_vec_into_f32(self.take_unscrubbed_u32(len))
+    }
+
+    /// Take a `Vec<f32>` of length `len` when the caller will overwrite every
+    /// element `0..len` before reading it.
+    pub(crate) fn take_for_overwrite_f32(&self, len: usize) -> Vec<f32> {
+        self.take_unscrubbed_f32(len)
+    }
+
+    /// Take a `Vec<i32>` of length `len` whose elements are all `0`.
+    pub(crate) fn take_zeroed_i32(&self, len: usize) -> Vec<i32> {
+        if let Some(mut buf) = self.take_raw_u32(len) {
+            buf.clear();
+            buf.resize(len, 0);
+            u32_vec_into_i32(buf)
+        } else {
             vec![0i32; len]
         }
+    }
+
+    /// Take a `Vec<i32>` of length `len` without scrubbing recycled elements.
+    /// Callers must overwrite every active element and zero any gaps before reading.
+    pub(crate) fn take_unscrubbed_i32(&self, len: usize) -> Vec<i32> {
+        u32_vec_into_i32(self.take_unscrubbed_u32(len))
+    }
+
+    /// Take a `Vec<i32>` of length `len` when the caller will overwrite every
+    /// element `0..len` before reading it.
+    pub(crate) fn take_for_overwrite_i32(&self, len: usize) -> Vec<i32> {
+        self.take_unscrubbed_i32(len)
     }
 
     pub(crate) fn park_f32(&self, buf: Vec<f32>) {
         if self.cap_bytes == 0 || buf.capacity() < MIN_POOLED_ELEMENTS {
             return;
         }
-        self.park_plane(ParkedPlane::F32(buf));
+        self.park_plane(f32_vec_into_u32(buf));
     }
 
     pub(crate) fn park_i32(&self, buf: Vec<i32>) {
         if self.cap_bytes == 0 || buf.capacity() < MIN_POOLED_ELEMENTS {
             return;
         }
-        self.park_plane(ParkedPlane::I32(buf));
+        self.park_plane(i32_vec_into_u32(buf));
     }
 
-    fn park_plane(&self, plane: ParkedPlane) {
-        let bytes = plane.byte_capacity();
+    fn park_plane(&self, plane: Vec<u32>) {
+        let bytes = vec_byte_capacity(&plane);
         if bytes == 0 || bytes > self.cap_bytes {
             return;
         }
-        let mut evicted: Vec<ParkedPlane> = Vec::new();
+        let mut evicted: Vec<Vec<u32>> = Vec::new();
         {
             let mut state = self.lock();
             state.planes.push(plane);
             state.total_bytes = state.total_bytes.saturating_add(bytes);
-
-            let mut buckets = [(0u8, 0usize); MAX_POOL_BUCKETS];
-            let mut bucket_count = 0usize;
-            for item in state.planes.iter().rev() {
-                let key = item.bucket_key();
-                if !buckets[..bucket_count].contains(&key) && bucket_count < MAX_POOL_BUCKETS {
-                    buckets[bucket_count] = key;
-                    bucket_count += 1;
-                }
-            }
-            let mut i = 0usize;
-            while i < state.planes.len() {
-                if !buckets[..bucket_count].contains(&state.planes[i].bucket_key()) {
-                    let old = state.planes.remove(i);
-                    state.total_bytes = state.total_bytes.saturating_sub(old.byte_capacity());
-                    evicted.push(old);
-                } else {
-                    i += 1;
-                }
-            }
+            retain_recent_buckets(&mut state, &mut evicted);
             while state.total_bytes > self.cap_bytes && !state.planes.is_empty() {
                 let old = state.planes.remove(0);
-                state.total_bytes = state.total_bytes.saturating_sub(old.byte_capacity());
+                state.total_bytes = state.total_bytes.saturating_sub(vec_byte_capacity(&old));
                 evicted.push(old);
             }
         }
         drop(evicted);
+    }
+}
+
+fn retain_recent_buckets(state: &mut PoolState, evicted: &mut Vec<Vec<u32>>) {
+    let mut buckets = [0u16; MAX_POOL_BUCKETS];
+    let mut bucket_count = 0usize;
+    for item in state.planes.iter().rev() {
+        let key = bucket_key(item.capacity());
+        if !buckets[..bucket_count].contains(&key) && bucket_count < MAX_POOL_BUCKETS {
+            buckets[bucket_count] = key;
+            bucket_count += 1;
+        }
+    }
+    let mut i = 0usize;
+    while i < state.planes.len() {
+        let key = bucket_key(state.planes[i].capacity());
+        if !buckets[..bucket_count].contains(&key) {
+            let old = state.planes.remove(i);
+            state.total_bytes = state.total_bytes.saturating_sub(vec_byte_capacity(&old));
+            evicted.push(old);
+        } else {
+            i += 1;
+        }
     }
 }
 
@@ -341,5 +397,55 @@ mod tests {
         pool.park_f32(vec![1.0; MIN_POOLED_ELEMENTS * 2]);
         pool.park_i32(vec![1; MIN_POOLED_ELEMENTS * 2]);
         assert_eq!(pool.idle_bytes(), 0);
+    }
+
+    #[test]
+    fn unified_backing_reuses_f32_and_i32_and_unscrubbed_skips_zeroing() {
+        let pool = Jp2BufferPool::new(8 * 1024 * 1024);
+        let len = MIN_POOLED_ELEMENTS * 2;
+        let dirty_f32 = vec![12.5f32; len];
+        let ptr = dirty_f32.as_ptr() as usize;
+        pool.park_f32(dirty_f32);
+
+        // Cross-type checkout (f32 -> i32) reuses the exact same allocation.
+        let reused_i32 = pool.take_unscrubbed_i32(len);
+        assert_eq!(reused_i32.as_ptr() as usize, ptr);
+        assert_eq!(reused_i32[0], 12.5f32.to_bits() as i32);
+
+        // Park back as i32 and check out as unscrubbed f32.
+        pool.park_i32(reused_i32);
+        let reused_f32 = pool.take_unscrubbed_f32(len);
+        assert_eq!(reused_f32.as_ptr() as usize, ptr);
+        assert_eq!(reused_f32[0], 12.5f32);
+    }
+
+    #[test]
+    fn best_fit_and_geometric_buckets_retain_24_classes() {
+        let pool = Jp2BufferPool::new(64 * 1024 * 1024);
+        let base = MIN_POOLED_ELEMENTS;
+        let small = vec![1i32; base];
+        let small_ptr = small.as_ptr() as usize;
+        let slightly_bigger = vec![2i32; base + (base >> 3)];
+        pool.park_i32(small);
+        pool.park_i32(slightly_bigger);
+
+        // Best-fit prefers exact capacity `base` even though `slightly_bigger` was parked later.
+        let chosen = pool.take_unscrubbed_i32(base);
+        assert_eq!(chosen.as_ptr() as usize, small_ptr);
+
+        // Geometric buckets retain >12 distinct 12.5% size classes simultaneously.
+        pool.clear();
+        let mut size = MIN_POOLED_ELEMENTS;
+        for _ in 0..20 {
+            pool.park_f32(vec![0.0; size]);
+            size = size + (size >> 3) + 1;
+        }
+        // All 20 fit within MAX_POOL_BUCKETS = 24 and 64 MiB cap.
+        let mut s = MIN_POOLED_ELEMENTS;
+        for _ in 0..20 {
+            let b = pool.take_unscrubbed_f32(s);
+            assert!(b.capacity() >= s);
+            s = s + (s >> 3) + 1;
+        }
     }
 }

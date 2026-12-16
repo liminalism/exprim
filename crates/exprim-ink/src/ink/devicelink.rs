@@ -255,13 +255,18 @@ fn append_clut_samples(out: &mut Vec<u8>, table: &InkTable, grid: usize) {
     for (i, slot) in axis.iter_mut().take(grid).enumerate() {
         *slot = ((i * 65_535 + half) / span) as u16;
     }
-    for &c in &axis[..grid] {
-        for &m in &axis[..grid] {
-            for &y in &axis[..grid] {
-                for &k in &axis[..grid] {
-                    append_node_be(out, table.evaluate([c, m, y, k]));
-                }
-            }
+    let samples = &axis[..grid];
+    for &c in samples {
+        for &m in samples {
+            append_yk_plane(out, table, samples, c, m);
+        }
+    }
+}
+
+fn append_yk_plane(out: &mut Vec<u8>, table: &InkTable, axis: &[u16], c: u16, m: u16) {
+    for &y in axis {
+        for &k in axis {
+            append_node_be(out, table.evaluate([c, m, y, k]));
         }
     }
 }

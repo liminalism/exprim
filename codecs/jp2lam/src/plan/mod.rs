@@ -5,8 +5,10 @@ use crate::error::{Jp2LamError, Result};
 #[cfg(test)]
 use crate::model::Image;
 use crate::model::{
-    ColorEncoding, ColorSpace, ComponentTransform, ComponentView, EncodeOptions, ImageView,
-    OutputFormat, PerceptualTarget, RateControl, ResourceLimits, TilePolicy,
+    ChannelRole, ColorEncoding, ComponentTransform, ComponentView,
+    ComponentWaveletOverride, EncodeOptions, EncodeRequest, ExtendedColorEncoding,
+    ExtendedColorSpace, ImageView, LinearSrgbTransform, OutputFormat, PerceptualTarget,
+    RateControl, ResourceLimits, TilePolicy,
 };
 use derive::{
     apply_document_step_scaling, apply_quality_step_scaling, derive_code_block_size, derive_lane,
@@ -15,7 +17,7 @@ use derive::{
 };
 #[cfg(test)]
 use validate::validate_image;
-use validate::validate_image_view;
+use validate::{validate_image_view, validate_image_view_for_request};
 
 pub(crate) use crate::j2k::decode_markers::ProgressionOrder;
 
@@ -45,6 +47,10 @@ pub(crate) enum EncodeLane {
     GrayLossy,
     RgbLossless,
     RgbLossy,
+    CmykLossless,
+    CmykLossy,
+    MultiComponentLossless,
+    MultiComponentLossy,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -146,11 +152,23 @@ impl From<&ComponentView<'_>> for ComponentPlan {
 }
 
 #[derive(Debug, Clone)]
+pub(crate) struct ComponentQuant {
+    pub style: QuantizationStyle,
+    pub guard_bits: u8,
+    pub subband_quants: Vec<SubbandQuant>,
+    pub base_subband_quants: Vec<SubbandQuant>,
+}
+
+#[derive(Debug, Clone)]
 pub(crate) struct EncodingPlan {
     pub width: u32,
     pub height: u32,
     pub component_count: u16,
     pub color_encoding: ColorEncoding,
+    #[allow(dead_code)]
+    pub extended_colorspace: ExtendedColorSpace,
+    pub extended_color_encoding: ExtendedColorEncoding,
+    pub channel_roles: Option<Vec<ChannelRole>>,
     pub output_format: OutputFormat,
     pub quality: u8,
     /// Only read by tests, verifying that plan derivation reflects the
@@ -170,6 +188,7 @@ pub(crate) struct EncodingPlan {
     pub base_subband_quants: Vec<SubbandQuant>,
     pub progression_order: ProgressionOrder,
     pub transform: WaveletTransform,
+    pub component_transforms: Vec<WaveletTransform>,
     pub quantization_style: QuantizationStyle,
     pub use_mct: bool,
     pub decomposition_levels: u8,
@@ -189,6 +208,7 @@ pub(crate) struct EncodingPlan {
     pub tile: TilePlan,
     pub components: Vec<ComponentPlan>,
     pub subband_quants: Vec<SubbandQuant>,
+    pub component_quants: Vec<ComponentQuant>,
 }
 
 impl EncodingPlan {
@@ -203,38 +223,57 @@ impl EncodingPlan {
     }
 
     pub(crate) fn build_view(image: &ImageView<'_>, options: &EncodeOptions) -> Result<Self> {
-        validate_image_view(image)?;
+        let _ = validate_image_view;
+        Self::build_view_with_request_internal(image, &EncodeRequest::new(options.clone()), false)
+    }
+
+    pub(crate) fn build_view_with_request(
+        image: &ImageView<'_>,
+        request: &EncodeRequest<'_>,
+    ) -> Result<Self> {
+        Self::build_view_with_request_internal(image, request, true)
+    }
+
+    fn build_view_with_request_internal(
+        image: &ImageView<'_>,
+        request: &EncodeRequest<'_>,
+        from_request_api: bool,
+    ) -> Result<Self> {
+        let options = &request.base;
+        let effective_colorspace = request.color_space.unwrap_or_else(|| {
+            if image.colorspace == crate::model::ColorSpace::Rgb && image.components.len() >= 5 {
+                ExtendedColorSpace::DeviceN(image.components.len() as u16)
+            } else {
+                ExtendedColorSpace::from(image.colorspace)
+            }
+        });
+        validate_image_view_for_request(
+            image,
+            effective_colorspace,
+            request.channel_roles.as_deref(),
+            request.component_transforms.as_deref(),
+        )?;
         validate_resource_limits(&options.resource_limits)?;
         options.coding.validate()?;
 
-        let color_encoding = match (&options.color_encoding, image.colorspace) {
-            (Some(encoding), colorspace) => {
-                encoding.validate_for(colorspace)?;
-                encoding.clone()
-            }
-            (None, ColorSpace::Gray) => ColorEncoding::Gray,
-            (None, ColorSpace::Srgb) => ColorEncoding::Srgb,
-            (None, ColorSpace::Rgb) => {
-                return Err(Jp2LamError::InvalidInput(
-                    "ambiguous RGB input requires an explicit ColorEncoding".into(),
-                ));
-            }
-            (None, ColorSpace::Yuv | ColorSpace::YCbCr) => {
-                return Err(Jp2LamError::InvalidInput(
-                    "implicit YUV/YCbCr conversion is not an advertised photographic input".into(),
-                ));
-            }
-            (None, ColorSpace::Cmyk) => {
-                // CMYK is a decode-only color space in this crate; the encoder
-                // targets the grayscale/sRGB photographic pipeline.
-                return Err(Jp2LamError::InvalidInput(
-                    "CMYK encoding is not supported (decode-only color space)".into(),
-                ));
-            }
-        };
+        let extended_color_encoding = resolve_extended_color_encoding(
+            image,
+            request,
+            effective_colorspace,
+            from_request_api,
+        )?;
+        let color_encoding = extended_color_encoding.to_legacy_fallback();
+        let has_alpha = resolve_has_alpha(image, effective_colorspace, request);
 
-        let encoding_colorspace = image.colorspace.encoding_domain();
-        let rate_control = resolve_rate_control(image, options)?;
+        let encoding_colorspace = effective_colorspace.encoding_domain();
+        let rate_control = resolve_rate_control_with_request(
+            image,
+            options,
+            effective_colorspace,
+            &extended_color_encoding,
+            has_alpha,
+            request.linear_transform,
+        )?;
         let (quality, output_rate_target, perceptual) = match rate_control {
             RateControl::Lossless => (100, None, None),
             RateControl::ApproxQuality(quality) => (quality, None, None),
@@ -259,13 +298,28 @@ impl EncodingPlan {
             ),
         };
         let is_lossless = matches!(rate_control, RateControl::Lossless);
-        let transform = if is_lossless {
+        let base_transform = if is_lossless {
             WaveletTransform::Reversible53
         } else {
             WaveletTransform::Irreversible97
         };
         let use_mct = use_mct(encoding_colorspace)
-            && options.coding.component_transform == ComponentTransform::Auto;
+            && options.coding.component_transform == ComponentTransform::Auto
+            && image.components.len() >= 3;
+        if use_mct
+            && image.components[..3]
+                .iter()
+                .any(|component| component.precision != image.components[0].precision)
+        {
+            return Err(Jp2LamError::InvalidInput(
+                "RGB component transformation requires equal component precision".into(),
+            ));
+        }
+
+        let component_transforms =
+            resolve_component_transforms(image, request, base_transform, use_mct)?;
+        let transform = component_transforms[0];
+
         let lossy_rgb_mct = !is_lossless && use_mct;
         let tile = derive_tile_plan(image, options, 0, lossy_rgb_mct)?;
         validate_tile_count(image.width, image.height, tile.width, tile.height)?;
@@ -293,14 +347,7 @@ impl EncodingPlan {
         };
         let lane = derive_lane(encoding_colorspace, target_rate.is_none() && is_lossless);
         let components = derive_view_component_plans(image);
-        let (quantization_style, mut subband_quants) = derive_subband_quants(
-            image.components[0].precision,
-            decomposition_levels,
-            transform,
-        );
-        let base_subband_quants = subband_quants.clone();
-        // Scale step sizes at the plan level so quantizer, tier-1 bitplane
-        // analysis, PCRD distortion estimates, and the QCD header all agree.
+
         let rate_mode = if perceptual.is_some() {
             RateMode::PerceptualTarget
         } else if matches!(options.profile, crate::model::ContentProfile::Document)
@@ -327,25 +374,28 @@ impl EncodingPlan {
         } else {
             1.0
         };
-        if matches!(transform, WaveletTransform::Irreversible97) {
-            match rate_mode {
-                RateMode::DocumentTrim => {
-                    apply_document_step_scaling(&mut subband_quants, quality);
-                }
-                RateMode::QualityLambda => {
-                    apply_quality_step_scaling(&mut subband_quants, quality);
-                }
-                RateMode::PerceptualTarget => {
-                    derive::apply_global_quant_scale(&mut subband_quants, quant_scale);
-                }
-            }
-        }
+
+        let component_quants = build_component_quants(
+            image,
+            &component_transforms,
+            use_mct,
+            decomposition_levels,
+            rate_mode,
+            quality,
+            quant_scale,
+        );
+        let quantization_style = component_quants[0].style;
+        let subband_quants = component_quants[0].subband_quants.clone();
+        let base_subband_quants = component_quants[0].base_subband_quants.clone();
 
         Ok(Self {
             width: image.width,
             height: image.height,
             component_count: image.components.len() as u16,
             color_encoding,
+            extended_colorspace: effective_colorspace,
+            extended_color_encoding,
+            channel_roles: request.channel_roles.clone(),
             output_format: options.format,
             quality,
             #[cfg(test)]
@@ -358,6 +408,7 @@ impl EncodingPlan {
             base_subband_quants,
             progression_order: options.coding.progression_order,
             transform,
+            component_transforms,
             quantization_style,
             use_mct,
             decomposition_levels,
@@ -377,13 +428,164 @@ impl EncodingPlan {
             tile,
             components,
             subband_quants,
+            component_quants,
         })
     }
 
     pub(crate) fn is_lossless(&self) -> bool {
-        matches!(self.transform, WaveletTransform::Reversible53)
+        self.component_transforms
+            .iter()
+            .all(|t| matches!(t, WaveletTransform::Reversible53))
             && self.layers[0].target_rate.is_none()
     }
+
+    pub(crate) fn component_transform(&self, component_index: usize) -> WaveletTransform {
+        self.component_transforms
+            .get(component_index)
+            .copied()
+            .unwrap_or(self.transform)
+    }
+
+    pub(crate) fn component_quant_style(&self, component_index: usize) -> QuantizationStyle {
+        self.component_quants
+            .get(component_index)
+            .map(|q| q.style)
+            .unwrap_or(self.quantization_style)
+    }
+
+    pub(crate) fn component_subband_quants(&self, component_index: usize) -> &[SubbandQuant] {
+        self.component_quants
+            .get(component_index)
+            .map(|q| q.subband_quants.as_slice())
+            .unwrap_or(self.subband_quants.as_slice())
+    }
+}
+
+fn resolve_extended_color_encoding(
+    image: &ImageView<'_>,
+    request: &EncodeRequest<'_>,
+    effective_colorspace: ExtendedColorSpace,
+    from_request_api: bool,
+) -> Result<ExtendedColorEncoding> {
+    if let Some(encoding) = &request.color_encoding {
+        encoding.validate_for_extended(effective_colorspace, image.components.len())?;
+        return Ok(encoding.clone());
+    }
+    if let Some(legacy) = &request.base.color_encoding {
+        let extended = ExtendedColorEncoding::from_color_encoding(legacy);
+        extended.validate_for_extended(effective_colorspace, image.components.len())?;
+        return Ok(extended);
+    }
+    match effective_colorspace {
+        ExtendedColorSpace::Gray => Ok(ExtendedColorEncoding::Gray),
+        ExtendedColorSpace::Srgb => Ok(ExtendedColorEncoding::Srgb),
+        ExtendedColorSpace::Cmyk => Ok(ExtendedColorEncoding::Cmyk),
+        ExtendedColorSpace::CieLab => Ok(ExtendedColorEncoding::CieLab { default_d50: true }),
+        ExtendedColorSpace::DeviceN(channels) => Ok(ExtendedColorEncoding::DeviceN { channels }),
+        ExtendedColorSpace::Rgb => Err(Jp2LamError::InvalidInput(
+            "ambiguous RGB input requires an explicit ColorEncoding".into(),
+        )),
+        ExtendedColorSpace::Yuv | ExtendedColorSpace::YCbCr => {
+            if request.color_space.is_some() || from_request_api {
+                Ok(ExtendedColorEncoding::Sycc)
+            } else {
+                Err(Jp2LamError::InvalidInput(
+                    "implicit YUV/YCbCr conversion is not an advertised photographic input".into(),
+                ))
+            }
+        }
+    }
+}
+
+fn resolve_has_alpha(
+    image: &ImageView<'_>,
+    effective_colorspace: ExtendedColorSpace,
+    request: &EncodeRequest<'_>,
+) -> bool {
+    if let Some(roles) = &request.channel_roles {
+        return roles.iter().any(|role| {
+            matches!(
+                role,
+                ChannelRole::UnassociatedAlpha | ChannelRole::PremultipliedAlpha
+            )
+        });
+    }
+    image.components.len() > effective_colorspace.component_count()
+}
+
+fn resolve_component_transforms(
+    image: &ImageView<'_>,
+    request: &EncodeRequest<'_>,
+    base_transform: WaveletTransform,
+    use_mct: bool,
+) -> Result<Vec<WaveletTransform>> {
+    let count = image.components.len();
+    let mut transforms = vec![base_transform; count];
+    let Some(overrides) = &request.component_transforms else {
+        return Ok(transforms);
+    };
+    for (index, ov) in overrides.iter().enumerate() {
+        let resolved = match ov {
+            ComponentWaveletOverride::Default => base_transform,
+            ComponentWaveletOverride::Reversible53 => WaveletTransform::Reversible53,
+            ComponentWaveletOverride::Irreversible97 => WaveletTransform::Irreversible97,
+        };
+        if use_mct && index < 3 && resolved != base_transform {
+            return Err(Jp2LamError::InvalidInput(
+                "cannot override wavelet transform on an MCT colour component".into(),
+            ));
+        }
+        transforms[index] = resolved;
+    }
+    Ok(transforms)
+}
+
+fn build_component_quants(
+    image: &ImageView<'_>,
+    component_transforms: &[WaveletTransform],
+    use_mct: bool,
+    decomposition_levels: u8,
+    rate_mode: RateMode,
+    quality: u8,
+    quant_scale: f64,
+) -> Vec<ComponentQuant> {
+    component_transforms
+        .iter()
+        .enumerate()
+        .map(|(index, &comp_transform)| {
+            let base_precision = image.components[index].precision;
+            let effective_precision = if use_mct
+                && matches!(comp_transform, WaveletTransform::Reversible53)
+                && matches!(index, 1 | 2)
+            {
+                base_precision.saturating_add(1)
+            } else {
+                base_precision
+            };
+            let (style, mut subband_quants) =
+                derive_subband_quants(effective_precision, decomposition_levels, comp_transform);
+            let base_subband_quants = subband_quants.clone();
+            if matches!(comp_transform, WaveletTransform::Irreversible97) {
+                match rate_mode {
+                    RateMode::DocumentTrim => {
+                        apply_document_step_scaling(&mut subband_quants, quality);
+                    }
+                    RateMode::QualityLambda => {
+                        apply_quality_step_scaling(&mut subband_quants, quality);
+                    }
+                    RateMode::PerceptualTarget => {
+                        derive::apply_global_quant_scale(&mut subband_quants, quant_scale);
+                    }
+                }
+            }
+            ComponentQuant {
+                style,
+                guard_bits: 2,
+                subband_quants,
+                base_subband_quants,
+            }
+        })
+        .collect()
 }
 
 pub(crate) fn perceptual_quant_scale_for_quality(quality: u8) -> f64 {
@@ -394,7 +596,29 @@ pub(crate) fn apply_perceptual_quant_scale(quants: &mut [SubbandQuant], scale: f
     derive::apply_global_quant_scale(quants, scale);
 }
 
+#[cfg(test)]
+#[allow(dead_code)]
 fn resolve_rate_control(image: &ImageView<'_>, options: &EncodeOptions) -> Result<RateControl> {
+    let cs = ExtendedColorSpace::from(image.colorspace);
+    let enc = match options.color_encoding.as_ref() {
+        Some(c) => ExtendedColorEncoding::from_color_encoding(c),
+        None => match cs {
+            ExtendedColorSpace::Gray => ExtendedColorEncoding::Gray,
+            ExtendedColorSpace::Cmyk => ExtendedColorEncoding::Cmyk,
+            _ => ExtendedColorEncoding::Srgb,
+        },
+    };
+    resolve_rate_control_with_request(image, options, cs, &enc, image.has_alpha(), None)
+}
+
+fn resolve_rate_control_with_request(
+    image: &ImageView<'_>,
+    options: &EncodeOptions,
+    effective_colorspace: ExtendedColorSpace,
+    color_encoding: &ExtendedColorEncoding,
+    has_alpha: bool,
+    linear_transform: Option<&dyn LinearSrgbTransform>,
+) -> Result<RateControl> {
     let rate_control = options.rate_control.unwrap_or_else(|| {
         if options.quality >= 100 {
             RateControl::Lossless
@@ -414,7 +638,13 @@ fn resolve_rate_control(image: &ImageView<'_>, options: &EncodeOptions) -> Resul
         RateControl::Perceptual(target) if target.score == 100.0 => Ok(RateControl::Lossless),
         RateControl::Quality { level, effort } => {
             PerceptualTarget::for_quality(level, effort)?;
-            reject_unsupported_perceptual_source(image)?;
+            reject_unsupported_perceptual_source(
+                image,
+                effective_colorspace,
+                color_encoding,
+                has_alpha,
+                linear_transform,
+            )?;
             Ok(perceptual_or_lossless_below_metric_floor(
                 image,
                 rate_control,
@@ -427,7 +657,13 @@ fn resolve_rate_control(image: &ImageView<'_>, options: &EncodeOptions) -> Resul
                     target.score
                 )));
             }
-            reject_unsupported_perceptual_source(image)?;
+            reject_unsupported_perceptual_source(
+                image,
+                effective_colorspace,
+                color_encoding,
+                has_alpha,
+                linear_transform,
+            )?;
             Ok(perceptual_or_lossless_below_metric_floor(
                 image,
                 rate_control,
@@ -471,30 +707,57 @@ fn perceptual_or_lossless_below_metric_floor(
     }
 }
 
-fn reject_unsupported_perceptual_source(image: &ImageView<'_>) -> Result<()> {
-    if image.has_alpha() {
+fn reject_unsupported_perceptual_source(
+    image: &ImageView<'_>,
+    effective_colorspace: ExtendedColorSpace,
+    color_encoding: &ExtendedColorEncoding,
+    has_alpha: bool,
+    linear_transform: Option<&dyn LinearSrgbTransform>,
+) -> Result<()> {
+    if has_alpha {
         return Err(Jp2LamError::InvalidInput(
             "perceptual targeting does not score an alpha channel; use ApproxQuality, \
              Lossless or an exact-rate target for images with alpha"
                 .into(),
         ));
     }
-    let domain = image.colorspace.encoding_domain();
-    if !matches!(domain, ColorSpace::Gray | ColorSpace::Srgb) {
-        return Err(Jp2LamError::InvalidInput(format!(
-            "perceptual targeting supports 8-bit gray and sRGB only, got {:?}",
-            image.colorspace
-        )));
-    }
     for component in &image.components {
-        if component.precision != 8 || component.signed {
+        if !(8..=16).contains(&component.precision) || component.signed {
             return Err(Jp2LamError::InvalidInput(format!(
-                "perceptual targeting supports 8-bit unsigned samples, got precision {} signed {}",
+                "perceptual targeting supports 8..=16-bit unsigned samples, got precision {} signed {}",
                 component.precision, component.signed
             )));
         }
     }
-    Ok(())
+    if linear_transform.is_some() {
+        return Ok(());
+    }
+    match color_encoding {
+        ExtendedColorEncoding::Gray
+        | ExtendedColorEncoding::Srgb
+        | ExtendedColorEncoding::Sycc
+        | ExtendedColorEncoding::CieLab { .. } => Ok(()),
+        ExtendedColorEncoding::IccProfile {
+            bytes,
+            component_model,
+            ..
+        } => {
+            if crate::encode::ssim::supports_matrix_shaper_icc(bytes, *component_model) {
+                Ok(())
+            } else {
+                Err(Jp2LamError::InvalidInput(
+                    "perceptual targeting for non-matrix ICC profiles requires a LinearSrgbTransform"
+                        .into(),
+                ))
+            }
+        }
+        ExtendedColorEncoding::Cmyk | ExtendedColorEncoding::DeviceN { .. } => {
+            Err(Jp2LamError::InvalidInput(format!(
+                "perceptual targeting for {:?} requires a LinearSrgbTransform",
+                effective_colorspace
+            )))
+        }
+    }
 }
 
 fn target_bytes_from_bpp(image: &ImageView<'_>, bpp: f32) -> Result<u64> {
@@ -766,7 +1029,7 @@ fn validate_resource_limits(limits: &ResourceLimits) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{Component, EncodeOptions, Image, OutputFormat};
+    use crate::model::{ColorSpace, Component, EncodeOptions, Image, OutputFormat};
 
     #[test]
     fn rate_is_monotonic_across_quality_range() {

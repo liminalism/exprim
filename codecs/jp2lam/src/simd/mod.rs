@@ -15,6 +15,11 @@ pub(crate) mod wide;
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 pub(crate) mod x86;
 
+/// Native `aarch64` NEON overrides using `std::arch::aarch64` directly so they
+/// compile and activate under `--no-default-features`.
+#[cfg(target_arch = "aarch64")]
+pub(crate) mod neon;
+
 pub(crate) type AnalyzeI32Fn = fn(&[i32]) -> (u32, usize);
 pub(crate) type QuantizeRectFn = fn(&[f32], &mut [i32], usize, usize, usize, usize, usize, f32);
 pub(crate) type LevelShiftF32Fn = fn(&[i32], i32, &mut [f32]);
@@ -50,6 +55,9 @@ pub(crate) enum Kernel {
     /// `#[target_feature(enable = "avx2")]` kernels, selected at runtime on
     /// x86 after feature detection.
     Avx2,
+    /// Native `aarch64` NEON kernels (`std::arch::aarch64`).
+    #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+    Neon,
 }
 
 impl Kernel {
@@ -64,6 +72,8 @@ impl Kernel {
         if std::arch::is_x86_feature_detected!("avx2") {
             kernels.push(Kernel::Avx2);
         }
+        #[cfg(target_arch = "aarch64")]
+        kernels.push(Kernel::Neon);
         kernels
     }
 }
@@ -122,6 +132,11 @@ fn select_primitives() -> Primitives {
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     if matches!(mode.as_str(), "auto" | "simd" | "x86" | "avx2") {
         x86::setup(&mut primitives, &mode);
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    if matches!(mode.as_str(), "auto" | "simd" | "neon") {
+        neon::setup(&mut primitives);
     }
 
     primitives

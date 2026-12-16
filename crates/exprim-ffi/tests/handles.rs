@@ -48,7 +48,7 @@ use std::process::Command;
 use std::ptr;
 use std::sync::{Arc, OnceLock};
 
-const FIXTURE: &[u8] = include_bytes!("../../exprim-prepress/tests/fixtures/analytical-plates.pdf");
+const FIXTURE: &[u8] = include_bytes!("fixtures/analytical-plates.pdf");
 
 const OK: i32 = 0;
 const INVALID_ARGUMENT: i32 = 1;

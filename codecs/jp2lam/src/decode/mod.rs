@@ -15,7 +15,10 @@ mod t1_reference;
 pub(crate) mod t2;
 
 use crate::error::Result;
-use crate::model::{ColorEncoding, ColorSpace, Image};
+use crate::model::{
+    ChannelRole, ColorEncoding, ColorSpace, ExtendedColorEncoding, ExtendedColorSpace, Image,
+    MAX_CODESTREAM_COMPONENTS,
+};
 use std::io::{Read, Write};
 use std::sync::{Arc, OnceLock};
 
@@ -324,6 +327,9 @@ struct DecodeScratch {
     /// Persistent per-worker Tier-1 scratch buffers reused across tiles and
     /// across calls on the same [`Jp2Decoder`].
     tier1_workers: Vec<t1::Tier1Scratch>,
+    tier2: t2::Tier2Scratch,
+    synth97_workers: Vec<crate::dwt::LevelSynthScratch>,
+    synth53_workers: Vec<crate::dwt::LevelSynth53Scratch>,
     pool: Arc<Jp2BufferPool>,
     workers: usize,
 }
@@ -337,6 +343,9 @@ impl DecodeScratch {
         Self {
             tier1: t1::Tier1Scratch::new(),
             tier1_workers: Vec::new(),
+            tier2: t2::Tier2Scratch::new(),
+            synth97_workers: Vec::new(),
+            synth53_workers: Vec::new(),
             pool,
             workers: 1,
         }
@@ -345,6 +354,11 @@ impl DecodeScratch {
     fn clear_idle(&mut self) {
         self.tier1 = t1::Tier1Scratch::new();
         self.tier1_workers = Vec::new();
+        self.tier2.clear();
+        self.synth97_workers.clear();
+        self.synth97_workers.shrink_to_fit();
+        self.synth53_workers.clear();
+        self.synth53_workers.shrink_to_fit();
         self.pool.clear();
     }
 }
@@ -355,9 +369,9 @@ impl DecodeScratch {
 /// Unlike [`inspect_jp2_with_limits`], preparing this handle never heap-copies
 /// embedded ICC profile bytes; the codestream and tile-part slices borrow
 /// directly from `bytes`.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct PreparedJp2<'a> {
-    core: ParsedJp2Core<'a>,
+    core: Arc<ParsedJp2Core<'a>>,
 }
 
 impl<'a> PreparedJp2<'a> {
@@ -371,6 +385,18 @@ impl<'a> PreparedJp2<'a> {
 
     pub fn colorspace(&self) -> ColorSpace {
         self.core.header.colorspace
+    }
+
+    pub fn extended_colorspace(&self) -> ExtendedColorSpace {
+        self.core.header.extended_colorspace
+    }
+
+    pub fn icc_profile_bytes(&self) -> Option<&[u8]> {
+        self.core.raw_icc
+    }
+
+    pub fn channel_roles(&self) -> &[ChannelRole] {
+        &self.core.header.channel_roles
     }
 
     pub fn in_data_alpha(&self) -> Option<InDataAlpha> {
@@ -390,6 +416,11 @@ impl<'a> PreparedJp2<'a> {
 
     pub fn codestream(&self) -> &CodestreamHeader {
         &self.core.codestream
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn tlm_entries(&self) -> &[crate::j2k::decode_markers::TlmEntry] {
+        &self.core.tlm_entries
     }
 
     pub fn reduce_levels(&self, resolution: DecodeResolution) -> Result<u8> {
@@ -419,7 +450,9 @@ pub fn prepare_jp2<'a>(bytes: &'a [u8], limits: &DecodeLimits) -> Result<Prepare
     validate_input_bytes(bytes.len(), limits)?;
     let mut stats = StatsSink::disabled();
     let core = parse_jp2_core_with_options(bytes, &mut stats, false, false, true, false, limits)?;
-    Ok(PreparedJp2 { core })
+    Ok(PreparedJp2 {
+        core: Arc::new(core),
+    })
 }
 
 /// Compute the wavelet reduction level for `resolution` by reading only up to
@@ -579,14 +612,15 @@ impl Jp2Decoder {
             return Err(crate::Jp2LamError::Cancelled);
         }
         validate_decode_request(request)?;
-        let core = prepared_core_view(&prepared.core, request.ignore_container_palette)?;
+        validate_prepared_scope(&prepared.core, request.ignore_container_palette)?;
         let thread_count = decode_thread_count(request.concurrency)?;
         run_with_decode_workers(thread_count, |worker_count| {
             self.scratch.workers = worker_count;
             let mut stats = StatsSink::disabled();
             decode_prepared_request_with_scratch(
-                &core,
+                &prepared.core,
                 request,
+                request.ignore_container_palette,
                 &mut self.scratch,
                 cancel,
                 &mut stats,
@@ -741,14 +775,15 @@ impl Jp2Decoder {
         let mut into_request = request.clone();
         into_request.output = target.format;
         validate_decode_request(&into_request)?;
-        let core = prepared_core_view(&prepared.core, into_request.ignore_container_palette)?;
+        validate_prepared_scope(&prepared.core, into_request.ignore_container_palette)?;
 
         let thread_count = decode_thread_count(into_request.concurrency)?;
         run_with_decode_workers(thread_count, |worker_count| {
             self.scratch.workers = worker_count;
             if let Some(info) = decode_packed_direct_core_into(
-                &core,
+                &prepared.core,
                 &into_request,
+                into_request.ignore_container_palette,
                 target,
                 &mut self.scratch,
                 cancel,
@@ -756,7 +791,7 @@ impl Jp2Decoder {
                 return Ok(info);
             }
             Err(crate::Jp2LamError::DecodeFailed(
-                "decode_into requires the packed 8-bit direct path; palette expansion or this colorspace/format combination needs planar output".into(),
+                "decode_into requires the packed 8-bit direct path; this colorspace/format combination needs planar output".into(),
             ))
         })
     }
@@ -787,14 +822,42 @@ pub fn inspect_jp2(bytes: &[u8]) -> Result<DecodeMetadata> {
     inspect_jp2_with_limits(bytes, &limits)
 }
 
+/// Extended JP2/J2K metadata returned by [`inspect_jp2_extended_with_limits`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ExtendedDecodeMetadata {
+    pub metadata: DecodeMetadata,
+    pub extended_colorspace: ExtendedColorSpace,
+    pub extended_color_encoding: ExtendedColorEncoding,
+    pub channel_roles: Vec<ChannelRole>,
+    pub icc_profile_bytes: Option<Vec<u8>>,
+}
+
 /// Inspect JP2/J2K metadata under caller-supplied resource ceilings.
 pub fn inspect_jp2_with_limits(bytes: &[u8], limits: &DecodeLimits) -> Result<DecodeMetadata> {
+    Ok(inspect_jp2_extended_with_limits(bytes, limits)?.metadata)
+}
+
+/// Inspect extended JP2/J2K metadata (including unrestricted ICC bytes,
+/// `ChannelRole` definitions, and Part-2 colour spaces) under resource ceilings.
+pub fn inspect_jp2_extended_with_limits(
+    bytes: &[u8],
+    limits: &DecodeLimits,
+) -> Result<ExtendedDecodeMetadata> {
+    inspect_jp2_extended_impl(bytes, limits, true)
+}
+
+fn inspect_jp2_extended_impl(
+    bytes: &[u8],
+    limits: &DecodeLimits,
+    retain_icc: bool,
+) -> Result<ExtendedDecodeMetadata> {
     validate_input_bytes(bytes.len(), limits)?;
     let mut stats = StatsSink::disabled();
     // Metadata describes the file as authored, palette and all.
-    let core = parse_jp2_core(bytes, &mut stats, false, false, limits)?;
+    let core = parse_jp2_core_with_options(bytes, &mut stats, false, false, true, retain_icc, limits)?;
     let first_payload = core.parts.tile_parts[0].payload;
-    Ok(DecodeMetadata {
+    let metadata = DecodeMetadata {
         width: core.header.width,
         height: core.header.height,
         colorspace: core.header.colorspace,
@@ -812,6 +875,17 @@ pub fn inspect_jp2_with_limits(bytes: &[u8], limits: &DecodeLimits) -> Result<De
             .as_ref()
             .map(|palette| palette.channel_count() as u8),
         codestream: core.codestream,
+    };
+    Ok(ExtendedDecodeMetadata {
+        metadata,
+        extended_colorspace: core.header.extended_colorspace,
+        extended_color_encoding: core.header.extended_color_encoding,
+        channel_roles: core.header.channel_roles,
+        icc_profile_bytes: if retain_icc {
+            core.raw_icc.map(|bytes| bytes.to_vec())
+        } else {
+            None
+        },
     })
 }
 
@@ -924,7 +998,7 @@ struct RegionSpatial {
 /// wholly outside the region's inverse-DWT support and is dropped.
 fn code_block_intersects_region(
     windows: &[t2::RegionBandWindow],
-    block: &t2::DecodedCodeBlock<'_>,
+    block: &t2::DecodedCodeBlock,
 ) -> bool {
     windows.iter().any(|w| {
         w.resolution == block.resolution
@@ -1002,12 +1076,20 @@ fn decode_jp2_request_with_scratch(
         true,
         &request.limits,
     )?;
-    decode_prepared_request_with_scratch(&core, request, scratch, cancel, stats)
+    decode_prepared_request_with_scratch(
+        &core,
+        request,
+        request.ignore_container_palette,
+        scratch,
+        cancel,
+        stats,
+    )
 }
 
 fn decode_prepared_request_with_scratch(
     core: &ParsedJp2Core<'_>,
     request: &DecodeRequest,
+    ignore_container_palette: bool,
     scratch: &mut DecodeScratch,
     cancel: Option<&(dyn Fn() -> bool + Sync)>,
     stats: &mut StatsSink<'_>,
@@ -1023,6 +1105,7 @@ fn decode_prepared_request_with_scratch(
     if request.output != DecodeOutputFormat::NativePlanarI32 {
         if let Some(raster) = decode_packed_direct_core(
             core,
+            ignore_container_palette,
             request.resolution,
             request.output,
             region_spatial,
@@ -1036,6 +1119,7 @@ fn decode_prepared_request_with_scratch(
     }
     let image = decode_jp2_core_impl(
         core,
+        ignore_container_palette,
         request.resolution,
         region_spatial,
         stats,
@@ -1059,6 +1143,7 @@ fn decode_prepared_request_with_scratch(
 #[allow(clippy::too_many_arguments)]
 fn decode_packed_direct_core(
     core: &ParsedJp2Core<'_>,
+    ignore_container_palette: bool,
     resolution: DecodeResolution,
     format: DecodeOutputFormat,
     region: Option<RegionSpatial>,
@@ -1067,7 +1152,9 @@ fn decode_packed_direct_core(
     cancel: Option<&(dyn Fn() -> bool + Sync)>,
     stats: &mut StatsSink<'_>,
 ) -> Result<Option<DecodedRaster>> {
-    let Some(parameters) = packed_direct_parameters(core, resolution, format)? else {
+    let Some(parameters) =
+        packed_direct_parameters(core, ignore_container_palette, resolution, format)?
+    else {
         return Ok(None);
     };
     let (canvas_x0, canvas_y0, out_width, out_height) =
@@ -1081,6 +1168,7 @@ fn decode_packed_direct_core(
     let mut data = vec![0u8; total];
     decode_packed_direct_to_target(
         core,
+        ignore_container_palette,
         region,
         scratch,
         limits,
@@ -1117,18 +1205,27 @@ fn decode_packed_direct_into(
         true,
         &request.limits,
     )?;
-    decode_packed_direct_core_into(&core, request, target, scratch, cancel)
+    decode_packed_direct_core_into(
+        &core,
+        request,
+        request.ignore_container_palette,
+        target,
+        scratch,
+        cancel,
+    )
 }
 
 fn decode_packed_direct_core_into(
     core: &ParsedJp2Core<'_>,
     request: &DecodeRequest,
+    ignore_container_palette: bool,
     target: DecodeTarget<'_>,
     scratch: &mut DecodeScratch,
     cancel: Option<&(dyn Fn() -> bool + Sync)>,
 ) -> Result<Option<DecodeIntoInfo>> {
     let mut stats = StatsSink::disabled();
-    let Some(parameters) = packed_direct_parameters(core, request.resolution, target.format)?
+    let Some(parameters) =
+        packed_direct_parameters(core, ignore_container_palette, request.resolution, target.format)?
     else {
         return Ok(None);
     };
@@ -1147,6 +1244,7 @@ fn decode_packed_direct_core_into(
     }
     decode_packed_direct_to_target(
         core,
+        ignore_container_palette,
         region,
         scratch,
         &request.limits,
@@ -1174,10 +1272,23 @@ struct PackedDirectParameters {
     colour_channels: usize,
     active_components: usize,
     layout: reconstruct::PackedLayout,
+    has_palette: bool,
+}
+
+fn effective_header_palette<'a>(
+    header: &'a jp2_parse::Jp2Header,
+    ignore_container_palette: bool,
+) -> (Option<&'a jp2_parse::Palette>, ColorSpace) {
+    if ignore_container_palette && header.palette.is_some() {
+        (None, ColorSpace::Gray)
+    } else {
+        (header.palette.as_ref(), header.colorspace)
+    }
 }
 
 fn packed_direct_parameters(
     core: &ParsedJp2Core<'_>,
+    ignore_container_palette: bool,
     resolution: DecodeResolution,
     format: DecodeOutputFormat,
 ) -> Result<Option<PackedDirectParameters>> {
@@ -1191,13 +1302,43 @@ fn packed_direct_parameters(
         DecodeOutputFormat::Cmyk8 => &[ColorSpace::Cmyk],
         DecodeOutputFormat::NativePlanarI32 => return Ok(None),
     };
-    if core.header.palette.is_some() || !expected_spaces.contains(&core.header.colorspace) {
+    let (palette, expected_space) =
+        effective_header_palette(&core.header, ignore_container_palette);
+    if !expected_spaces.contains(&expected_space) {
         return Ok(None);
     }
-    let expected_space = core.header.colorspace;
-    // Rgba8 / GrayA8 need a real opacity (or second) plane in the codestream.
-    // Rgbx8 / Bgra8 synthesize an opaque pad when alpha is absent and stay on
-    // the direct packed path.
+    let channels = format.component_count();
+    let colour_channels = format.colour_component_count();
+    let layout = reconstruct::PackedLayout::from_format(format);
+    if let Some(pal) = palette {
+        if core.codestream.siz.components.len() != 1 {
+            return Ok(None);
+        }
+        let cols = pal.output_columns.len();
+        if format.requires_encoded_alpha() && cols < channels {
+            return Ok(None);
+        }
+        if matches!(format, DecodeOutputFormat::Cmyk8) && cols < 4 {
+            return Ok(None);
+        }
+        if matches!(
+            format,
+            DecodeOutputFormat::Rgb8 | DecodeOutputFormat::Rgbx8 | DecodeOutputFormat::Bgra8
+        ) && cols < 3
+        {
+            return Ok(None);
+        }
+        let reduce_levels = select_reduce_levels(&core.codestream, resolution)?;
+        return Ok(Some(PackedDirectParameters {
+            expected_space,
+            reduce_levels,
+            channels,
+            colour_channels,
+            active_components: 1,
+            layout,
+            has_palette: true,
+        }));
+    }
     if format.requires_encoded_alpha() {
         if matches!(format, DecodeOutputFormat::Rgba8) && core.header.alpha.is_none() {
             return Ok(None);
@@ -1207,9 +1348,6 @@ fn packed_direct_parameters(
         }
     }
     let reduce_levels = select_reduce_levels(&core.codestream, resolution)?;
-    let channels = format.component_count();
-    let colour_channels = format.colour_component_count();
-    let layout = reconstruct::PackedLayout::from_format(format);
     let total_components = core.codestream.siz.components.len();
     let active_components = match format {
         DecodeOutputFormat::Gray8 => 1,
@@ -1224,6 +1362,7 @@ fn packed_direct_parameters(
         colour_channels,
         active_components,
         layout,
+        has_palette: false,
     }))
 }
 
@@ -1263,32 +1402,122 @@ fn packed_output_geometry(
     Ok((region.x0, region.y0, width, height))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn decode_packed_direct_to_target(
-    core: &ParsedJp2Core<'_>,
+fn region_margin_for_header(header: &CodestreamHeader) -> u32 {
+    let mut margin = region_margin(header.cod.transform);
+    for c in 0..header.siz.components.len() {
+        margin = margin.max(region_margin(header.transform_for(c)));
+    }
+    margin
+}
+
+fn can_use_windowed_region(
+    header: &CodestreamHeader,
+    active_components: usize,
     region: Option<RegionSpatial>,
+) -> bool {
+    if region.is_none() {
+        return false;
+    }
+    let levels = header.cod.decomposition_levels;
+    if levels == 0 || !reconstruct::use_common_even_dwt(header) {
+        return false;
+    }
+    if header
+        .siz
+        .components
+        .iter()
+        .any(|c| c.dx != 1 || c.dy != 1)
+    {
+        return false;
+    }
+    for c in 0..active_components {
+        if header.transform_for(c) == WaveletTransform::Reversible53 {
+            let prec = u32::from(header.siz.components[c].precision);
+            let max_coeff = 1u32.checked_shl(prec.saturating_add(1)).unwrap_or(u32::MAX);
+            if !crate::dwt::i32_lifting_is_safe(max_coeff, levels, header.cod.use_mct) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_range_maybe_windowed(
+    header: &CodestreamHeader,
+    packets: &t2::DecodedTilePackets<'_>,
+    range: std::ops::Range<usize>,
+    allow_split: bool,
+    window: Option<(usize, usize, &[crate::dwt::WindowedLevelGeom], &[(usize, usize, usize, usize)])>,
     scratch: &mut DecodeScratch,
-    limits: &DecodeLimits,
-    parameters: &PackedDirectParameters,
+    stats: &mut StatsSink<'_>,
+    cancel: Option<&(dyn Fn() -> bool + Sync)>,
+) -> Result<Vec<t1::DecodedTileCoefficients>> {
+    if let Some((rw, rh, levels, band_rects)) = window {
+        t1::decode_tile_component_range_windowed_with_scratch(
+            header,
+            packets,
+            range,
+            rw,
+            rh,
+            levels,
+            band_rects,
+            stats,
+            &mut scratch.tier1,
+            &mut scratch.tier1_workers,
+            scratch.workers,
+            &scratch.pool,
+            cancel,
+        )
+    } else {
+        t1::decode_tile_component_range_with_scratch(
+            header,
+            packets,
+            range,
+            allow_split,
+            stats,
+            &mut scratch.tier1,
+            &mut scratch.tier1_workers,
+            scratch.workers,
+            &scratch.pool,
+            cancel,
+        )
+    }
+}
+
+struct ActivePackedTile<'a> {
+    tile_index: u16,
+    part_indices: &'a [usize],
+    reduced_x0: u32,
+    reduced_y0: u32,
+    clip_x0: u32,
+    clip_y0: u32,
+    clip_x1: u32,
+    clip_y1: u32,
+    origin_x: usize,
+    origin_y: usize,
+    write_width: usize,
+    write_height: usize,
+}
+
+#[repr(align(64))]
+struct CacheAlignedDecode<T>(T);
+
+fn collect_active_packed_tiles<'a>(
+    core: &'a ParsedJp2Core<'_>,
+    region: Option<RegionSpatial>,
+    reduce_levels: u8,
     canvas_x0: u32,
     canvas_y0: u32,
-    data: &mut [u8],
-    stride: usize,
-    cancel: Option<&(dyn Fn() -> bool + Sync)>,
-    stats: &mut StatsSink<'_>,
-) -> Result<()> {
+) -> Result<Vec<ActivePackedTile<'a>>> {
+    let mut active = Vec::with_capacity(core.tile_parts_by_tile.len());
     for (tile_index, part_indices) in core.tile_parts_by_tile.iter().enumerate() {
-        if cancel.is_some_and(|f| f()) {
-            return Err(crate::Jp2LamError::Cancelled);
-        }
         let tile_index = u16::try_from(tile_index).map_err(|_| {
             crate::Jp2LamError::DecodeFailed("tile index exceeds Isot range".into())
         })?;
         let (x0, y0, width, height) = tile_rect(&core.codestream, tile_index)?;
-        let (reduced_x0, reduced_x1) =
-            reduced_axis_bounds(x0, x0 + width, parameters.reduce_levels);
-        let (reduced_y0, reduced_y1) =
-            reduced_axis_bounds(y0, y0 + height, parameters.reduce_levels);
+        let (reduced_x0, reduced_x1) = reduced_axis_bounds(x0, x0 + width, reduce_levels);
+        let (reduced_y0, reduced_y1) = reduced_axis_bounds(y0, y0 + height, reduce_levels);
         let outside_region = region.is_some_and(|region| {
             reduced_x0 >= region.x1
                 || region.x0 >= reduced_x1
@@ -1302,132 +1531,476 @@ fn decode_packed_direct_to_target(
         let clip_y0 = region.map_or(reduced_y0, |region| reduced_y0.max(region.y0));
         let clip_x1 = region.map_or(reduced_x1, |region| reduced_x1.min(region.x1));
         let clip_y1 = region.map_or(reduced_y1, |region| reduced_y1.min(region.y1));
-        let origin_x = (clip_x0 - canvas_x0) as usize;
-        let origin_y = (clip_y0 - canvas_y0) as usize;
-        let source_x = (clip_x0 - reduced_x0) as usize;
-        let source_y = (clip_y0 - reduced_y0) as usize;
         let write_width = (clip_x1 - clip_x0) as usize;
         let write_height = (clip_y1 - clip_y0) as usize;
-
-        let (header, packets) = decode_tile_packets_filtered(
-            core,
-            tile_index,
-            part_indices,
-            parameters.reduce_levels,
-            parameters.active_components,
-            region,
-            stats,
-            limits,
-            cancel,
-        )?;
-        let allow_split = reconstruct::use_common_even_dwt(&header);
-        let sequential_non_mct = parameters.active_components >= 2
-            && parameters.expected_space != ColorSpace::YCbCr
-            && !header.cod.use_mct
-            && header
-                .siz
-                .components
-                .iter()
-                .take(parameters.active_components)
-                .all(|c| c.precision == 8 && c.dx == 1 && c.dy == 1);
-
-        if sequential_non_mct {
-            let mut target = reconstruct::PackedWriteTarget {
-                data,
-                stride,
-                channels: parameters.channels,
-                origin_x,
-                origin_y,
-                source_x,
-                source_y,
-                width: write_width,
-                height: write_height,
-                layout: parameters.layout,
-            };
-            for c in 0..parameters.active_components {
-                let tier1_start = stats.start();
-                let mut one = t1::decode_tile_component_range_with_scratch(
-                    &header,
-                    &packets,
-                    c..c + 1,
-                    allow_split,
-                    stats,
-                    &mut scratch.tier1,
-                    &mut scratch.tier1_workers,
-                    scratch.workers,
-                    &scratch.pool,
-                    cancel,
-                )?;
-                record_tier1_time(stats, tier1_start);
-                let tile = one.remove(0);
-                let dst_channel = packed_channel_of_component(parameters.layout, c);
-                reconstruct::reconstruct_component_channel_u8_into(
-                    &header,
-                    tile,
-                    dst_channel,
-                    &mut target,
-                    scratch.workers,
-                    &scratch.pool,
-                    cancel,
-                    stats,
-                )?;
-            }
-            if matches!(parameters.layout, reconstruct::PackedLayout::Rgbx)
-                || (matches!(parameters.layout, reconstruct::PackedLayout::Bgra)
-                    && parameters.active_components == 3)
-            {
-                fill_opaque_alpha(&mut target);
-            }
-            stats.update(|s| {
-                s.output_pixels = s
-                    .output_pixels
-                    .saturating_add((write_width * write_height) as u64);
-            });
+        if write_width == 0 || write_height == 0 {
             continue;
         }
+        active.push(ActivePackedTile {
+            tile_index,
+            part_indices,
+            reduced_x0,
+            reduced_y0,
+            clip_x0,
+            clip_y0,
+            clip_x1,
+            clip_y1,
+            origin_x: (clip_x0 - canvas_x0) as usize,
+            origin_y: (clip_y0 - canvas_y0) as usize,
+            write_width,
+            write_height,
+        });
+    }
+    Ok(active)
+}
 
+#[allow(clippy::too_many_arguments)]
+fn decode_single_packed_tile(
+    core: &ParsedJp2Core<'_>,
+    palette: Option<&jp2_parse::Palette>,
+    region: Option<RegionSpatial>,
+    tile: &ActivePackedTile<'_>,
+    scratch: &mut DecodeScratch,
+    limits: &DecodeLimits,
+    parameters: &PackedDirectParameters,
+    data: &mut [u8],
+    stride: usize,
+    origin_x: usize,
+    origin_y: usize,
+    cancel: Option<&(dyn Fn() -> bool + Sync)>,
+    stats: &mut StatsSink<'_>,
+) -> Result<()> {
+    let (header, packets) = decode_tile_packets_filtered(
+        core,
+        tile.tile_index,
+        tile.part_indices,
+        parameters.reduce_levels,
+        parameters.active_components,
+        region,
+        &mut scratch.tier2,
+        stats,
+        limits,
+        cancel,
+    )?;
+    let use_windowed = can_use_windowed_region(&header, parameters.active_components, region);
+    let win_data = if use_windowed {
+        let margin = region_margin_for_header(&header);
+        Some(t2::region_dwt_windows(
+            &header,
+            tile.clip_x0,
+            tile.clip_y0,
+            tile.clip_x1,
+            tile.clip_y1,
+            margin,
+        )?)
+    } else {
+        None
+    };
+    let window_arg = win_data
+        .as_ref()
+        .map(|(levels, rects)| (tile.write_width, tile.write_height, levels.as_slice(), rects.as_slice()));
+    let (source_x, source_y) = if use_windowed {
+        (0usize, 0usize)
+    } else {
+        (
+            (tile.clip_x0 - tile.reduced_x0) as usize,
+            (tile.clip_y0 - tile.reduced_y0) as usize,
+        )
+    };
+    let allow_split = region.is_none() && reconstruct::use_common_even_dwt(&header);
+    let mut target = reconstruct::PackedWriteTarget {
+        data,
+        stride,
+        channels: parameters.channels,
+        origin_x,
+        origin_y,
+        source_x,
+        source_y,
+        width: tile.write_width,
+        height: tile.write_height,
+        layout: parameters.layout,
+    };
+
+    if let (true, Some(pal)) = (parameters.has_palette, palette) {
         let tier1_start = stats.start();
-        let components = t1::decode_tile_component_range_with_scratch(
+        let mut one = decode_range_maybe_windowed(
             &header,
             &packets,
-            0..parameters.active_components,
+            0..1,
             allow_split,
+            window_arg,
+            scratch,
             stats,
-            &mut scratch.tier1,
-            &mut scratch.tier1_workers,
-            scratch.workers,
-            &scratch.pool,
             cancel,
         )?;
         record_tier1_time(stats, tier1_start);
         let stitch_start = stats.start();
-        reconstruct::reconstruct_packed_u8_into(
+        reconstruct::reconstruct_palette_packed_u8_into(
+            &header,
+            one.remove(0),
+            pal,
+            parameters.channels,
+            parameters.layout,
+            target,
+            scratch.workers,
+            &scratch.pool,
+            cancel,
+            reconstruct::SynthScratches {
+                s97: &mut scratch.synth97_workers,
+                s53: &mut scratch.synth53_workers,
+            },
+            stats,
+        )?;
+        stats.finish(stitch_start, |stats, elapsed| {
+            stats.tile_stitch_ns = stats.tile_stitch_ns.saturating_add(elapsed);
+        });
+        return Ok(());
+    }
+
+    let sequential_non_mct = parameters.active_components >= 2
+        && parameters.expected_space != ColorSpace::YCbCr
+        && !header.cod.use_mct
+        && header
+            .siz
+            .components
+            .iter()
+            .take(parameters.active_components)
+            .all(|c| (1..=31).contains(&c.precision) && c.dx == 1 && c.dy == 1);
+
+    if sequential_non_mct {
+        for c in 0..parameters.active_components {
+            let tier1_start = stats.start();
+            let mut one = decode_range_maybe_windowed(
+                &header,
+                &packets,
+                c..c + 1,
+                allow_split,
+                window_arg,
+                scratch,
+                stats,
+                cancel,
+            )?;
+            record_tier1_time(stats, tier1_start);
+            let tile_coeff = one.remove(0);
+            let dst_channel = packed_channel_of_component(parameters.layout, c);
+            reconstruct::reconstruct_component_channel_u8_into(
+                &header,
+                tile_coeff,
+                dst_channel,
+                &mut target,
+                scratch.workers,
+                &scratch.pool,
+                cancel,
+                reconstruct::SynthScratches {
+                    s97: &mut scratch.synth97_workers,
+                    s53: &mut scratch.synth53_workers,
+                },
+                stats,
+            )?;
+        }
+        if matches!(parameters.layout, reconstruct::PackedLayout::Rgbx)
+            || (matches!(parameters.layout, reconstruct::PackedLayout::Bgra)
+                && parameters.active_components == 3)
+        {
+            fill_opaque_alpha(&mut target);
+        }
+        stats.update(|s| {
+            s.output_pixels = s
+                .output_pixels
+                .saturating_add((tile.write_width * tile.write_height) as u64);
+        });
+        return Ok(());
+    }
+
+    let alpha_first_mct = parameters.active_components == 4
+        && header.cod.use_mct
+        && parameters.expected_space != ColorSpace::YCbCr
+        && !matches!(parameters.layout, reconstruct::PackedLayout::Rgbx);
+    if alpha_first_mct {
+        let tier1_start = stats.start();
+        let mut alpha_tiles = decode_range_maybe_windowed(
+            &header,
+            &packets,
+            3..4,
+            allow_split,
+            window_arg,
+            scratch,
+            stats,
+            cancel,
+        )?;
+        record_tier1_time(stats, tier1_start);
+        let aux_u8 = reconstruct::reconstruct_aux_component_u8(
+            &header,
+            alpha_tiles.remove(0),
+            &scratch.pool,
+            stats,
+        )?;
+        let tier1_start2 = stats.start();
+        let components = decode_range_maybe_windowed(
+            &header,
+            &packets,
+            0..3,
+            allow_split,
+            window_arg,
+            scratch,
+            stats,
+            cancel,
+        )?;
+        record_tier1_time(stats, tier1_start2);
+        let stitch_start = stats.start();
+        reconstruct::reconstruct_packed_u8_with_scratches_into(
             &header,
             parameters.expected_space,
             parameters.channels,
             parameters.colour_channels,
             parameters.layout,
             components,
-            reconstruct::PackedWriteTarget {
-                data,
-                stride,
-                channels: parameters.channels,
-                origin_x,
-                origin_y,
-                source_x,
-                source_y,
-                width: write_width,
-                height: write_height,
-                layout: parameters.layout,
-            },
+            Some(&aux_u8),
+            target,
             scratch.workers,
             &scratch.pool,
             cancel,
+            reconstruct::SynthScratches {
+                s97: &mut scratch.synth97_workers,
+                s53: &mut scratch.synth53_workers,
+            },
             stats,
         )?;
         stats.finish(stitch_start, |stats, elapsed| {
             stats.tile_stitch_ns = stats.tile_stitch_ns.saturating_add(elapsed);
         });
+        return Ok(());
+    }
+
+    let tier1_start = stats.start();
+    let components = decode_range_maybe_windowed(
+        &header,
+        &packets,
+        0..parameters.active_components,
+        allow_split,
+        window_arg,
+        scratch,
+        stats,
+        cancel,
+    )?;
+    record_tier1_time(stats, tier1_start);
+    let stitch_start = stats.start();
+    reconstruct::reconstruct_packed_u8_with_scratches_into(
+        &header,
+        parameters.expected_space,
+        parameters.channels,
+        parameters.colour_channels,
+        parameters.layout,
+        components,
+        None,
+        target,
+        scratch.workers,
+        &scratch.pool,
+        cancel,
+        reconstruct::SynthScratches {
+            s97: &mut scratch.synth97_workers,
+            s53: &mut scratch.synth53_workers,
+        },
+        stats,
+    )?;
+    stats.finish(stitch_start, |stats, elapsed| {
+        stats.tile_stitch_ns = stats.tile_stitch_ns.saturating_add(elapsed);
+    });
+    Ok(())
+}
+
+fn blit_tile_to_target(
+    src: &[u8],
+    tile: &ActivePackedTile<'_>,
+    channels: usize,
+    dst: &mut [u8],
+    stride: usize,
+) {
+    let row_bytes = tile.write_width * channels;
+    for r in 0..tile.write_height {
+        let src_off = r * row_bytes;
+        let dst_off = (tile.origin_y + r) * stride + tile.origin_x * channels;
+        dst[dst_off..dst_off + row_bytes].copy_from_slice(&src[src_off..src_off + row_bytes]);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_parallel_tile_worker(
+    core: &ParsedJp2Core<'_>,
+    palette: Option<&jp2_parse::Palette>,
+    region: Option<RegionSpatial>,
+    active_tiles: &[ActivePackedTile<'_>],
+    pool: &Arc<Jp2BufferPool>,
+    inner_workers: usize,
+    limits: &DecodeLimits,
+    parameters: &PackedDirectParameters,
+    stride: usize,
+    cancel: Option<&(dyn Fn() -> bool + Sync)>,
+    cursor: &CacheAlignedDecode<std::sync::atomic::AtomicUsize>,
+    cancelled: &CacheAlignedDecode<std::sync::atomic::AtomicBool>,
+    first_err: &std::sync::Mutex<Option<crate::Jp2LamError>>,
+    target_lock: &std::sync::Mutex<&mut [u8]>,
+) {
+    use std::sync::atomic::Ordering;
+
+    let mut local_scratch = DecodeScratch::with_pool(Arc::clone(pool));
+    local_scratch.workers = inner_workers;
+    let mut tile_buf: Vec<u8> = Vec::new();
+    loop {
+        if cancelled.0.load(Ordering::Relaxed) {
+            return;
+        }
+        let idx = cursor.0.fetch_add(1, Ordering::Relaxed);
+        if idx >= active_tiles.len() {
+            return;
+        }
+        if cancel.is_some_and(|f| f()) {
+            cancelled.0.store(true, Ordering::Relaxed);
+            return;
+        }
+        let tile = &active_tiles[idx];
+        let tile_stride = tile.write_width * parameters.channels;
+        let need = tile_stride * tile.write_height;
+        tile_buf.resize(need, 0);
+        let mut local_stats = StatsSink::disabled();
+        let res = decode_single_packed_tile(
+            core,
+            palette,
+            region,
+            tile,
+            &mut local_scratch,
+            limits,
+            parameters,
+            &mut tile_buf[..need],
+            tile_stride,
+            0,
+            0,
+            cancel,
+            &mut local_stats,
+        );
+        if let Err(err) = res {
+            cancelled.0.store(true, Ordering::Relaxed);
+            if let Ok(mut guard) = first_err.lock() {
+                guard.get_or_insert(err);
+            }
+            return;
+        }
+        if let Ok(mut dst) = target_lock.lock() {
+            blit_tile_to_target(&tile_buf[..need], tile, parameters.channels, *dst, stride);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_packed_tiles_parallel(
+    core: &ParsedJp2Core<'_>,
+    palette: Option<&jp2_parse::Palette>,
+    region: Option<RegionSpatial>,
+    active_tiles: &[ActivePackedTile<'_>],
+    scratch: &DecodeScratch,
+    limits: &DecodeLimits,
+    parameters: &PackedDirectParameters,
+    data: &mut [u8],
+    stride: usize,
+    cancel: Option<&(dyn Fn() -> bool + Sync)>,
+) -> Result<()> {
+    use rayon::prelude::*;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let task_count = scratch.workers.min(active_tiles.len());
+    let inner_workers = (scratch.workers / active_tiles.len()).max(1);
+    let cursor = CacheAlignedDecode(AtomicUsize::new(0));
+    let cancelled = CacheAlignedDecode(AtomicBool::new(false));
+    let first_err: Mutex<Option<crate::Jp2LamError>> = Mutex::new(None);
+    let target_lock: Mutex<&mut [u8]> = Mutex::new(data);
+
+    (0..task_count).into_par_iter().for_each(|_| {
+        run_parallel_tile_worker(
+            core,
+            palette,
+            region,
+            active_tiles,
+            &scratch.pool,
+            inner_workers,
+            limits,
+            parameters,
+            stride,
+            cancel,
+            &cursor,
+            &cancelled,
+            &first_err,
+            &target_lock,
+        );
+    });
+
+    if let Ok(mut guard) = first_err.lock() {
+        if let Some(err) = guard.take() {
+            return Err(err);
+        }
+    }
+    if cancelled.0.load(Ordering::Relaxed) {
+        return Err(crate::Jp2LamError::Cancelled);
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_packed_direct_to_target(
+    core: &ParsedJp2Core<'_>,
+    ignore_container_palette: bool,
+    region: Option<RegionSpatial>,
+    scratch: &mut DecodeScratch,
+    limits: &DecodeLimits,
+    parameters: &PackedDirectParameters,
+    canvas_x0: u32,
+    canvas_y0: u32,
+    data: &mut [u8],
+    stride: usize,
+    cancel: Option<&(dyn Fn() -> bool + Sync)>,
+    stats: &mut StatsSink<'_>,
+) -> Result<()> {
+    let (palette, _) = effective_header_palette(&core.header, ignore_container_palette);
+    let active_tiles = collect_active_packed_tiles(
+        core,
+        region,
+        parameters.reduce_levels,
+        canvas_x0,
+        canvas_y0,
+    )?;
+    if active_tiles.len() >= 2 && scratch.workers > 1 && !stats.is_enabled() {
+        return decode_packed_tiles_parallel(
+            core,
+            palette,
+            region,
+            &active_tiles,
+            scratch,
+            limits,
+            parameters,
+            data,
+            stride,
+            cancel,
+        );
+    }
+    for tile in &active_tiles {
+        if cancel.is_some_and(|f| f()) {
+            return Err(crate::Jp2LamError::Cancelled);
+        }
+        decode_single_packed_tile(
+            core,
+            palette,
+            region,
+            tile,
+            scratch,
+            limits,
+            parameters,
+            data,
+            stride,
+            tile.origin_x,
+            tile.origin_y,
+            cancel,
+            stats,
+        )?;
     }
 
     Ok(())
@@ -1638,11 +2211,22 @@ fn decode_jp2_impl(
     limits: &DecodeLimits,
 ) -> Result<Image> {
     let core = parse_jp2_core(bytes, stats, ignore_container_palette, true, limits)?;
-    decode_jp2_core_impl(&core, resolution, region, stats, scratch, limits, None)
+    decode_jp2_core_impl(
+        &core,
+        ignore_container_palette,
+        resolution,
+        region,
+        stats,
+        scratch,
+        limits,
+        None,
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn decode_jp2_core_impl(
     core: &ParsedJp2Core<'_>,
+    ignore_container_palette: bool,
     resolution: DecodeResolution,
     region: Option<RegionSpatial>,
     stats: &mut StatsSink<'_>,
@@ -1651,15 +2235,17 @@ fn decode_jp2_core_impl(
     cancel: Option<&(dyn Fn() -> bool + Sync)>,
 ) -> Result<Image> {
     let reduce_levels = select_reduce_levels(&core.codestream, resolution)?;
-    let reconstruct_space = if core.header.palette.is_some() {
+    let (effective_palette, effective_colorspace) =
+        effective_header_palette(&core.header, ignore_container_palette);
+    let reconstruct_space = if effective_palette.is_some() {
         ColorSpace::Gray
     } else {
-        core.header.colorspace
+        effective_colorspace
     };
     let tile_parts = &core.tile_parts_by_tile;
 
     if tile_parts.len() == 1 {
-        let mut image = decode_tile(
+        let (mut image, already_cropped) = decode_tile(
             core,
             reconstruct_space,
             0,
@@ -1672,21 +2258,23 @@ fn decode_jp2_core_impl(
             cancel,
         )?;
         if let Some(region) = region {
-            let (x0, y0, width, height) = tile_rect(&core.codestream, 0)?;
-            let (reduced_x0, reduced_x1) = reduced_axis_bounds(x0, x0 + width, reduce_levels);
-            let (reduced_y0, reduced_y1) = reduced_axis_bounds(y0, y0 + height, reduce_levels);
-            image = crop_image(
-                &image,
-                CropRect {
-                    x0: region.x0.saturating_sub(reduced_x0),
-                    y0: region.y0.saturating_sub(reduced_y0),
-                    x1: region.x1.min(reduced_x1).saturating_sub(reduced_x0),
-                    y1: region.y1.min(reduced_y1).saturating_sub(reduced_y0),
-                },
-            )?;
+            if !already_cropped {
+                let (x0, y0, width, height) = tile_rect(&core.codestream, 0)?;
+                let (reduced_x0, reduced_x1) = reduced_axis_bounds(x0, x0 + width, reduce_levels);
+                let (reduced_y0, reduced_y1) = reduced_axis_bounds(y0, y0 + height, reduce_levels);
+                image = crop_image(
+                    &image,
+                    CropRect {
+                        x0: region.x0.saturating_sub(reduced_x0),
+                        y0: region.y0.saturating_sub(reduced_y0),
+                        x1: region.x1.min(reduced_x1).saturating_sub(reduced_x0),
+                        y1: region.y1.min(reduced_y1).saturating_sub(reduced_y0),
+                    },
+                )?;
+            }
         }
-        if let Some(palette) = &core.header.palette {
-            image = expand_palette(image, palette, core.header.colorspace)?;
+        if let Some(palette) = effective_palette {
+            image = expand_palette(image, palette, effective_colorspace)?;
         }
         return Ok(image);
     }
@@ -1721,7 +2309,7 @@ fn decode_jp2_core_impl(
                 continue;
             }
         }
-        let tile_image = decode_tile(
+        let (tile_image, already_cropped) = decode_tile(
             core,
             reconstruct_space,
             tile_index,
@@ -1738,13 +2326,18 @@ fn decode_jp2_core_impl(
         let clip_y0 = region.map_or(reduced_y0, |region| reduced_y0.max(region.y0));
         let clip_x1 = region.map_or(reduced_x1, |region| reduced_x1.min(region.x1));
         let clip_y1 = region.map_or(reduced_y1, |region| reduced_y1.min(region.y1));
+        let (src_x, src_y) = if already_cropped {
+            (0, 0)
+        } else {
+            (clip_x0 - reduced_x0, clip_y0 - reduced_y0)
+        };
         stitch_tile_clipped(
             &mut image,
             &tile_image,
             clip_x0 - canvas_x0,
             clip_y0 - canvas_y0,
-            clip_x0 - reduced_x0,
-            clip_y0 - reduced_y0,
+            src_x,
+            src_y,
             clip_x1 - clip_x0,
             clip_y1 - clip_y0,
         )?;
@@ -1753,8 +2346,8 @@ fn decode_jp2_core_impl(
         });
     }
 
-    if let Some(palette) = &core.header.palette {
-        image = expand_palette(image, palette, core.header.colorspace)?;
+    if let Some(palette) = effective_palette {
+        image = expand_palette(image, palette, effective_colorspace)?;
     }
 
     Ok(image)
@@ -1772,8 +2365,8 @@ fn decode_tile(
     scratch: &mut DecodeScratch,
     limits: &DecodeLimits,
     cancel: Option<&(dyn Fn() -> bool + Sync)>,
-) -> Result<Image> {
-    let (reconstruction_header, components) = decode_tile_components(
+) -> Result<(Image, bool)> {
+    let (reconstruction_header, components, already_cropped) = decode_tile_components(
         core,
         tile_index,
         part_indices,
@@ -1784,13 +2377,76 @@ fn decode_tile(
         limits,
         cancel,
     )?;
-    reconstruct::reconstruct_image_profiled_with_pool(
-        &reconstruction_header,
+    let needs_independent = colorspace == ColorSpace::Rgb
+        || (colorspace == ColorSpace::Cmyk && components.len() > 4)
+        || components.len() > 4;
+    let image = if needs_independent {
+        reconstruct_independent_components_with_pool(
+            &reconstruction_header,
+            colorspace,
+            components,
+            &scratch.pool,
+            stats,
+        )?
+    } else {
+        reconstruct::reconstruct_image_profiled_with_pool(
+            &reconstruction_header,
+            colorspace,
+            components,
+            &scratch.pool,
+            stats,
+        )?
+    };
+    Ok((image, already_cropped))
+}
+
+fn reconstruct_independent_components_with_pool(
+    header: &CodestreamHeader,
+    colorspace: ColorSpace,
+    mut components: Vec<t1::DecodedTileCoefficients>,
+    pool: &Jp2BufferPool,
+    stats: &mut StatsSink<'_>,
+) -> Result<Image> {
+    components.sort_by_key(|tile| tile.component);
+    let mut width = header.siz.width;
+    let mut height = header.siz.height;
+    let mut out_components = Vec::with_capacity(components.len());
+    for (idx, mut tile) in components.into_iter().enumerate() {
+        let comp_siz = header.siz.components.get(idx).cloned().ok_or_else(|| {
+            crate::Jp2LamError::DecodeFailed(format!(
+                "missing SIZ entry for decoded component {idx}"
+            ))
+        })?;
+        let mut comp_header = header.clone();
+        comp_header.siz.components = vec![comp_siz];
+        comp_header.cod.use_mct = false;
+        comp_header.cod.transform = header.transform_for(idx);
+        comp_header.qcd = header.quant_for(idx).clone();
+        comp_header.qcc.clear();
+        comp_header.coc.clear();
+        tile.component = 0;
+        let single = reconstruct::reconstruct_image_profiled_with_pool(
+            &comp_header,
+            ColorSpace::Gray,
+            vec![tile],
+            pool,
+            stats,
+        )?;
+        width = single.width;
+        height = single.height;
+        let plane = single.components.into_iter().next().ok_or_else(|| {
+            crate::Jp2LamError::DecodeFailed(format!(
+                "single-component reconstruction yielded no plane for component {idx}"
+            ))
+        })?;
+        out_components.push(plane);
+    }
+    Ok(Image {
+        width,
+        height,
         colorspace,
-        components,
-        &scratch.pool,
-        stats,
-    )
+        components: out_components,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1801,6 +2457,7 @@ fn decode_tile_packets_filtered<'a>(
     reduce_levels: u8,
     active_components: usize,
     region: Option<RegionSpatial>,
+    t2_scratch: &mut t2::Tier2Scratch,
     stats: &mut StatsSink<'_>,
     limits: &DecodeLimits,
     cancel: Option<&(dyn Fn() -> bool + Sync)>,
@@ -1822,14 +2479,41 @@ fn decode_tile_packets_filtered<'a>(
                 full_tile_header.cod.decomposition_levels
             ))
         })?;
+    let reconstruction_header = reduced_tile_header(&full_tile_header, reduce_levels);
+    let roi_windows = if let Some(region) = region {
+        if reconstruction_header
+            .siz
+            .components
+            .iter()
+            .any(|component| component.dx != 1 || component.dy != 1)
+        {
+            return Err(crate::Jp2LamError::InvalidInput(
+                "region decode of chroma-subsampled components is not supported".into(),
+            ));
+        }
+        Some(t2::region_band_windows(
+            &reconstruction_header,
+            region.x0,
+            region.y0,
+            region.x1,
+            region.y1,
+            region_margin_for_header(&reconstruction_header),
+        )?)
+    } else {
+        None
+    };
     let setup_start = stats.start();
-    let mut packet_decoder = t2::TilePacketDecoder::new_with_limits(
+    let mut packet_decoder = t2::TilePacketDecoder::new_with_scratch(
         &full_tile_header,
         stats.is_enabled(),
         highest_resolution,
         limits,
+        t2_scratch,
     )?;
     packet_decoder.set_active_components(active_components);
+    if let Some(windows) = roi_windows.as_deref() {
+        packet_decoder.set_roi_windows(windows);
+    }
     stats.finish(setup_start, |stats, elapsed| {
         stats.tier2_setup_ns = stats.tier2_setup_ns.saturating_add(elapsed);
     });
@@ -1838,7 +2522,7 @@ fn decode_tile_packets_filtered<'a>(
         let packet_start = stats.start();
         let merge_before = packet_decoder.merge_ns();
         packet_decoder
-            .push_tile_part_cancellable(part.payload, cancel)
+            .push_tile_part_with_plt_cancellable(part.payload, &part.header_segments, cancel)
             .map_err(|err| {
                 if err.is_cancelled() {
                     err
@@ -1859,33 +2543,14 @@ fn decode_tile_packets_filtered<'a>(
         });
     }
     let concat_start = stats.start();
-    let mut packets = packet_decoder.finish()?;
+    let mut packets = packet_decoder.finish_into(t2_scratch)?;
     stats.finish(concat_start, |stats, elapsed| {
         stats.tier2_concat_ns = stats.tier2_concat_ns.saturating_add(elapsed);
     });
-    let reconstruction_header = reduced_tile_header(&full_tile_header, reduce_levels);
-    if let Some(region) = region {
-        if reconstruction_header
-            .siz
-            .components
-            .iter()
-            .any(|component| component.dx != 1 || component.dy != 1)
-        {
-            return Err(crate::Jp2LamError::InvalidInput(
-                "region decode of chroma-subsampled components is not supported".into(),
-            ));
-        }
-        let windows = t2::region_band_windows(
-            &reconstruction_header,
-            region.x0,
-            region.y0,
-            region.x1,
-            region.y1,
-            region_margin(reconstruction_header.cod.transform),
-        )?;
+    if let Some(windows) = roi_windows.as_ref() {
         packets
             .codeblocks
-            .retain(|block| code_block_intersects_region(&windows, block));
+            .retain(|block| code_block_intersects_region(windows, block));
     }
     stats.update(|stats| record_packet_stats(stats, &packets));
     Ok((reconstruction_header, packets))
@@ -1941,7 +2606,7 @@ fn decode_tile_components(
     scratch: &mut DecodeScratch,
     limits: &DecodeLimits,
     cancel: Option<&(dyn Fn() -> bool + Sync)>,
-) -> Result<(CodestreamHeader, Vec<t1::DecodedTileCoefficients>)> {
+) -> Result<(CodestreamHeader, Vec<t1::DecodedTileCoefficients>, bool)> {
     let all_components = core.codestream.siz.components.len();
     let (reconstruction_header, packets) = decode_tile_packets_filtered(
         core,
@@ -1950,28 +2615,66 @@ fn decode_tile_components(
         reduce_levels,
         all_components,
         region,
+        &mut scratch.tier2,
         stats,
         limits,
         cancel,
     )?;
-    let allow_split = reconstruct::use_common_even_dwt(&reconstruction_header);
+    let use_windowed = can_use_windowed_region(&reconstruction_header, all_components, region);
+    let allow_split = region.is_none() && reconstruct::use_common_even_dwt(&reconstruction_header);
     let tier1_start = stats.start();
-    let components = t1::decode_tile_component_range_with_scratch(
-        &reconstruction_header,
-        &packets,
-        0..all_components,
-        allow_split,
-        stats,
-        &mut scratch.tier1,
-        &mut scratch.tier1_workers,
-        scratch.workers,
-        &scratch.pool,
-        cancel,
-    )?;
+    let components = if let (true, Some(reg)) = (use_windowed, region) {
+        let (x0, y0, width, height) = tile_rect(&core.codestream, tile_index)?;
+        let (reduced_x0, reduced_x1) = reduced_axis_bounds(x0, x0 + width, reduce_levels);
+        let (reduced_y0, reduced_y1) = reduced_axis_bounds(y0, y0 + height, reduce_levels);
+        let clip_x0 = reduced_x0.max(reg.x0);
+        let clip_y0 = reduced_y0.max(reg.y0);
+        let clip_x1 = reduced_x1.min(reg.x1);
+        let clip_y1 = reduced_y1.min(reg.y1);
+        let rw = (clip_x1 - clip_x0) as usize;
+        let rh = (clip_y1 - clip_y0) as usize;
+        let margin = region_margin_for_header(&reconstruction_header);
+        let (win_levels, band_rects) = t2::region_dwt_windows(
+            &reconstruction_header,
+            clip_x0,
+            clip_y0,
+            clip_x1,
+            clip_y1,
+            margin,
+        )?;
+        t1::decode_tile_component_range_windowed_with_scratch(
+            &reconstruction_header,
+            &packets,
+            0..all_components,
+            rw,
+            rh,
+            &win_levels,
+            &band_rects,
+            stats,
+            &mut scratch.tier1,
+            &mut scratch.tier1_workers,
+            scratch.workers,
+            &scratch.pool,
+            cancel,
+        )?
+    } else {
+        t1::decode_tile_component_range_with_scratch(
+            &reconstruction_header,
+            &packets,
+            0..all_components,
+            allow_split,
+            stats,
+            &mut scratch.tier1,
+            &mut scratch.tier1_workers,
+            scratch.workers,
+            &scratch.pool,
+            cancel,
+        )?
+    };
     stats.finish(tier1_start, |stats, elapsed| {
         stats.tier1_total_ns = stats.tier1_total_ns.saturating_add(elapsed);
     });
-    Ok((reconstruction_header, components))
+    Ok((reconstruction_header, components, use_windowed))
 }
 
 #[derive(Debug, Clone)]
@@ -1980,24 +2683,15 @@ struct ParsedJp2Core<'a> {
     codestream: CodestreamHeader,
     parts: codestream::CodestreamView<'a>,
     tile_parts_by_tile: Vec<Vec<usize>>,
+    tlm_entries: Vec<crate::j2k::decode_markers::TlmEntry>,
+    raw_icc: Option<&'a [u8]>,
 }
 
-fn prepared_core_view<'a>(
-    base: &ParsedJp2Core<'a>,
+fn validate_prepared_scope(
+    base: &ParsedJp2Core<'_>,
     ignore_container_palette: bool,
-) -> Result<ParsedJp2Core<'a>> {
-    let mut header = base.header.clone();
-    if ignore_container_palette && header.palette.is_some() {
-        header.palette = None;
-        header.colorspace = ColorSpace::Gray;
-    }
-    validate_jp2_decode_scope(&header, &base.codestream)?;
-    Ok(ParsedJp2Core {
-        header,
-        codestream: base.codestream.clone(),
-        parts: base.parts.clone(),
-        tile_parts_by_tile: base.tile_parts_by_tile.clone(),
-    })
+) -> Result<()> {
+    validate_jp2_decode_scope_effective(&base.header, &base.codestream, ignore_container_palette)
 }
 
 /// The SOC (start of codestream) marker. A `/JPXDecode` stream may be a bare
@@ -2034,8 +2728,8 @@ fn parse_jp2_core_with_options<'a>(
     limits: &DecodeLimits,
 ) -> Result<ParsedJp2Core<'a>> {
     validate_input_bytes(bytes.len(), limits)?;
-    let (header, codestream_bytes) = if bytes.starts_with(&MARKER_SOC) {
-        (None, bytes)
+    let (header, codestream_bytes, raw_icc) = if bytes.starts_with(&MARKER_SOC) {
+        (None, bytes, None)
     } else {
         let start = stats.start();
         let parsed = jp2_parse::parse_jp2_with_options(
@@ -2048,7 +2742,7 @@ fn parse_jp2_core_with_options<'a>(
         stats.finish(start, |stats, elapsed| {
             stats.container_parse_ns = stats.container_parse_ns.saturating_add(elapsed);
         });
-        (Some(parsed.header), parsed.codestream)
+        (Some(parsed.header), parsed.codestream, parsed.raw_icc)
     };
     // Dropping the palette here rather than at each expansion site keeps the
     // rest of the decoder on one path: a palettized codestream carries exactly
@@ -2117,6 +2811,8 @@ fn parse_jp2_core_with_options<'a>(
     });
     let tile_plan_start = stats.start();
     let tile_parts_by_tile = tile_part_indices_by_tile(&parts, &codestream)?;
+    let tlm_entries =
+        crate::j2k::decode_markers::parse_tlm_segments(parts.main_header_segments.iter().copied());
     stats.finish(tile_plan_start, |stats, elapsed| {
         stats.tile_plan_ns = stats.tile_plan_ns.saturating_add(elapsed);
     });
@@ -2125,6 +2821,8 @@ fn parse_jp2_core_with_options<'a>(
         codestream,
         parts,
         tile_parts_by_tile,
+        tlm_entries,
+        raw_icc,
     })
 }
 
@@ -2209,10 +2907,31 @@ fn synthesize_header_from_codestream(
 ) -> Result<jp2_parse::Jp2Header> {
     let siz = &codestream.siz;
     let ncomp = siz.components.len();
-    let (colorspace, color_encoding) = match ncomp {
-        1 => (ColorSpace::Gray, ColorEncoding::Gray),
-        3 => (ColorSpace::Srgb, ColorEncoding::Srgb),
-        4 => (ColorSpace::Cmyk, ColorEncoding::Cmyk),
+    let (colorspace, extended_colorspace, color_encoding, extended_color_encoding) = match ncomp {
+        1 => (
+            ColorSpace::Gray,
+            ExtendedColorSpace::Gray,
+            ColorEncoding::Gray,
+            ExtendedColorEncoding::Gray,
+        ),
+        3 => (
+            ColorSpace::Srgb,
+            ExtendedColorSpace::Srgb,
+            ColorEncoding::Srgb,
+            ExtendedColorEncoding::Srgb,
+        ),
+        4 => (
+            ColorSpace::Cmyk,
+            ExtendedColorSpace::Cmyk,
+            ColorEncoding::Cmyk,
+            ExtendedColorEncoding::Cmyk,
+        ),
+        n if (5..=usize::from(MAX_CODESTREAM_COMPONENTS)).contains(&n) => (
+            ColorSpace::Rgb,
+            ExtendedColorSpace::DeviceN(n as u16),
+            ColorEncoding::Srgb,
+            ExtendedColorEncoding::DeviceN { channels: n as u16 },
+        ),
         n => {
             return Err(crate::Jp2LamError::UnsupportedFeature(format!(
                 "raw codestream with {n} components has no default color space"
@@ -2236,6 +2955,9 @@ fn synthesize_header_from_codestream(
             .collect(),
         colorspace,
         color_encoding,
+        extended_colorspace,
+        extended_color_encoding,
+        channel_roles: Vec::new(),
         has_ipr_metadata: false,
         palette: None,
         alpha: None,
@@ -2735,6 +3457,14 @@ fn validate_jp2_decode_scope(
     header: &jp2_parse::Jp2Header,
     codestream: &CodestreamHeader,
 ) -> Result<()> {
+    validate_jp2_decode_scope_effective(header, codestream, false)
+}
+
+fn validate_jp2_decode_scope_effective(
+    header: &jp2_parse::Jp2Header,
+    codestream: &CodestreamHeader,
+    ignore_container_palette: bool,
+) -> Result<()> {
     if header.width != codestream.siz.width || header.height != codestream.siz.height {
         return Err(crate::Jp2LamError::DecodeFailed(format!(
             "JP2 ihdr dimensions {}x{} do not match SIZ dimensions {}x{}",
@@ -2768,17 +3498,19 @@ fn validate_jp2_decode_scope(
             "JP2 ihdr/bpcc component depths do not match SIZ components".into(),
         ));
     }
+    let (effective_palette, effective_colorspace) =
+        effective_header_palette(header, ignore_container_palette);
     // A palettized image carries exactly one index component in the codestream;
     // the palette expands it to the container colorspace's channel count. The
     // remaining checks apply to that post-expansion channel count.
-    if let Some(palette) = &header.palette {
+    if let Some(palette) = effective_palette {
         if codestream.siz.components.len() != 1 {
             return Err(crate::Jp2LamError::DecodeFailed(format!(
                 "palettized JP2 must have one index component, found {}",
                 codestream.siz.components.len()
             )));
         }
-        let expected = match header.colorspace {
+        let expected = match effective_colorspace {
             ColorSpace::Gray => 1,
             ColorSpace::Srgb => 3,
             ColorSpace::Cmyk => 4,
@@ -2792,12 +3524,12 @@ fn validate_jp2_decode_scope(
             return Err(crate::Jp2LamError::DecodeFailed(format!(
                 "palette produces {} channels but {:?} expects {expected}",
                 palette.channel_count(),
-                header.colorspace
+                effective_colorspace
             )));
         }
         return Ok(());
     }
-    if header.colorspace == ColorSpace::Gray && header.component_count != 1 {
+    if effective_colorspace == ColorSpace::Gray && header.component_count != 1 {
         // Grayscale + one auxiliary plane on component 1 is accepted: with a
         // `cdef` opacity marker it is a Gray+alpha image whose alpha the PDF
         // layer applies as an in-data soft mask (or drops when `/SMaskInData`
@@ -2811,7 +3543,7 @@ fn validate_jp2_decode_scope(
             )));
         }
     }
-    if header.colorspace == ColorSpace::Srgb && header.component_count != 3 {
+    if effective_colorspace == ColorSpace::Srgb && header.component_count != 3 {
         // sRGB + a single `cdef` opacity channel on component 3 is an RGBA image
         // whose alpha the PDF layer applies as an in-data soft mask; accept it.
         // Any other sRGB + N is still unsupported.
@@ -2824,13 +3556,21 @@ fn validate_jp2_decode_scope(
             )));
         }
     }
-    if header.colorspace == ColorSpace::Cmyk && header.component_count != 4 {
-        return Err(crate::Jp2LamError::UnsupportedFeature(format!(
-            "unsupported JP2 component count: CMYK requires four components, found {} components",
-            header.component_count
-        )));
+    if effective_colorspace == ColorSpace::Cmyk {
+        let is_cmyk_alpha =
+            header.component_count == 5 && header.alpha.is_some_and(|alpha| alpha.component == 4);
+        if header.component_count != 4 && !is_cmyk_alpha {
+            return Err(crate::Jp2LamError::UnsupportedFeature(format!(
+                "unsupported JP2 component count: CMYK requires four components (or five with trailing alpha), found {} components",
+                header.component_count
+            )));
+        }
+        return Ok(());
     }
-    if header.colorspace == ColorSpace::YCbCr {
+    if effective_colorspace == ColorSpace::Rgb {
+        return validate_extended_rgb_decode_scope(header, codestream);
+    }
+    if effective_colorspace == ColorSpace::YCbCr {
         // sYCC (EnumCS 18) carries three Y/Cb/Cr planes with no MCT; the decoder
         // applies the inverse sYCC→sRGB matrix. An MCT-decorrelated stream can't
         // simultaneously be sYCC, so a signalled MCT is contradictory.
@@ -2847,17 +3587,59 @@ fn validate_jp2_decode_scope(
             ));
         }
     }
-    if header.colorspace != ColorSpace::Gray
-        && header.colorspace != ColorSpace::Srgb
-        && header.colorspace != ColorSpace::Cmyk
-        && header.colorspace != ColorSpace::YCbCr
+    if effective_colorspace != ColorSpace::Gray
+        && effective_colorspace != ColorSpace::Srgb
+        && effective_colorspace != ColorSpace::Cmyk
+        && effective_colorspace != ColorSpace::YCbCr
     {
         return Err(crate::Jp2LamError::UnsupportedFeature(format!(
             "unsupported JP2 colorspace: decoder currently supports EnumCS=17 grayscale, EnumCS=16 sRGB, EnumCS=18 sYCC, and EnumCS=12 CMYK, found {:?}",
-            header.colorspace
+            effective_colorspace
         )));
     }
     Ok(())
+}
+
+fn validate_extended_rgb_decode_scope(
+    header: &jp2_parse::Jp2Header,
+    codestream: &CodestreamHeader,
+) -> Result<()> {
+    if codestream.cod.use_mct {
+        return Err(crate::Jp2LamError::UnsupportedFeature(
+            "unsupported JP2 feature: extended multi-component/Lab space with MCT".into(),
+        ));
+    }
+    match header.extended_colorspace {
+        ExtendedColorSpace::CieLab => {
+            let is_lab_alpha = header.component_count == 4
+                && header.alpha.is_some_and(|alpha| alpha.component == 3);
+            if header.component_count != 3 && !is_lab_alpha {
+                return Err(crate::Jp2LamError::UnsupportedFeature(format!(
+                    "unsupported JP2 component count: CIELab requires three components (or four with trailing alpha), found {} components",
+                    header.component_count
+                )));
+            }
+            Ok(())
+        }
+        ExtendedColorSpace::DeviceN(n) => {
+            let valid_count = header.component_count == n
+                || (header.component_count == n.saturating_add(1)
+                    && header
+                        .alpha
+                        .is_some_and(|alpha| alpha.component == usize::from(n)));
+            if !valid_count || !(1..=MAX_CODESTREAM_COMPONENTS as u16).contains(&header.component_count) {
+                return Err(crate::Jp2LamError::UnsupportedFeature(format!(
+                    "unsupported JP2 DeviceN component count {}",
+                    header.component_count
+                )));
+            }
+            Ok(())
+        }
+        _ => Err(crate::Jp2LamError::UnsupportedFeature(format!(
+            "unsupported JP2 colorspace {:?}",
+            header.colorspace
+        ))),
+    }
 }
 
 /// Incrementally spool a JP2/J2K stream to an anonymous file and decode it
@@ -2925,6 +3707,1517 @@ pub fn decode_from_reader_request<R: Read>(
         .map_err(|err| crate::Jp2LamError::Io(format!("failed to map JP2 spill file: {err}")))?;
     decode_jp2_request(&mapped, request)
 }
+
+mod strip {
+    use super::*;
+
+    struct StripCtx<'h, 'p> {
+        header: &'h CodestreamHeader,
+        packets: &'h t2::DecodedTilePackets<'p>,
+        pool: &'h Jp2BufferPool,
+        t1_scratch: &'h mut t1::Tier1Scratch,
+        t1_workers: &'h mut Vec<t1::Tier1Scratch>,
+        workers: usize,
+    }
+
+    struct RollingSubband<T> {
+        packed_x0: usize,
+        packed_y0: usize,
+        width: usize,
+        height: usize,
+        blocks: Vec<t2::DecodedCodeBlock>,
+        cursor: usize,
+        loaded_y0: usize,
+        loaded_y1: usize,
+        stripe_is_zero: bool,
+        buf: Option<Vec<T>>,
+    }
+
+    impl<T: Copy + Default + PartialEq> RollingSubband<T> {
+        fn new(
+            geom: t2::BandGeometry,
+            component: usize,
+            blocks: &[t2::DecodedCodeBlock],
+        ) -> Self {
+            let width = (geom.bounds.x1.saturating_sub(geom.bounds.x0)) as usize;
+            let height = (geom.bounds.y1.saturating_sub(geom.bounds.y0)) as usize;
+            let mut sub_blocks: Vec<t2::DecodedCodeBlock> = blocks
+                .iter()
+                .copied()
+                .filter(|b| {
+                    b.component == component
+                        && b.resolution == geom.resolution
+                        && b.band == geom.band
+                        && b.passes > 0
+                })
+                .collect();
+            sub_blocks.sort_unstable_by_key(|b| (b.y0, b.x0));
+            Self {
+                packed_x0: geom.packed_x0 as usize,
+                packed_y0: geom.packed_y0 as usize,
+                width,
+                height,
+                blocks: sub_blocks,
+                cursor: 0,
+                loaded_y0: 0,
+                loaded_y1: 0,
+                stripe_is_zero: true,
+                buf: None,
+            }
+        }
+
+        fn advance_cursor_past(&mut self, row_y: usize) {
+            while let Some(b) = self.blocks.get(self.cursor) {
+                let ly1 = (b.y1 as usize).saturating_sub(self.packed_y0);
+                if ly1 <= row_y {
+                    self.cursor += 1;
+                } else {
+                    break;
+                }
+            }
+        }
+
+        fn collect_stripe_group(&self, row_y: usize) -> (usize, usize, bool) {
+            let mut end = self.cursor;
+            let mut stripe_y1 = row_y;
+            let mut uniform_y1 = true;
+            while let Some(b) = self.blocks.get(end) {
+                let ly0 = (b.y0 as usize).saturating_sub(self.packed_y0);
+                if ly0 != row_y {
+                    break;
+                }
+                let ly1 = (b.y1 as usize).saturating_sub(self.packed_y0);
+                if end == self.cursor {
+                    stripe_y1 = ly1;
+                } else if ly1 != stripe_y1 {
+                    uniform_y1 = false;
+                    stripe_y1 = stripe_y1.max(ly1);
+                }
+                end += 1;
+            }
+            (end, stripe_y1, uniform_y1)
+        }
+
+        fn build_stripe_tasks(
+            &self,
+            group_end: usize,
+            row_y: usize,
+            stripe_h: usize,
+            uniform_y1: bool,
+        ) -> (Vec<(t2::DecodedCodeBlock, usize, usize)>, Vec<(usize, usize, usize, usize)>) {
+            let mut tasks = Vec::with_capacity(group_end - self.cursor);
+            let mut zero_rects = Vec::new();
+            let mut prev_x = 0usize;
+            for b in &self.blocks[self.cursor..group_end] {
+                let lx0 = (b.x0 as usize).saturating_sub(self.packed_x0);
+                let lx1 = (b.x1 as usize).saturating_sub(self.packed_x0);
+                if uniform_y1 && lx0 > prev_x {
+                    zero_rects.push((prev_x, 0, lx0, stripe_h));
+                }
+                prev_x = prev_x.max(lx1);
+                let ly0 = (b.y0 as usize).saturating_sub(self.packed_y0);
+                tasks.push((*b, lx0, ly0.saturating_sub(row_y)));
+            }
+            if uniform_y1 && prev_x < self.width {
+                zero_rects.push((prev_x, 0, self.width, stripe_h));
+            }
+            (tasks, zero_rects)
+        }
+    }
+
+    impl RollingSubband<f32> {
+        fn recycle(&mut self, pool: &Jp2BufferPool) {
+            if let Some(buf) = self.buf.take() {
+                pool.park_f32(buf);
+            }
+        }
+
+        fn prepare_stripe(&mut self, row_y: usize, ctx: &mut StripCtx<'_, '_>) -> Result<()> {
+            self.advance_cursor_past(row_y);
+            let Some(next) = self.blocks.get(self.cursor) else {
+                self.loaded_y0 = row_y;
+                self.loaded_y1 = self.height;
+                self.stripe_is_zero = true;
+                self.recycle(ctx.pool);
+                return Ok(());
+            };
+            let next_y0 = (next.y0 as usize).saturating_sub(self.packed_y0);
+            if next_y0 > row_y {
+                self.loaded_y0 = row_y;
+                self.loaded_y1 = next_y0.min(self.height);
+                self.stripe_is_zero = true;
+                return Ok(());
+            }
+            let (group_end, stripe_y1, uniform_y1) = self.collect_stripe_group(row_y);
+            let stripe_h = stripe_y1.saturating_sub(row_y).max(1);
+            let need = self.width * stripe_h;
+            let mut buf = match self.buf.take() {
+                Some(mut b) => {
+                    if b.len() >= need {
+                        b.truncate(need);
+                    } else {
+                        b.resize(need, 0.0);
+                    }
+                    b
+                }
+                None => ctx.pool.take_unscrubbed_f32(need),
+            };
+            if !uniform_y1 {
+                buf.fill(0.0);
+            }
+            let (tasks, zero_rects) =
+                self.build_stripe_tasks(group_end, row_y, stripe_h, uniform_y1);
+            let mut stats = StatsSink::disabled();
+            let res = t1::decode_strip_blocks_f32(
+                ctx.header,
+                ctx.packets,
+                &tasks,
+                &zero_rects,
+                &mut buf,
+                self.width,
+                ctx.t1_scratch,
+                ctx.t1_workers,
+                ctx.workers,
+                &mut stats,
+                None,
+            );
+            self.buf = Some(buf);
+            self.cursor = group_end;
+            self.loaded_y0 = row_y;
+            self.loaded_y1 = stripe_y1;
+            self.stripe_is_zero = false;
+            res
+        }
+
+        fn fill_row(
+            &mut self,
+            row_y: usize,
+            dst: &mut [f32],
+            ctx: &mut StripCtx<'_, '_>,
+        ) -> Result<()> {
+            if self.width == 0 || row_y >= self.height {
+                dst.fill(0.0);
+                return Ok(());
+            }
+            if row_y >= self.loaded_y1 {
+                self.prepare_stripe(row_y, ctx)?;
+            }
+            if self.stripe_is_zero {
+                dst.fill(0.0);
+            } else if let Some(buf) = &self.buf {
+                let off = (row_y - self.loaded_y0) * self.width;
+                dst.copy_from_slice(&buf[off..off + self.width]);
+            }
+            if row_y + 1 >= self.height {
+                self.recycle(ctx.pool);
+            }
+            Ok(())
+        }
+    }
+
+    impl RollingSubband<i32> {
+        fn recycle(&mut self, pool: &Jp2BufferPool) {
+            if let Some(buf) = self.buf.take() {
+                pool.park_i32(buf);
+            }
+        }
+
+        fn prepare_stripe(&mut self, row_y: usize, ctx: &mut StripCtx<'_, '_>) -> Result<()> {
+            self.advance_cursor_past(row_y);
+            let Some(next) = self.blocks.get(self.cursor) else {
+                self.loaded_y0 = row_y;
+                self.loaded_y1 = self.height;
+                self.stripe_is_zero = true;
+                self.recycle(ctx.pool);
+                return Ok(());
+            };
+            let next_y0 = (next.y0 as usize).saturating_sub(self.packed_y0);
+            if next_y0 > row_y {
+                self.loaded_y0 = row_y;
+                self.loaded_y1 = next_y0.min(self.height);
+                self.stripe_is_zero = true;
+                return Ok(());
+            }
+            let (group_end, stripe_y1, uniform_y1) = self.collect_stripe_group(row_y);
+            let stripe_h = stripe_y1.saturating_sub(row_y).max(1);
+            let need = self.width * stripe_h;
+            let mut buf = match self.buf.take() {
+                Some(mut b) => {
+                    if b.len() >= need {
+                        b.truncate(need);
+                    } else {
+                        b.resize(need, 0);
+                    }
+                    b
+                }
+                None => ctx.pool.take_unscrubbed_i32(need),
+            };
+            if !uniform_y1 {
+                buf.fill(0);
+            }
+            let (tasks, zero_rects) =
+                self.build_stripe_tasks(group_end, row_y, stripe_h, uniform_y1);
+            let mut stats = StatsSink::disabled();
+            let mut dummy_max = 0u32;
+            let res = t1::decode_strip_blocks_i32(
+                ctx.header,
+                ctx.packets,
+                &tasks,
+                &zero_rects,
+                &mut buf,
+                self.width,
+                &mut dummy_max,
+                ctx.t1_scratch,
+                ctx.t1_workers,
+                ctx.workers,
+                &mut stats,
+                None,
+            );
+            self.buf = Some(buf);
+            self.cursor = group_end;
+            self.loaded_y0 = row_y;
+            self.loaded_y1 = stripe_y1;
+            self.stripe_is_zero = false;
+            res
+        }
+
+        fn fill_row(
+            &mut self,
+            row_y: usize,
+            dst: &mut [i32],
+            ctx: &mut StripCtx<'_, '_>,
+        ) -> Result<()> {
+            if self.width == 0 || row_y >= self.height {
+                dst.fill(0);
+                return Ok(());
+            }
+            if row_y >= self.loaded_y1 {
+                self.prepare_stripe(row_y, ctx)?;
+            }
+            if self.stripe_is_zero {
+                dst.fill(0);
+            } else if let Some(buf) = &self.buf {
+                let off = (row_y - self.loaded_y0) * self.width;
+                dst.copy_from_slice(&buf[off..off + self.width]);
+            }
+            if row_y + 1 >= self.height {
+                self.recycle(ctx.pool);
+            }
+            Ok(())
+        }
+    }
+
+    enum RollingTree97 {
+        Band {
+            sub: RollingSubband<f32>,
+            next_row: usize,
+        },
+        Synth {
+            width: usize,
+            height: usize,
+            synth: crate::dwt::RollingSynth97,
+            ll: Box<RollingTree97>,
+            hl: RollingSubband<f32>,
+            lh: RollingSubband<f32>,
+            hh: RollingSubband<f32>,
+            lo_buf: Vec<f32>,
+            hi_buf: Vec<f32>,
+        },
+    }
+
+    impl RollingTree97 {
+        fn build(
+            header: &CodestreamHeader,
+            component: usize,
+            blocks: &[t2::DecodedCodeBlock],
+            kernel: crate::simd::Kernel,
+        ) -> Result<Self> {
+            let levels = header.cod.decomposition_levels;
+            let geoms = t2::band_geometries(header, component)?;
+            let mut node = Self::Band {
+                sub: RollingSubband::new(geoms[0], component, blocks),
+                next_row: 0,
+            };
+            for r in 1..=usize::from(levels) {
+                let base = 1 + (r - 1) * 3;
+                let (ll_w, ll_h) = node.dims();
+                let hl = RollingSubband::new(geoms[base], component, blocks);
+                let lh = RollingSubband::new(geoms[base + 1], component, blocks);
+                let hh = RollingSubband::new(geoms[base + 2], component, blocks);
+                let width = ll_w + hl.width;
+                let height = ll_h + lh.height;
+                let hi_w = hl.width;
+                node = Self::Synth {
+                    width,
+                    height,
+                    synth: crate::dwt::RollingSynth97::new(width, height, kernel),
+                    ll: Box::new(node),
+                    hl,
+                    lh,
+                    hh,
+                    lo_buf: vec![0.0; ll_w],
+                    hi_buf: vec![0.0; hi_w],
+                };
+            }
+            Ok(node)
+        }
+
+        fn dims(&self) -> (usize, usize) {
+            match self {
+                Self::Band { sub, .. } => (sub.width, sub.height),
+                Self::Synth { width, height, .. } => (*width, *height),
+            }
+        }
+
+        fn recycle(&mut self, pool: &Jp2BufferPool) {
+            match self {
+                Self::Band { sub, .. } => sub.recycle(pool),
+                Self::Synth { ll, hl, lh, hh, .. } => {
+                    ll.recycle(pool);
+                    hl.recycle(pool);
+                    lh.recycle(pool);
+                    hh.recycle(pool);
+                }
+            }
+        }
+
+        fn next_row(&mut self, dst: &mut [f32], ctx: &mut StripCtx<'_, '_>) -> Result<()> {
+            match self {
+                Self::Band { sub, next_row } => {
+                    let y = *next_row;
+                    *next_row += 1;
+                    sub.fill_row(y, dst, ctx)
+                }
+                Self::Synth {
+                    height,
+                    synth,
+                    ll,
+                    hl,
+                    lh,
+                    hh,
+                    lo_buf,
+                    hi_buf,
+                    ..
+                } => {
+                    while let Some(r) = synth.next_needed_input_row() {
+                        step_synth_97(
+                            synth, *height, r, ll, hl, lh, hh, lo_buf, hi_buf, ctx,
+                        )?;
+                    }
+                    dst.copy_from_slice(synth.take_row());
+                    Ok(())
+                }
+            }
+        }
+    }
+
+    enum RollingTree53 {
+        Band {
+            sub: RollingSubband<i32>,
+            next_row: usize,
+        },
+        Synth {
+            width: usize,
+            height: usize,
+            synth: crate::dwt::RollingSynth53,
+            ll: Box<RollingTree53>,
+            hl: RollingSubband<i32>,
+            lh: RollingSubband<i32>,
+            hh: RollingSubband<i32>,
+            lo_buf: Vec<i32>,
+            hi_buf: Vec<i32>,
+        },
+    }
+
+    impl RollingTree53 {
+        fn build(
+            header: &CodestreamHeader,
+            component: usize,
+            blocks: &[t2::DecodedCodeBlock],
+            kernel: crate::simd::Kernel,
+        ) -> Result<Self> {
+            let levels = header.cod.decomposition_levels;
+            let geoms = t2::band_geometries(header, component)?;
+            let mut node = Self::Band {
+                sub: RollingSubband::new(geoms[0], component, blocks),
+                next_row: 0,
+            };
+            for r in 1..=usize::from(levels) {
+                let base = 1 + (r - 1) * 3;
+                let (ll_w, ll_h) = node.dims();
+                let hl = RollingSubband::new(geoms[base], component, blocks);
+                let lh = RollingSubband::new(geoms[base + 1], component, blocks);
+                let hh = RollingSubband::new(geoms[base + 2], component, blocks);
+                let width = ll_w + hl.width;
+                let height = ll_h + lh.height;
+                let hi_w = hl.width;
+                node = Self::Synth {
+                    width,
+                    height,
+                    synth: crate::dwt::RollingSynth53::new(width, height, kernel),
+                    ll: Box::new(node),
+                    hl,
+                    lh,
+                    hh,
+                    lo_buf: vec![0; ll_w],
+                    hi_buf: vec![0; hi_w],
+                };
+            }
+            Ok(node)
+        }
+
+        fn dims(&self) -> (usize, usize) {
+            match self {
+                Self::Band { sub, .. } => (sub.width, sub.height),
+                Self::Synth { width, height, .. } => (*width, *height),
+            }
+        }
+
+        fn recycle(&mut self, pool: &Jp2BufferPool) {
+            match self {
+                Self::Band { sub, .. } => sub.recycle(pool),
+                Self::Synth { ll, hl, lh, hh, .. } => {
+                    ll.recycle(pool);
+                    hl.recycle(pool);
+                    lh.recycle(pool);
+                    hh.recycle(pool);
+                }
+            }
+        }
+
+        fn next_row(&mut self, dst: &mut [i32], ctx: &mut StripCtx<'_, '_>) -> Result<()> {
+            match self {
+                Self::Band { sub, next_row } => {
+                    let y = *next_row;
+                    *next_row += 1;
+                    sub.fill_row(y, dst, ctx)
+                }
+                Self::Synth {
+                    height,
+                    synth,
+                    ll,
+                    hl,
+                    lh,
+                    hh,
+                    lo_buf,
+                    hi_buf,
+                    ..
+                } => {
+                    while let Some(r) = synth.next_needed_input_row() {
+                        step_synth_53(
+                            synth, *height, r, ll, hl, lh, hh, lo_buf, hi_buf, ctx,
+                        )?;
+                    }
+                    dst.copy_from_slice(synth.take_row());
+                    Ok(())
+                }
+            }
+        }
+    }
+
+    enum CompTree {
+        F32 {
+            tree: RollingTree97,
+            precision: u8,
+            row: Vec<f32>,
+        },
+        I32 {
+            tree: RollingTree53,
+            precision: u8,
+            row: Vec<i32>,
+        },
+    }
+
+    impl CompTree {
+        fn build(
+            header: &CodestreamHeader,
+            component: usize,
+            blocks: &[t2::DecodedCodeBlock],
+            kernel: crate::simd::Kernel,
+        ) -> Result<Self> {
+            let precision = header.siz.components[component].precision;
+            match header.transform_for(component) {
+                WaveletTransform::Irreversible97 => {
+                    let tree = RollingTree97::build(header, component, blocks, kernel)?;
+                    let (w, _) = tree.dims();
+                    Ok(Self::F32 {
+                        tree,
+                        precision,
+                        row: vec![0.0; w],
+                    })
+                }
+                WaveletTransform::Reversible53 => {
+                    let tree = RollingTree53::build(header, component, blocks, kernel)?;
+                    let (w, _) = tree.dims();
+                    Ok(Self::I32 {
+                        tree,
+                        precision,
+                        row: vec![0; w],
+                    })
+                }
+            }
+        }
+
+        fn pull_row(&mut self, ctx: &mut StripCtx<'_, '_>) -> Result<()> {
+            match self {
+                Self::F32 { tree, row, .. } => tree.next_row(row, ctx),
+                Self::I32 { tree, row, .. } => tree.next_row(row, ctx),
+            }
+        }
+
+        fn recycle(&mut self, pool: &Jp2BufferPool) {
+            match self {
+                Self::F32 { tree, .. } => tree.recycle(pool),
+                Self::I32 { tree, .. } => tree.recycle(pool),
+            }
+        }
+
+        fn finalized_byte(&self, x: usize) -> u8 {
+            match self {
+                Self::F32 { row, precision, .. } => {
+                    let shift = (1u32 << (*precision - 1)) as f32;
+                    let max_sample = (1u32 << *precision) - 1;
+                    let v = (row[x] + shift + 0.5).clamp(0.0, max_sample as f32) as u32;
+                    reconstruct::scale_unsigned_to_u8(v, max_sample)
+                }
+                Self::I32 { row, precision, .. } => {
+                    let shift = 1i32 << (*precision - 1);
+                    let max_sample = (1i32 << *precision) - 1;
+                    let v = row[x].saturating_add(shift).clamp(0, max_sample) as u32;
+                    reconstruct::scale_unsigned_to_u8(v, max_sample as u32)
+                }
+            }
+        }
+
+        fn copy_finalized_u8(&self, sx: usize, w: usize, dst: &mut [u8]) {
+            match self {
+                Self::F32 { row, precision, .. } => {
+                    let shift = (1u32 << (*precision - 1)) as f32;
+                    let max_sample = (1u32 << *precision) - 1;
+                    reconstruct::finalize_gray_row_f32(dst, &row[sx..sx + w], shift, max_sample);
+                }
+                Self::I32 { row, precision, .. } => {
+                    let shift = 1i32 << (*precision - 1);
+                    let max_sample = ((1i32 << *precision) - 1) as u32;
+                    reconstruct::finalize_gray_row_i32(dst, &row[sx..sx + w], shift, max_sample);
+                }
+            }
+        }
+
+        fn copy_finalized_i32(&self, dst: &mut [i32]) {
+            match self {
+                Self::F32 { row, precision, .. } => {
+                    reconstruct::finalize_row_f32_into(row, *precision, dst);
+                }
+                Self::I32 { row, precision, .. } => {
+                    reconstruct::finalize_row_i32_into(row, *precision, dst);
+                }
+            }
+        }
+    }
+
+    struct ParsedStripTile<'a> {
+        header: CodestreamHeader,
+        packets: t2::DecodedTilePackets<'a>,
+        origin_x: usize,
+        source_x: usize,
+        source_y: usize,
+        write_width: usize,
+        write_height: usize,
+    }
+
+    struct StripTileRow<'a> {
+        y0: u32,
+        y1: u32,
+        tiles: Vec<ParsedStripTile<'a>>,
+    }
+
+    enum TileDriver<'a> {
+        Streaming {
+            header: CodestreamHeader,
+            packets: t2::DecodedTilePackets<'a>,
+            trees: Vec<CompTree>,
+            palette_lut: Option<(Vec<u8>, i32)>,
+            aux_buf: Vec<u8>,
+            y_i32: Vec<i32>,
+            cb_i32: Vec<i32>,
+            cr_i32: Vec<i32>,
+            loaded_cy: Option<usize>,
+            local_y: usize,
+        },
+        Fallback {
+            raster: Vec<u8>,
+            width: usize,
+            channels: usize,
+            local_y: usize,
+        },
+    }
+
+    struct ActiveStripTile<'a> {
+        origin_x: usize,
+        source_x: usize,
+        write_width: usize,
+        driver: TileDriver<'a>,
+    }
+
+    impl ActiveStripTile<'_> {
+        fn recycle(&mut self, pool: &Jp2BufferPool) {
+            if let TileDriver::Streaming { trees, .. } = &mut self.driver {
+                for t in trees {
+                    t.recycle(pool);
+                }
+            }
+        }
+    }
+
+    fn can_stream_tile(header: &CodestreamHeader, active_components: usize) -> bool {
+        if !reconstruct::use_common_even_dwt(header) {
+            return false;
+        }
+        let levels = header.cod.decomposition_levels;
+        for c in 0..active_components {
+            if header.transform_for(c) == WaveletTransform::Reversible53 {
+                let prec = u32::from(header.siz.components[c].precision);
+                let max_coeff = 1u32.checked_shl(prec.saturating_add(1)).unwrap_or(u32::MAX);
+                if !crate::dwt::i32_lifting_is_safe(max_coeff, levels, header.cod.use_mct) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// Incremental top-to-bottom strip decoder for [`PreparedJp2`].
+    ///
+    /// Parses Tier-2 packets once at construction, maintains bounded rolling
+    /// code-block stripes and DWT line rings per active tile row, and emits
+    /// raster strips bit-identically to [`Jp2Decoder::decode_prepared_into`].
+    pub struct Jp2StripDecoder<'a> {
+        core: &'a ParsedJp2Core<'a>,
+        ignore_container_palette: bool,
+        format: DecodeOutputFormat,
+        params: PackedDirectParameters,
+        out_width: u32,
+        out_height: u32,
+        rows_emitted: u32,
+        workers: usize,
+        pool: Arc<Jp2BufferPool>,
+        t1_scratch: t1::Tier1Scratch,
+        t1_workers: Vec<t1::Tier1Scratch>,
+        tile_rows: Vec<StripTileRow<'a>>,
+        active_row_idx: Option<usize>,
+        active_tiles: Vec<ActiveStripTile<'a>>,
+    }
+
+    impl Drop for Jp2StripDecoder<'_> {
+        fn drop(&mut self) {
+            for tile in &mut self.active_tiles {
+                tile.recycle(&self.pool);
+            }
+        }
+    }
+
+    impl<'a> Jp2StripDecoder<'a> {
+        /// Create a strip decoder with a fresh buffer pool.
+        pub fn new(prepared: &'a PreparedJp2<'a>, request: &DecodeRequest) -> Result<Self> {
+            Self::with_buffer_pool(prepared, request, Arc::new(Jp2BufferPool::default()))
+        }
+
+        /// Create a strip decoder reusing an existing [`Jp2Decoder`]'s buffer pool.
+        pub fn from_decoder(
+            prepared: &'a PreparedJp2<'a>,
+            request: &DecodeRequest,
+            decoder: &Jp2Decoder,
+        ) -> Result<Self> {
+            Self::with_buffer_pool(prepared, request, Arc::clone(&decoder.scratch.pool))
+        }
+
+        /// Create a strip decoder backed by `pool`.
+        pub fn with_buffer_pool(
+            prepared: &'a PreparedJp2<'a>,
+            request: &DecodeRequest,
+            pool: Arc<Jp2BufferPool>,
+        ) -> Result<Self> {
+            validate_decode_request(request)?;
+            if matches!(request.output, DecodeOutputFormat::NativePlanarI32) {
+                return Err(crate::Jp2LamError::InvalidInput(
+                    "Jp2StripDecoder requires a packed output format".into(),
+                ));
+            }
+            validate_prepared_scope(&prepared.core, request.ignore_container_palette)?;
+            let Some(params) = packed_direct_parameters(
+                &prepared.core,
+                request.ignore_container_palette,
+                request.resolution,
+                request.output,
+            )?
+            else {
+                return Err(crate::Jp2LamError::DecodeFailed(
+                    "Jp2StripDecoder does not support this colorspace/format combination".into(),
+                ));
+            };
+            let region = request
+                .region
+                .map(|r| project_region(&prepared.core.codestream.siz, r, params.reduce_levels))
+                .transpose()?
+                .map(|(spatial, _)| spatial);
+            let (canvas_x0, canvas_y0, out_w, out_h) =
+                packed_output_geometry(&prepared.core.codestream, params.reduce_levels, region)?;
+            let out_width = u32::try_from(out_w)
+                .map_err(|_| crate::Jp2LamError::DecodeFailed("strip width overflow".into()))?;
+            let out_height = u32::try_from(out_h)
+                .map_err(|_| crate::Jp2LamError::DecodeFailed("strip height overflow".into()))?;
+            let workers = decode_thread_count(request.concurrency)?;
+            let mut t2_scratch = t2::Tier2Scratch::new();
+            let mut stats = StatsSink::disabled();
+            let mut tile_rows: Vec<StripTileRow<'a>> = Vec::new();
+            for (tile_index, part_indices) in
+                prepared.core.tile_parts_by_tile.iter().enumerate()
+            {
+                let tile_index = u16::try_from(tile_index).map_err(|_| {
+                    crate::Jp2LamError::DecodeFailed("tile index exceeds Isot range".into())
+                })?;
+                let (x0, y0, width, height) = tile_rect(&prepared.core.codestream, tile_index)?;
+                let (rx0, rx1) = reduced_axis_bounds(x0, x0 + width, params.reduce_levels);
+                let (ry0, ry1) = reduced_axis_bounds(y0, y0 + height, params.reduce_levels);
+                let outside = region.is_some_and(|reg| {
+                    rx0 >= reg.x1 || reg.x0 >= rx1 || ry0 >= reg.y1 || reg.y0 >= ry1
+                });
+                if outside {
+                    continue;
+                }
+                let cx0 = region.map_or(rx0, |reg| rx0.max(reg.x0));
+                let cy0 = region.map_or(ry0, |reg| ry0.max(reg.y0));
+                let cx1 = region.map_or(rx1, |reg| rx1.min(reg.x1));
+                let cy1 = region.map_or(ry1, |reg| ry1.min(reg.y1));
+                let (header, packets) = decode_tile_packets_filtered(
+                    &prepared.core,
+                    tile_index,
+                    part_indices,
+                    params.reduce_levels,
+                    params.active_components,
+                    region,
+                    &mut t2_scratch,
+                    &mut stats,
+                    &request.limits,
+                    None,
+                )?;
+                let parsed = ParsedStripTile {
+                    header,
+                    packets,
+                    origin_x: (cx0 - canvas_x0) as usize,
+                    source_x: (cx0 - rx0) as usize,
+                    source_y: (cy0 - ry0) as usize,
+                    write_width: (cx1 - cx0) as usize,
+                    write_height: (cy1 - cy0) as usize,
+                };
+                let row_y0 = cy0 - canvas_y0;
+                let row_y1 = cy1 - canvas_y0;
+                if let Some(last) = tile_rows
+                    .iter_mut()
+                    .find(|row| row.y0 == row_y0 && row.y1 == row_y1)
+                {
+                    last.tiles.push(parsed);
+                } else {
+                    tile_rows.push(StripTileRow {
+                        y0: row_y0,
+                        y1: row_y1,
+                        tiles: vec![parsed],
+                    });
+                }
+            }
+            tile_rows.sort_by_key(|row| row.y0);
+            Ok(Self {
+                core: &prepared.core,
+                ignore_container_palette: request.ignore_container_palette,
+                format: request.output,
+                params,
+                out_width,
+                out_height,
+                rows_emitted: 0,
+                workers,
+                pool,
+                t1_scratch: t1::Tier1Scratch::new(),
+                t1_workers: Vec::new(),
+                tile_rows,
+                active_row_idx: None,
+                active_tiles: Vec::new(),
+            })
+        }
+
+        /// Full decoded output `(width, height)` in pixels.
+        pub fn decoded_dimensions(&self) -> (u32, u32) {
+            (self.out_width, self.out_height)
+        }
+
+        /// Rows remaining to be emitted by subsequent [`Self::next_strip_into`] calls.
+        pub fn remaining_rows(&self) -> u32 {
+            self.out_height.saturating_sub(self.rows_emitted)
+        }
+
+        /// Decode up to `max_rows` scanlines sequentially into `target`.
+        ///
+        /// Returns `Ok(None)` when [`Self::remaining_rows`] is zero.
+        pub fn next_strip_into(
+            &mut self,
+            max_rows: u32,
+            target: DecodeTarget<'_>,
+        ) -> Result<Option<DecodeIntoInfo>> {
+            if self.rows_emitted >= self.out_height {
+                return Ok(None);
+            }
+            if max_rows == 0 {
+                return Err(crate::Jp2LamError::InvalidInput(
+                    "strip max_rows must be at least 1".into(),
+                ));
+            }
+            let strip_rows = max_rows.min(self.remaining_rows());
+            self.validate_strip_target(strip_rows, &target)?;
+            let threads = self.workers;
+            let result = run_with_decode_workers(threads, |worker_count| {
+                self.emit_strip_rows(strip_rows, target.data, target.stride, worker_count)
+            });
+            result?;
+            self.rows_emitted += strip_rows;
+            Ok(Some(DecodeIntoInfo {
+                width: self.out_width,
+                height: strip_rows,
+                format: self.format,
+                stride: target.stride,
+            }))
+        }
+
+        fn validate_strip_target(&self, strip_rows: u32, target: &DecodeTarget<'_>) -> Result<()> {
+            if target.premultiplied {
+                return Err(crate::Jp2LamError::InvalidInput(
+                    "strip decode premultiplied output is not implemented".into(),
+                ));
+            }
+            if target.format != self.format {
+                return Err(crate::Jp2LamError::InvalidInput(format!(
+                    "strip target format {:?} does not match decoder format {:?}",
+                    target.format, self.format
+                )));
+            }
+            if target.width != self.out_width || target.height < strip_rows {
+                return Err(crate::Jp2LamError::InvalidInput(format!(
+                    "strip target {}x{} cannot hold {}x{} strip",
+                    target.width, target.height, self.out_width, strip_rows
+                )));
+            }
+            let min_stride = (self.out_width as usize)
+                .checked_mul(target.format.bytes_per_pixel())
+                .ok_or_else(|| crate::Jp2LamError::InvalidInput("strip stride overflow".into()))?;
+            if target.stride < min_stride {
+                return Err(crate::Jp2LamError::InvalidInput(format!(
+                    "strip target stride {} < minimum {min_stride}",
+                    target.stride
+                )));
+            }
+            let need = target
+                .stride
+                .checked_mul(strip_rows as usize)
+                .ok_or_else(|| {
+                    crate::Jp2LamError::InvalidInput("strip buffer size overflow".into())
+                })?;
+            if target.data.len() < need {
+                return Err(crate::Jp2LamError::InvalidInput(format!(
+                    "strip buffer len {} < required {need}",
+                    target.data.len()
+                )));
+            }
+            Ok(())
+        }
+
+        fn emit_strip_rows(
+            &mut self,
+            strip_rows: u32,
+            data: &mut [u8],
+            stride: usize,
+            worker_count: usize,
+        ) -> Result<()> {
+            let channels = self.params.channels;
+            let row_bytes = (self.out_width as usize) * channels;
+            for local_y in 0..strip_rows as usize {
+                let global_y = self.rows_emitted + local_y as u32;
+                self.ensure_tile_row(global_y, worker_count)?;
+                let out_row = &mut data[local_y * stride..local_y * stride + row_bytes];
+                for tile in &mut self.active_tiles {
+                    let start = tile.origin_x * channels;
+                    let end = start + tile.write_width * channels;
+                    emit_tile_row(
+                        &mut tile.driver,
+                        &self.params,
+                        tile.source_x,
+                        tile.write_width,
+                        &mut out_row[start..end],
+                        &self.pool,
+                        &mut self.t1_scratch,
+                        &mut self.t1_workers,
+                        worker_count,
+                    )?;
+                }
+            }
+            Ok(())
+        }
+
+        fn ensure_tile_row(&mut self, global_y: u32, worker_count: usize) -> Result<()> {
+            if let Some(idx) = self.active_row_idx {
+                if global_y < self.tile_rows[idx].y1 {
+                    return Ok(());
+                }
+                for tile in &mut self.active_tiles {
+                    tile.recycle(&self.pool);
+                }
+                self.active_tiles.clear();
+            }
+            let idx = self
+                .tile_rows
+                .iter()
+                .position(|row| global_y >= row.y0 && global_y < row.y1)
+                .ok_or_else(|| {
+                    crate::Jp2LamError::DecodeFailed(format!(
+                        "no strip tile row covers scanline {global_y}"
+                    ))
+                })?;
+            let (palette, _) =
+                effective_header_palette(&self.core.header, self.ignore_container_palette);
+            let parsed_tiles = std::mem::take(&mut self.tile_rows[idx].tiles);
+            for tile in parsed_tiles {
+                let active = open_active_tile(
+                    tile,
+                    &self.params,
+                    palette,
+                    &self.pool,
+                    &mut self.t1_scratch,
+                    &mut self.t1_workers,
+                    worker_count,
+                )?;
+                self.active_tiles.push(active);
+            }
+            self.active_row_idx = Some(idx);
+            Ok(())
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn step_synth_97(
+        synth: &mut crate::dwt::RollingSynth97,
+        height: usize,
+        r: usize,
+        ll: &mut RollingTree97,
+        hl: &mut RollingSubband<f32>,
+        lh: &mut RollingSubband<f32>,
+        hh: &mut RollingSubband<f32>,
+        lo_buf: &mut [f32],
+        hi_buf: &mut [f32],
+        ctx: &mut StripCtx<'_, '_>,
+    ) -> Result<()> {
+        if r >= height {
+            synth.push_step(None);
+            return Ok(());
+        }
+        let sub_y = r / 2;
+        if r.is_multiple_of(2) {
+            ll.next_row(lo_buf, ctx)?;
+            hl.fill_row(sub_y, hi_buf, ctx)?;
+        } else {
+            lh.fill_row(sub_y, lo_buf, ctx)?;
+            hh.fill_row(sub_y, hi_buf, ctx)?;
+        }
+        synth.push_step(Some((lo_buf, hi_buf)));
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn step_synth_53(
+        synth: &mut crate::dwt::RollingSynth53,
+        height: usize,
+        r: usize,
+        ll: &mut RollingTree53,
+        hl: &mut RollingSubband<i32>,
+        lh: &mut RollingSubband<i32>,
+        hh: &mut RollingSubband<i32>,
+        lo_buf: &mut [i32],
+        hi_buf: &mut [i32],
+        ctx: &mut StripCtx<'_, '_>,
+    ) -> Result<()> {
+        if r >= height {
+            synth.push_step(None);
+            return Ok(());
+        }
+        let sub_y = r / 2;
+        if r.is_multiple_of(2) {
+            ll.next_row(lo_buf, ctx)?;
+            hl.fill_row(sub_y, hi_buf, ctx)?;
+        } else {
+            lh.fill_row(sub_y, lo_buf, ctx)?;
+            hh.fill_row(sub_y, hi_buf, ctx)?;
+        }
+        synth.push_step(Some((lo_buf, hi_buf)));
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn advance_tile_to_source_y(
+        header: &CodestreamHeader,
+        trees: &mut [CompTree],
+        is_sycc: bool,
+        source_y: usize,
+        cb_i32: &mut [i32],
+        cr_i32: &mut [i32],
+        ctx: &mut StripCtx<'_, '_>,
+    ) -> Result<Option<usize>> {
+        if source_y == 0 {
+            return Ok(None);
+        }
+        if !is_sycc || trees.len() != 3 {
+            for _ in 0..source_y {
+                for tree in trees.iter_mut() {
+                    tree.pull_row(ctx)?;
+                }
+            }
+            return Ok(None);
+        }
+        let dy1 = usize::from(header.siz.components[1].dy.max(1));
+        let cbh = header.tile_component_dims(1)?.1;
+        let target_cy = (source_y.saturating_sub(1) / dy1).min(cbh.saturating_sub(1));
+        let mut loaded_cy = None;
+        for y in 0..source_y {
+            trees[0].pull_row(ctx)?;
+            let cy = (y / dy1).min(cbh.saturating_sub(1));
+            if loaded_cy != Some(cy) {
+                trees[1].pull_row(ctx)?;
+                trees[2].pull_row(ctx)?;
+                loaded_cy = Some(cy);
+                if cy == target_cy {
+                    trees[1].copy_finalized_i32(cb_i32);
+                    trees[2].copy_finalized_i32(cr_i32);
+                }
+            }
+        }
+        Ok(loaded_cy)
+    }
+
+    fn open_active_tile<'a>(
+        mut tile: ParsedStripTile<'a>,
+        params: &PackedDirectParameters,
+        palette: Option<&jp2_parse::Palette>,
+        pool: &Jp2BufferPool,
+        t1_scratch: &mut t1::Tier1Scratch,
+        t1_workers: &mut Vec<t1::Tier1Scratch>,
+        worker_count: usize,
+    ) -> Result<ActiveStripTile<'a>> {
+        if can_stream_tile(&tile.header, params.active_components) {
+            let kernel = crate::simd::PRIMITIVES.kernel;
+            let mut trees = Vec::with_capacity(params.active_components);
+            for c in 0..params.active_components {
+                trees.push(CompTree::build(
+                    &tile.header,
+                    c,
+                    &tile.packets.codeblocks,
+                    kernel,
+                )?);
+            }
+            let palette_lut = if params.has_palette {
+                if let Some(pal) = palette {
+                    let (lut, entries) =
+                        reconstruct::build_packed_palette_lut(pal, params.channels, params.layout)?;
+                    Some((lut, (entries.saturating_sub(1)) as i32))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let is_sycc = params.expected_space == ColorSpace::YCbCr;
+            let (y_i32, mut cb_i32, mut cr_i32) = if is_sycc && trees.len() == 3 {
+                let yw = tile.header.siz.width as usize;
+                let (cw, _) = tile.header.tile_component_dims(1)?;
+                (vec![0i32; yw], vec![0i32; cw], vec![0i32; cw])
+            } else {
+                (Vec::new(), Vec::new(), Vec::new())
+            };
+            let mut aux_buf = if params.active_components == 4 && tile.header.cod.use_mct {
+                vec![0u8; tile.write_width]
+            } else {
+                Vec::new()
+            };
+            let packets = std::mem::replace(
+                &mut tile.packets,
+                t2::DecodedTilePackets {
+                    codeblocks: Vec::new(),
+                    segments: Vec::new(),
+                    absent_blocks: Vec::new(),
+                    packet_stats: t2::PacketStats::default(),
+                    #[cfg(test)]
+                    packets: Vec::new(),
+                },
+            );
+            let mut ctx = StripCtx {
+                header: &tile.header,
+                packets: &packets,
+                pool,
+                t1_scratch,
+                t1_workers,
+                workers: worker_count,
+            };
+            let loaded_cy = advance_tile_to_source_y(
+                &tile.header,
+                &mut trees,
+                is_sycc,
+                tile.source_y,
+                &mut cb_i32,
+                &mut cr_i32,
+                &mut ctx,
+            )?;
+            let _ = &mut aux_buf;
+            return Ok(ActiveStripTile {
+                origin_x: tile.origin_x,
+                source_x: tile.source_x,
+                write_width: tile.write_width,
+                driver: TileDriver::Streaming {
+                    header: tile.header,
+                    packets,
+                    trees,
+                    palette_lut,
+                    aux_buf,
+                    y_i32,
+                    cb_i32,
+                    cr_i32,
+                    loaded_cy,
+                    local_y: tile.source_y,
+                },
+            });
+        }
+        let mut stats = StatsSink::disabled();
+        let components = t1::decode_tile_component_range_with_scratch(
+            &tile.header,
+            &tile.packets,
+            0..params.active_components,
+            false,
+            &mut stats,
+            t1_scratch,
+            t1_workers,
+            worker_count,
+            pool,
+            None,
+        )?;
+        let stride = tile.write_width * params.channels;
+        let mut raster = vec![0u8; stride * tile.write_height];
+        let target = reconstruct::PackedWriteTarget {
+            data: &mut raster,
+            stride,
+            channels: params.channels,
+            origin_x: 0,
+            origin_y: 0,
+            source_x: tile.source_x,
+            source_y: tile.source_y,
+            width: tile.write_width,
+            height: tile.write_height,
+            layout: params.layout,
+        };
+        if let (true, Some(pal)) = (params.has_palette, palette) {
+            let mut s97 = Vec::new();
+            let mut s53 = Vec::new();
+            reconstruct::reconstruct_palette_packed_u8_into(
+                &tile.header,
+                components.into_iter().next().ok_or_else(|| {
+                    crate::Jp2LamError::DecodeFailed("missing palette index component".into())
+                })?,
+                pal,
+                params.channels,
+                params.layout,
+                target,
+                worker_count,
+                pool,
+                None,
+                reconstruct::SynthScratches {
+                    s97: &mut s97,
+                    s53: &mut s53,
+                },
+                &mut stats,
+            )?;
+        } else {
+            reconstruct::reconstruct_packed_u8_into(
+                &tile.header,
+                params.expected_space,
+                params.channels,
+                params.colour_channels,
+                params.layout,
+                components,
+                target,
+                worker_count,
+                pool,
+                None,
+                &mut stats,
+            )?;
+        }
+        Ok(ActiveStripTile {
+            origin_x: tile.origin_x,
+            source_x: tile.source_x,
+            write_width: tile.write_width,
+            driver: TileDriver::Fallback {
+                raster,
+                width: tile.write_width,
+                channels: params.channels,
+                local_y: 0,
+            },
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_tile_row(
+        driver: &mut TileDriver<'_>,
+        params: &PackedDirectParameters,
+        sx: usize,
+        w: usize,
+        out_row: &mut [u8],
+        pool: &Jp2BufferPool,
+        t1_scratch: &mut t1::Tier1Scratch,
+        t1_workers: &mut Vec<t1::Tier1Scratch>,
+        worker_count: usize,
+    ) -> Result<()> {
+        match driver {
+            TileDriver::Fallback {
+                raster,
+                width,
+                channels,
+                local_y,
+            } => {
+                let row_len = (*width) * (*channels);
+                let off = (*local_y) * row_len;
+                out_row.copy_from_slice(&raster[off..off + row_len]);
+                *local_y += 1;
+                Ok(())
+            }
+            TileDriver::Streaming {
+                header,
+                packets,
+                trees,
+                palette_lut,
+                aux_buf,
+                y_i32,
+                cb_i32,
+                cr_i32,
+                loaded_cy,
+                local_y,
+            } => {
+                let mut ctx = StripCtx {
+                    header,
+                    packets,
+                    pool,
+                    t1_scratch,
+                    t1_workers,
+                    workers: worker_count,
+                };
+                if let Some((lut, max_idx)) = palette_lut {
+                    trees[0].pull_row(&mut ctx)?;
+                    match &trees[0] {
+                        CompTree::I32 { row, precision, .. } => {
+                            let shift = 1i32 << (*precision - 1);
+                            let max_sample = (1i32 << *precision) - 1;
+                            reconstruct::map_palette_row_i32(
+                                out_row,
+                                &row[sx..sx + w],
+                                shift,
+                                max_sample,
+                                lut,
+                                *max_idx,
+                                params.channels,
+                            );
+                        }
+                        CompTree::F32 { row, precision, .. } => {
+                            let shift = (1u32 << (*precision - 1)) as f32;
+                            let max_sample = ((1u32 << *precision) - 1) as f32;
+                            reconstruct::map_palette_row_f32(
+                                out_row,
+                                &row[sx..sx + w],
+                                shift,
+                                max_sample,
+                                lut,
+                                *max_idx,
+                                params.channels,
+                            );
+                        }
+                    }
+                    *local_y += 1;
+                    return Ok(());
+                }
+                if params.expected_space == ColorSpace::YCbCr {
+                    trees[0].pull_row(&mut ctx)?;
+                    trees[0].copy_finalized_i32(y_i32);
+                    let dy1 = usize::from(header.siz.components[1].dy.max(1));
+                    let dx1 = usize::from(header.siz.components[1].dx.max(1));
+                    let (cbw, cbh) = header.tile_component_dims(1)?;
+                    let cy = (*local_y / dy1).min(cbh.saturating_sub(1));
+                    if *loaded_cy != Some(cy) {
+                        trees[1].pull_row(&mut ctx)?;
+                        trees[2].pull_row(&mut ctx)?;
+                        trees[1].copy_finalized_i32(cb_i32);
+                        trees[2].copy_finalized_i32(cr_i32);
+                        *loaded_cy = Some(cy);
+                    }
+                    let prec = header.siz.components[0].precision;
+                    reconstruct::write_sycc_row(
+                        y_i32,
+                        cb_i32,
+                        cr_i32,
+                        sx,
+                        dx1,
+                        cbw,
+                        1i32 << (prec.saturating_sub(1)),
+                        (1i32 << prec) - 1,
+                        params.channels,
+                        params.layout,
+                        out_row,
+                    );
+                    *local_y += 1;
+                    return Ok(());
+                }
+                for tree in trees.iter_mut() {
+                    tree.pull_row(&mut ctx)?;
+                }
+                *local_y += 1;
+                if params.channels == 1 {
+                    trees[0].copy_finalized_u8(sx, w, out_row);
+                    return Ok(());
+                }
+                if !header.cod.use_mct || trees.len() < 3 {
+                    write_non_mct_strip_row(trees, sx, w, params, out_row);
+                    return Ok(());
+                }
+                write_mct_strip_row(header, trees, aux_buf, sx, w, params, out_row);
+                Ok(())
+            }
+        }
+    }
+
+    fn write_non_mct_strip_row(
+        trees: &[CompTree],
+        sx: usize,
+        w: usize,
+        params: &PackedDirectParameters,
+        out_row: &mut [u8],
+    ) {
+        let ch = params.channels;
+        for x in 0..w {
+            let dst = &mut out_row[x * ch..(x + 1) * ch];
+            if params.layout == reconstruct::PackedLayout::Bgra {
+                dst[0] = trees[2].finalized_byte(sx + x);
+                dst[1] = trees[1].finalized_byte(sx + x);
+                dst[2] = trees[0].finalized_byte(sx + x);
+                dst[3] = if trees.len() > 3 {
+                    trees[3].finalized_byte(sx + x)
+                } else {
+                    255
+                };
+            } else if params.layout == reconstruct::PackedLayout::Rgbx {
+                dst[0] = trees[0].finalized_byte(sx + x);
+                dst[1] = trees[1].finalized_byte(sx + x);
+                dst[2] = trees[2].finalized_byte(sx + x);
+                dst[3] = 255;
+            } else {
+                for c in 0..ch {
+                    dst[c] = trees[c].finalized_byte(sx + x);
+                }
+            }
+        }
+    }
+
+    fn write_mct_strip_row(
+        header: &CodestreamHeader,
+        trees: &[CompTree],
+        aux_buf: &mut [u8],
+        sx: usize,
+        w: usize,
+        params: &PackedDirectParameters,
+        out_row: &mut [u8],
+    ) {
+        let aux = if trees.len() >= 4 {
+            trees[3].copy_finalized_u8(sx, w, aux_buf);
+            Some(&aux_buf[..w])
+        } else {
+            None
+        };
+        let precisions = [
+            header.siz.components[0].precision,
+            header.siz.components[1].precision,
+            header.siz.components[2].precision,
+        ];
+        match (&trees[0], &trees[1], &trees[2]) {
+            (
+                CompTree::F32 { row: r0, .. },
+                CompTree::F32 { row: r1, .. },
+                CompTree::F32 { row: r2, .. },
+            ) => {
+                if precisions == [8, 8, 8] {
+                    reconstruct::pack_row_f32(
+                        &r0[sx..sx + w],
+                        &r1[sx..sx + w],
+                        &r2[sx..sx + w],
+                        aux,
+                        reconstruct::PackRowParams {
+                            apply_ict: true,
+                            layout: params.layout,
+                            channels: params.channels,
+                            kernel: crate::simd::PRIMITIVES.kernel,
+                        },
+                        out_row,
+                    );
+                } else {
+                    reconstruct::pack_row_f32_scaled(
+                        &r0[sx..sx + w],
+                        &r1[sx..sx + w],
+                        &r2[sx..sx + w],
+                        aux,
+                        true,
+                        precisions,
+                        params.layout,
+                        params.channels,
+                        out_row,
+                    );
+                }
+            }
+            (
+                CompTree::I32 { row: r0, .. },
+                CompTree::I32 { row: r1, .. },
+                CompTree::I32 { row: r2, .. },
+            ) => {
+                if precisions == [8, 8, 8] {
+                    reconstruct::pack_row_i32(
+                        &r0[sx..sx + w],
+                        &r1[sx..sx + w],
+                        &r2[sx..sx + w],
+                        aux,
+                        reconstruct::PackRowI32Params {
+                            apply_rct: true,
+                            layout: params.layout,
+                            channels: params.channels,
+                            kernel: crate::simd::PRIMITIVES.kernel,
+                        },
+                        out_row,
+                    );
+                } else {
+                    reconstruct::pack_row_i32_scaled(
+                        &r0[sx..sx + w],
+                        &r1[sx..sx + w],
+                        &r2[sx..sx + w],
+                        aux,
+                        true,
+                        precisions,
+                        params.layout,
+                        params.channels,
+                        out_row,
+                    );
+                }
+            }
+            _ => write_non_mct_strip_row(trees, sx, w, params, out_row),
+        }
+    }
+}
+
+pub use strip::Jp2StripDecoder;
 
 #[cfg(test)]
 mod tests {

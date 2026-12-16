@@ -5,9 +5,9 @@
 //! allocation handed to C is transferred directly to the caller, and every
 //! panic is contained before it can cross the boundary.
 //!
-//! Every entry point is built from the same three pieces: [`entry`] contains
-//! panics, [`output_slot`] validates the caller's output slot, and
-//! [`required_input`] / [`optional_input`] validate a pointer and its length
+//! Every entry point is built from the same three pieces: `entry` contains
+//! panics, `output_slot` validates the caller's output slot, and
+//! `required_input` / `optional_input` validate a pointer and its length
 //! before any slice is formed. Each exported routine then adds only its own
 //! argument list and one `exprim` call.
 

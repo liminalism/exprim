@@ -371,19 +371,58 @@ pub fn estimate_symbol_scale_profile(
     }
 }
 
+/// `(dh, dw, dd)` neighbor offsets ordered by L1 distance `|dh| + |dw| + |dd|`
+/// so exact bucket `(0, 0, 0)` is visited first.
+const FAMILY_NEIGHBOR_OFFSETS: [(i32, i32, i32); 27] = [
+    // L1 = 0
+    (0, 0, 0),
+    // L1 = 1
+    (-1, 0, 0),
+    (1, 0, 0),
+    (0, -1, 0),
+    (0, 1, 0),
+    (0, 0, -1),
+    (0, 0, 1),
+    // L1 = 2
+    (-1, -1, 0),
+    (-1, 1, 0),
+    (1, -1, 0),
+    (1, 1, 0),
+    (-1, 0, -1),
+    (-1, 0, 1),
+    (1, 0, -1),
+    (1, 0, 1),
+    (0, -1, -1),
+    (0, -1, 1),
+    (0, 1, -1),
+    (0, 1, 1),
+    // L1 = 3
+    (-1, -1, -1),
+    (-1, -1, 1),
+    (-1, 1, -1),
+    (-1, 1, 1),
+    (1, -1, -1),
+    (1, -1, 1),
+    (1, 1, -1),
+    (1, 1, 1),
+];
+
+#[inline]
+fn offset_bucket_key(key: FamilyBucketKey, dh: i32, dw: i32, dd: i32) -> FamilyBucketKey {
+    FamilyBucketKey {
+        w_bin: (key.w_bin as i32 + dw).max(0) as u16,
+        h_bin: (key.h_bin as i32 + dh).max(0) as u16,
+        density_bin: (key.density_bin as i32 + dd).clamp(0, 15) as u8,
+        aspect_bin: key.aspect_bin,
+        centroid_y_bin: key.centroid_y_bin,
+        lr_balance_bin: key.lr_balance_bin,
+    }
+}
+
 pub fn family_bucket_neighbors(key: FamilyBucketKey) -> Vec<FamilyBucketKey> {
     let mut out = Vec::with_capacity(27);
-    let offsets = (-1i32..=1)
-        .flat_map(|dh| (-1i32..=1).flat_map(move |dw| (-1i32..=1).map(move |dd| (dh, dw, dd))));
-    for (dh, dw, dd) in offsets {
-        let candidate = FamilyBucketKey {
-            w_bin: (key.w_bin as i32 + dw).max(0) as u16,
-            h_bin: (key.h_bin as i32 + dh).max(0) as u16,
-            density_bin: (key.density_bin as i32 + dd).clamp(0, 15) as u8,
-            aspect_bin: key.aspect_bin,
-            centroid_y_bin: key.centroid_y_bin,
-            lr_balance_bin: key.lr_balance_bin,
-        };
+    for &(dh, dw, dd) in &FAMILY_NEIGHBOR_OFFSETS {
+        let candidate = offset_bucket_key(key, dh, dw, dd);
         if !out.contains(&candidate) {
             out.push(candidate);
         }
@@ -393,19 +432,8 @@ pub fn family_bucket_neighbors(key: FamilyBucketKey) -> Vec<FamilyBucketKey> {
 
 #[inline]
 pub fn for_each_family_bucket_neighbor(key: FamilyBucketKey, mut f: impl FnMut(FamilyBucketKey)) {
-    for dh in -1i32..=1 {
-        for dw in -1i32..=1 {
-            for dd in -1i32..=1 {
-                f(FamilyBucketKey {
-                    w_bin: (key.w_bin as i32 + dw).max(0) as u16,
-                    h_bin: (key.h_bin as i32 + dh).max(0) as u16,
-                    density_bin: (key.density_bin as i32 + dd).clamp(0, 15) as u8,
-                    aspect_bin: key.aspect_bin,
-                    centroid_y_bin: key.centroid_y_bin,
-                    lr_balance_bin: key.lr_balance_bin,
-                });
-            }
-        }
+    for &(dh, dw, dd) in &FAMILY_NEIGHBOR_OFFSETS {
+        f(offset_bucket_key(key, dh, dw, dd));
     }
 }
 

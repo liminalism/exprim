@@ -1,7 +1,8 @@
 //! # exprim
 //!
-//! A read-only, memory-bounded, concurrent PDF engine: open a document,
-//! extract its text, and rasterize its pages.
+//! A read-only, memory-bounded, concurrent PDF engine — with optional
+//! pure-Rust color management, ink optimization, CGATS measurement
+//! verification, prepress preflight, soft proofing, and plate separation.
 //!
 //! Every page renders against an immutable document snapshot; all execution
 //! state and scratch memory belong to the thread that renders the page. A
@@ -79,7 +80,13 @@
 //! | Metrics of a font file | [`read_face_metrics`] |
 //! | Read-only AST, resource, geometry and codec inspection | [`inspect`] |
 //! | Authored print metadata and strip coverage | [`print_ir`] |
-//! | Print (feature `print`) | the `print` module |
+//! | Office printing (feature `print` / `office-print`) | the `print` module |
+//! | CIE colorimetry, ICC v2/v4 parsing, pure-Rust CMM (feature `color`) | `cie`, `icc`, `cmm` |
+//! | Press gamut search, TAC/GCR ink tables, DeviceLink export (feature `ink`) | `gamut`, `ink` |
+//! | CGATS measurement parsing and ISO 12647-7 verification (feature `measure`) | `measure` |
+//! | PDF colour inventory, print preflight, bounded sessions (feature `prepress`) | `prepress` |
+//! | Approximate press-to-display soft proofing and export worker (feature `proof`) | `proof` |
+//! | Bounded native/Ghostscript plate separations and plate proofing (feature `separation`) | `plates`, `separation` |
 //!
 //! ## Pages, units and pixels
 //!
@@ -167,10 +174,13 @@
 //!
 //! ## Stability
 //!
-//! The crate root is the supported API. The engine's layers (parser, content
-//! interpreter, fonts, rasterizer) are public modules so that tools built on
-//! them do not need a fork, but they are hidden from this documentation and
-//! carry no semver promise before 1.0: a minor release may change them.
+//! The crate root, [`inspect`], [`print_ir`], and the feature-gated modules
+//! (`print`, `cie`, `icc`, `cmm`, `gamut`, `ink`, `measure`, `prepress`,
+//! `proof`, `plates`, `separation`) form the supported API. The engine's
+//! lower layers (parser, content interpreter, fonts, rasterizer) are public
+//! modules so that tools built on them do not need a fork, but they are hidden
+//! from this documentation and carry no semver promise before 1.0: a minor
+//! release may change them.
 
 #![warn(missing_docs)]
 #![cfg_attr(docsrs, feature(doc_cfg))]

@@ -171,6 +171,16 @@ impl<'a> Jbig2Encoder<'a> {
             return Ok(None);
         }
 
+        if self.config.pack_residuals
+            || (self.config.symbol_mode && self.config.uses_v064_symbol_optimizations())
+        {
+            let (trim_off, trimmed) = residual.trim();
+            if trimmed.count_ones() == 0 {
+                return Ok(None);
+            }
+            return Ok(Some((trimmed, min_x + trim_off.x, min_y + trim_off.y)));
+        }
+
         Ok(Some((residual, min_x, min_y)))
     }
 

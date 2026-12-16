@@ -206,14 +206,7 @@ pub fn nearest(
         let mut step = (65535 / (levels - 1)) as i32;
         for _ in 0..limits.refinements {
             step = (step / 2).max(1);
-            let mut neighbors = Vec::new();
-            for mut index in 0..3usize.pow(dimensions as u32) {
-                for &coordinate in &seed.device {
-                    let offset = (index % 3) as i32 - 1;
-                    neighbors.push((i32::from(coordinate) + offset * step).clamp(0, 65535) as u16);
-                    index /= 3;
-                }
-            }
+            let neighbors = neighborhood(&seed.device, step);
             evaluated += neighbors.len() / dimensions;
             if let Some(candidate) = evaluate(&neighbors)?.into_iter().min_by(order)
                 && order(&candidate, seed).is_lt()
@@ -225,4 +218,17 @@ pub fn nearest(
     let mut best = seeds.into_iter().min_by(order).ok_or(Error::Input)?;
     best.evaluations = evaluated;
     Ok(best)
+}
+
+fn neighborhood(device: &[u16], step: i32) -> Vec<u16> {
+    let count = 3usize.pow(device.len() as u32);
+    let mut neighbors = Vec::with_capacity(count * device.len());
+    for mut index in 0..count {
+        for &coordinate in device {
+            let offset = (index % 3) as i32 - 1;
+            neighbors.push((i32::from(coordinate) + offset * step).clamp(0, 65535) as u16);
+            index /= 3;
+        }
+    }
+    neighbors
 }

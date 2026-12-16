@@ -176,7 +176,7 @@ impl Default for HalftoneConfig {
     fn default() -> Self {
         Self {
             grid_size_m: 4,     // 4x4 grid is a common default
-            quant_levels_n: 16, // 16 gray levels
+            quant_levels_n: 17, // 17 gray levels (includes exact 50% midtone on 4x4 grid)
             sharpening_l: 0.0,  // Unsharp mask off by default
             template: 0,
             lossless: false, // Default to lossy encoding for better compression
@@ -352,9 +352,9 @@ impl Jbig2Config {
             }
         }
         if (self.symbol_mode && self.is_lossless) || self.topology_safe_substitution {
-            if self.text_transposed || self.text_ref_corner != 1 || self.text_refine_template != 0 {
+            if self.text_ref_corner > 3 || self.text_refine_template > 1 {
                 return Err(
-                    "fidelity safeguards require top-left non-transposed text and refinement template zero",
+                    "fidelity safeguards require encodable text reference corner and refinement template",
                 );
             }
             if self.text_log_strips > 3 || !(-16..=15).contains(&self.text_ds_offset) {
@@ -427,6 +427,15 @@ impl Jbig2Config {
     #[inline]
     pub fn uses_lossy_symbol_dictionary(&self) -> bool {
         self.lossy_symbol_mode != LossySymbolMode::Off || self.optimize_lossy_symbols
+    }
+
+    #[inline]
+    pub(crate) fn uses_v064_symbol_optimizations(&self) -> bool {
+        self.canonical_arithmetic_termination
+            || self.is_lossless
+            || self.optimize_exact_symbols
+            || self.optimize_lossy_symbols
+            || self.topology_safe_substitution
     }
 
     /// Creates a configuration for lossless image encoding
@@ -770,8 +779,9 @@ pub struct SymbolDictParams {
 
 impl SymbolDictParams {
     pub fn to_bytes(&self) -> Vec<u8> {
+        let at_count = if self.sd_template == 0 { 4 } else { 1 };
         let mut buf = Vec::with_capacity(
-            2 + 8
+            2 + at_count * 2
                 + if self.refine_aggregate && self.refine_template == 0 {
                     4
                 } else {
@@ -782,8 +792,8 @@ impl SymbolDictParams {
         );
 
         let mut flags = 0u16;
-        // T.88 §7.4.2.1 Table 12: SDTEMPLATE occupies bits 2-3 of the flags word.
-        flags |= ((self.sd_template & 0x03) as u16) << 2;
+        // T.88 §7.4.2.1.1 Table 12: SDTEMPLATE occupies bits 10-11 of the flags word.
+        flags |= ((self.sd_template & 0x03) as u16) << 10;
         if self.refine_aggregate {
             flags |= 1 << 1; // SDREFAGG
         }
@@ -792,7 +802,8 @@ impl SymbolDictParams {
         }
 
         put_u16(&mut buf, flags);
-        for &(x, y) in &self.at {
+        // T.88 §7.4.2.1.2: SDHUFF == 0 writes 4 AT pairs for SDTEMPLATE == 0 and 1 AT pair otherwise.
+        for &(x, y) in self.at.iter().take(at_count) {
             buf.push(x as u8);
             buf.push(y as u8);
         }

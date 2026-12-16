@@ -103,8 +103,8 @@ impl GlobalAliasSearch<'_> {
         {
             return None;
         }
-        let max_dx = if text_refine { 1 } else { 1 };
-        let max_dy = if text_refine { 1 } else { 0 };
+        let max_dx = 1;
+        let max_dy = i32::from(text_refine);
         let result = comparator.compare_for_refine_family(
             local_symbol,
             &self.global_symbols[global_symbol_index],
@@ -185,26 +185,6 @@ impl<'a> Jbig2Encoder<'a> {
         let dict_cost = 24 + (area / 8);
         let saved_per_use = (area / 10).max(2);
         (uses * saved_per_use) - dict_cost
-    }
-
-    pub(crate) fn estimate_global_symbol_gain(&self, symbol_index: usize) -> i64 {
-        let uses = self.symbol_usage[symbol_index] as i64;
-        let page_span = self.symbol_page_count[symbol_index] as i64;
-        let symbol = &self.global_symbols[symbol_index];
-        let area = (symbol.width * symbol.height) as i64;
-        let dict_cost = 24 + (area / 8);
-        let id_savings = ((uses - page_span).max(0)) * 2;
-        let reuse_value = (uses * (area / 12).max(2)) + (page_span * 3);
-        reuse_value + id_savings - dict_cost
-    }
-
-    pub(crate) fn should_keep_text_local_symbol(
-        &self,
-        page: &PageData,
-        symbol_index: usize,
-    ) -> bool {
-        let _ = (page, symbol_index);
-        false
     }
 
     pub(crate) fn choose_cluster_prototype(&self, members: &[usize]) -> usize {

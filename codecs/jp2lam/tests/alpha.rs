@@ -105,10 +105,11 @@ fn rgba_and_gray_alpha_round_trip_losslessly_with_a_cdef_box() {
             .unwrap_or_else(|| panic!("{label}: no cdef alpha"));
         assert_eq!(usize::from(alpha.component), channels - 1, "{label}");
         assert!(!alpha.premultiplied);
-        // RGB keeps its colour transform; the alpha plane is outside it.
-        assert!(
-            !meta.codestream.cod.use_mct,
-            "{label}: lossless RGB has no RCT yet"
+        // RGB keeps its colour transform (lossless RCT with QCC); the alpha plane is outside it.
+        assert_eq!(
+            meta.codestream.cod.use_mct,
+            *label == "rgba",
+            "{label}: unexpected lossless MCT flag"
         );
 
         let decoded = decode_jp2(&encoded).unwrap_or_else(|e| panic!("{label}: {e}"));

@@ -854,7 +854,7 @@ impl DocumentSnapshot {
     }
 
     /// Decode a stream's body up to (not through) an image-codec filter;
-    /// see [`resolve::Resolver::decode_stream_data_to_codec`].
+    /// see `resolve::Resolver::decode_stream_data_to_codec`.
     pub fn decode_stream_data_to_codec(
         &self,
         stream: &PdfStream,

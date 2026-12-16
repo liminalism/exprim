@@ -288,6 +288,22 @@ pub trait ImageCodec: Send + Sync + std::fmt::Debug {
         limits: &DecodeLimits,
     ) -> Result<DecodedImage, ImageError>;
 
+    /// Decode a rectangular sub-region `(x, y, width, height)` in
+    /// decoded-resolution coordinates (`[0, decoded_width] x [0, decoded_height]`).
+    ///
+    /// Codecs that do not override this fall back to a full-image [`Self::decode`].
+    fn decode_region(
+        &self,
+        data: &[u8],
+        descriptor: &ImageDescriptor,
+        params: &DecodeParameters,
+        region: (u32, u32, u32, u32),
+        limits: &DecodeLimits,
+    ) -> Result<DecodedImage, ImageError> {
+        let _ = region;
+        self.decode(data, descriptor, params, limits)
+    }
+
     /// The resolution [`ImageCodec::decode`] would produce for the same
     /// arguments, as a count of halvings below full resolution: `0` for a
     /// full-size decode, `n` for one the codec reduces `n` times to serve a

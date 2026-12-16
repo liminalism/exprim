@@ -9,7 +9,7 @@
 //! flows through this module.
 //!
 //! **Predefined tables** are transcribed from PDFium (BSD-licensed, Foxit) by
-//! `tools/gen_cmaps.py` into per-charset binary blobs + [`cmap_tables`]; the
+//! `tools/gen_cmaps.py` into per-charset binary blobs + `cmap_tables`; the
 //! coding scheme + leading-byte segments come from PDFium's `cpdf_cmap.cpp`
 //! `kPredefinedCMaps`, the code→CID records from `core/fpdfapi/cmaps/`.
 //!

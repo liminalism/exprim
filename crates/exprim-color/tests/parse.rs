@@ -110,6 +110,17 @@ fn metadata_is_typed() -> Result<(), Error> {
     Ok(())
 }
 
+fn exercise_parsed_profile(parsed: &Profile<'_>) {
+    let _ = parsed.description();
+    let _ = parsed.copyright();
+    let _ = parsed.media_white_point();
+    let _ = parsed.chromatic_adaptation();
+    let _ = parsed.colorants();
+    for (_, tag) in parsed.tags() {
+        assert!(tag.len() >= 8);
+    }
+}
+
 #[test]
 fn deterministic_byte_mutations_do_not_panic() {
     let tag = mab();
@@ -123,14 +134,7 @@ fn deterministic_byte_mutations_do_not_panic() {
             let mut mutated = data.clone();
             mutated[index] ^= 1 << bit;
             if let Ok(parsed) = Profile::parse(&mutated, &limits) {
-                let _ = parsed.description();
-                let _ = parsed.copyright();
-                let _ = parsed.media_white_point();
-                let _ = parsed.chromatic_adaptation();
-                let _ = parsed.colorants();
-                for (_, tag) in parsed.tags() {
-                    assert!(tag.len() >= 8);
-                }
+                exercise_parsed_profile(&parsed);
             }
         }
     }

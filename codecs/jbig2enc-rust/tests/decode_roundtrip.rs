@@ -13,7 +13,7 @@ use common::pbm::{Pbm, assert_pixels_eq};
 use jbig2enc_rust::decode::error::{DecodeError, UnsupportedFeature};
 use jbig2enc_rust::decode::{
     DecodeOptions, DecodedGlobals, DecoderContext, decode_embedded, decode_embedded_with_globals,
-    decode_file, decode_globals,
+    decode_embedded_with_globals_into, decode_file, decode_globals,
 };
 use jbig2enc_rust::jbig2structs::Jbig2Config;
 use jbig2enc_rust::shared::bitmap::MonoBitmap;
@@ -491,4 +491,40 @@ fn property_odd_widths_jbig2dec_agreement() {
             .expect("jbig2dec decode");
         assert_pixels_eq(&native, &jd, &format!("odd w={w} native vs jbig2dec"));
     }
+}
+
+#[test]
+fn embedded_into_rejects_file_magic_and_trims_idle_memory() {
+    let img = random_bitmap(64, 48, 0x3b_dec);
+    let standalone = encode_single_image_lossless(&img.pixels, img.width, img.height, false)
+        .expect("standalone encode");
+    let mut ctx = DecoderContext::default();
+    let opts = DecodeOptions::default();
+    let mut target = MonoBitmap::new(1, 1, false, &opts.limits).expect("target");
+
+    let err = decode_embedded_with_globals_into(
+        &mut target,
+        None,
+        &standalone.page_data,
+        &opts,
+        &mut ctx,
+    )
+    .expect_err("standalone file header must be rejected in embedded mode");
+    assert!(
+        matches!(err, DecodeError::InvalidFileHeader),
+        "expected InvalidFileHeader, got {err:?}"
+    );
+
+    let embedded_ctx = Jbig2Context::with_config(Jbig2Config::lossless(), true);
+    let embedded =
+        encode_single_image_with_config(&img.pixels, img.width, img.height, embedded_ctx)
+            .expect("embedded encode");
+    decode_embedded_with_globals_into(&mut target, None, &embedded.page_data, &opts, &mut ctx)
+        .expect("embedded decode into reused target");
+    assert_pixels_eq(&img, &mono_to_pbm(&target), "embedded_into roundtrip");
+
+    ctx.trim_idle_memory();
+    decode_embedded_with_globals_into(&mut target, None, &embedded.page_data, &opts, &mut ctx)
+        .expect("reused DecoderContext stays valid after trim_idle_memory");
+    assert_pixels_eq(&img, &mono_to_pbm(&target), "embedded_into post-trim");
 }

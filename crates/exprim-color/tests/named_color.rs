@@ -262,6 +262,17 @@ fn rejects_invalid_device_coords_limits_truncation_and_overflow() {
     }
 }
 
+fn exercise_named_color_table(table: &NamedColorTable<'_>) {
+    let _ = table.prefix_str();
+    let _ = table.suffix_str();
+    for entry in table.iter() {
+        let _ = table.full_name(&entry);
+        let _ = table.pcs_lab(&entry);
+        let _ = table.pcs_xyz(&entry);
+        assert!(entry.device_slice().len() <= 15);
+    }
+}
+
 #[test]
 fn deterministic_truncations_and_single_bit_mutations_do_not_panic() {
     let tag = build_ncl2_tag(
@@ -292,14 +303,7 @@ fn deterministic_truncations_and_single_bit_mutations_do_not_panic() {
             if let Ok(parsed) = Profile::parse(&mutated, &limits)
                 && let Ok(Some(table)) = parsed.named_colors()
             {
-                let _ = table.prefix_str();
-                let _ = table.suffix_str();
-                for entry in table.iter() {
-                    let _ = table.full_name(&entry);
-                    let _ = table.pcs_lab(&entry);
-                    let _ = table.pcs_xyz(&entry);
-                    assert!(entry.device_slice().len() <= 15);
-                }
+                exercise_named_color_table(&table);
             }
         }
     }

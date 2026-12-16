@@ -55,7 +55,7 @@ impl DocumentSnapshot {
     /// into one exactly-sized buffer and never changes the result (see
     /// [`crate::structure::decode::decode_stream_to_codec_shared`]). `object`
     /// is the image stream's indirect object id: while an
-    /// [`Self::image_sample_session`] is open, concurrent and overlapping
+    /// `Self::image_sample_session` is open, concurrent and overlapping
     /// decodes of the same object share one decode and one buffer.
     pub fn decode_image_data(
         &self,

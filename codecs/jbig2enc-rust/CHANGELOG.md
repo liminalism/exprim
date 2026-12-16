@@ -1,5 +1,90 @@
 # Changelog
 
+## 0.6.4 — 2026-12-15
+
+SemVer-compatible `0.6.x` release fixing eight latent bugs (`B7`–`B14`),
+upgrading symbol dictionary, text region, and residual compression (`JB2-A`,
+`JB2-B`), overhauling halftone visual fidelity (`JB2-C`), and adding an
+embedded-stream reuse decode API for hosts. Legacy byte-locked presets
+(`Jbig2Config::default()`, `generic()`, `lossless()`, `text()`,
+`text_symbol_unify()`, and `text()` with `refine=true, text_refine=true`),
+`Jbig2Error` variants, `Preset::ALL: [Preset; 8]`, and `EncodeOptions: Eq`
+remain unchanged.
+
+### Bug fixes (`B7`–`B14`)
+
+- **Symbol dictionary `SDTEMPLATE` header encoding (`B7`):** Shifted
+  `sd_template` to T.88 Table 12 bits `10..=11` (`<< 10`) instead of `<< 2`,
+  and emitted 1 AT pair (2 bytes) when `SDTEMPLATE != 0`.
+- **Text region `SBDSOFFSET` (`B8`):** Subtracted `sbdsoffset` when encoding
+  `IADS` in `text_region_refine.rs` and `encode_text_region` to match
+  `encode_text_region_mapped`.
+- **Instance refinement alignment (`B9`):** Converted `(dx, dy)` from
+  `GRDX/GRDY` space into `IARDX/IARDY` space (`desired - rd.div_euclid(2)`) so
+  differently sized prototype and target glyphs align without offset drift.
+- **Planner refinement & residual gating (`B10`):** Fixed `has_residual_region`
+  accounting, gated `SBREFINE = 1` on actual refined instances (preserving
+  legacy `refine` preset output), and removed dead planner branches.
+- **Generic template & AT support (`B11`):** Implemented `GBTEMPLATE = 0..=3`
+  context builders and honored caller-supplied `AT` coordinates (fixing
+  `dict_mmr = false` `AT1 = (-HDPW, 0)`).
+- **Halftone region-local grid origin (`B12`):** Set axis-aligned halftone
+  `HGX`/`HGY` to `(0, 0)` in region-local coordinates instead of double-offsetting
+  by `(region.x, region.y)`.
+- **Default halftone quantization levels (`B13`):** Changed
+  `HalftoneConfig::default().quant_levels_n` from `16` to `17` (`M = 4, N = 17`)
+  so exact 50% (`8/16`) midtones are represented.
+- **Symmetric clustered-dot tie-breaking (`B14`):** Replaced monotonic `atan2`
+  tie-breaking and `.unwrap()` comparisons with symmetric 45° diamond
+  tie-breaking and `f32::total_cmp`.
+
+### Symbol dictionaries & planner (JB2-A: `S1`, `S4`, `S6`–`S7`)
+
+- **Intra-dictionary refinement (`S1`):** Implemented `SDREFAGG = 1` /
+  `REFAGGNINST = 1` family grouping and encoding inside symbol dictionaries for
+  non-legacy symbol presets.
+- **Per-page `IAEX` subsetting & frequency split (`S4`):** Added per-page
+  global `IAEX` subsetting and `[global_hot, local, global_cold]` dictionary
+  ordering under `SharedGlobalWithLocal` while preserving T.88 `(H, W)`
+  monotonicity per dictionary.
+- **Adaptive `SDTEMPLATE` & Hamming-TSP ordering (`S6`):** Selected
+  `SDTEMPLATE = 2` for small and `1` for medium dictionaries, and ordered
+  equal-`(H, W)` symbol groups by greedy nearest-neighbor Hamming similarity.
+- **Planner cost modeling & neighbor order (`S7`):** Added `2^b` `IAID` cliff
+  modeling with batch `k = 1` eviction, `(0, 0, 0)`-first L1 neighbor bucket
+  traversal, and overhead-gated per-instance refinement.
+
+### Text regions & residuals (JB2-B: `S2`, `S3`, `S5`)
+
+- **`REFCORNER = BOTTOMLEFT`, adaptive `SBSTRIPS`, & `TRANSPOSED = 1` (`S2`):**
+  Implemented all four `REFCORNER` modes and `TRANSPOSED = 1` (with vertical
+  column auto-detection), defaulting non-legacy presets to `BOTTOMLEFT` and
+  strip-phase-aligned `SBSTRIPS = 4` or `8`.
+- **Auto-optimized `SBDSOFFSET` (`S3`):** Selected optimal `ds_offset` in
+  `-16..=15` per text region from strip `IADS` histograms.
+- **Residual coding & dense segment numbering (`S5`):** Added `TPGDON = 1`,
+  `GBTEMPLATE = 1..=3`, `MMR = 1` trial selection, agglomerative
+  `pack_residuals` with tight cropping, `SBRTEMPLATE = 1`, and dense sequential
+  residual segment numbers.
+
+### Halftone visual fidelity & API (JB2-C: `H1`–`H5`)
+
+- **Screens, diffusion & edge coding (`H1`–`H5`):** Added `8×8` 45° dual-dot
+  supercells (`M = 8, N = 65, HBPP = 7`), `ToneCurve`, direct grayscale intake
+  without unconditional 3×3 pre-blur, Ostromoukhov + gradient-damped error
+  diffusion, free-slot HVS edge/VQ pattern dictionaries with Gray-code TSP
+  ordering, integer-lattice rotated screens (`HRX`/`HRY`, `HCOMBOP = OR`,
+  `HENABLESKIP = 1`), and optional sparse `XOR` edge-overlay patches.
+- **Additive `0.6.4` facade:** Exposed `HalftonePreset`, `HalftoneOptions`,
+  `HalftoneScreen`, `ToneCurve`, `encode_halftone_gray8`, and
+  `DocumentEncoder::add_halftone_gray8`.
+
+### Decode host seam
+
+- Added `decode::decode_embedded_with_globals_into` (reusing caller-supplied
+  `MonoBitmap` storage while rejecting standalone T.88 `FILE_MAGIC` headers in
+  embedded streams) and `DecoderContext::trim_idle_memory`.
+
 ## 0.6.3 — unreleased
 
 A binding-neutral API, a C ABI, and the Python binding moved into its own

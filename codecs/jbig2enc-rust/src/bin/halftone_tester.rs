@@ -1,8 +1,11 @@
 use anyhow::{Context, Result, anyhow, bail};
 use clap::{Parser, ValueEnum};
 use image::GrayImage;
+use jbig2enc_rust::Polarity;
 use jbig2enc_rust::jbig2halftone::{
-    encode_halftone_document_auto, encode_halftone_pdf_split_auto, halftone_bilevel_preview,
+    HalftoneOptions, HalftonePreset, ToneCurve, encode_halftone_document_auto,
+    encode_halftone_gray8, encode_halftone_pdf_split_auto, halftone_bilevel_preview,
+    halftone_gray8_preview,
 };
 use jbig2enc_rust::jbig2structs::GenericRegionParams;
 use jbig2enc_rust::jbig2structs::Jbig2Config;
@@ -16,6 +19,21 @@ enum DitherMode {
     Threshold,
     Ordered,
     Floyd,
+}
+
+#[derive(Clone, Debug, ValueEnum)]
+enum PresetArg {
+    Default4x4,
+    DualDot8x8,
+    EdgeVq8x8,
+    Rotated45,
+}
+
+#[derive(Clone, Debug, ValueEnum)]
+enum ToneCurveArg {
+    Srgb,
+    Linear,
+    Gamma,
 }
 
 #[derive(Clone, Debug, ValueEnum)]
@@ -56,22 +74,39 @@ struct Args {
     #[arg(long, default_value = "halftone-preview.pbm")]
     preview_pbm: PathBuf,
 
-    #[arg(long, value_enum, default_value = "floyd")]
-    dither: DitherMode,
+    /// Optional bilevel pre-dither diagnostic; omitted by default so grayscale
+    /// inputs go directly into the halftone quantizer without double-dithering.
+    #[arg(long, value_enum)]
+    dither: Option<DitherMode>,
+
+    #[arg(long, value_enum, default_value = "default4x4")]
+    preset: PresetArg,
+
+    #[arg(long, value_enum, default_value = "srgb")]
+    tone_curve: ToneCurveArg,
+
+    #[arg(long, default_value_t = 2.2)]
+    gamma: f32,
 
     #[arg(long, default_value_t = 160)]
     threshold: u8,
 
-    #[arg(long, default_value_t = 4)]
-    grid_size: u32,
+    #[arg(long)]
+    grid_size: Option<u32>,
 
-    #[arg(long, default_value_t = 16)]
-    levels: u32,
+    #[arg(long)]
+    levels: Option<u32>,
+
+    #[arg(long)]
+    edge_vq_slots: Option<usize>,
+
+    #[arg(long)]
+    edge_overlay: bool,
 
     #[arg(long, default_value_t = 300)]
     dpi: u32,
 
-    #[arg(long, default_value_t = 0.5)]
+    #[arg(long, default_value_t = 0.0)]
     sharpening: f32,
 
     #[arg(long, default_value_t = 0)]
@@ -87,65 +122,108 @@ struct Args {
     dict_coding: DictCodingMode,
 }
 
+fn build_halftone_options(args: &Args) -> HalftoneOptions {
+    let preset = match args.preset {
+        PresetArg::Default4x4 => HalftonePreset::Default4x4,
+        PresetArg::DualDot8x8 => HalftonePreset::DualDot8x8,
+        PresetArg::EdgeVq8x8 => HalftonePreset::EdgeVq8x8,
+        PresetArg::Rotated45 => HalftonePreset::Rotated45,
+    };
+    let tone_curve = match args.tone_curve {
+        ToneCurveArg::Srgb => ToneCurve::SrgbLuminance,
+        ToneCurveArg::Linear => ToneCurve::LinearInk,
+        ToneCurveArg::Gamma => ToneCurve::Gamma(args.gamma),
+    };
+    let mut opts = HalftoneOptions::from_preset(preset)
+        .with_tone_curve(tone_curve)
+        .with_polarity(Polarity::ZeroIsBlack)
+        .with_edge_overlay(args.edge_overlay)
+        .with_sharpening_l(args.sharpening)
+        .with_template(args.template)
+        .with_lossless(args.lossless)
+        .with_gray_mmr(matches!(args.gray_coding, GrayCodingMode::Mmr))
+        .with_dict_mmr(matches!(args.dict_coding, DictCodingMode::Mmr))
+        .with_dpi(args.dpi);
+    if let Some(m) = args.grid_size {
+        opts = opts.with_grid_size_m(m);
+    }
+    if let Some(n) = args.levels {
+        opts = opts.with_quant_levels_n(n);
+    }
+    if let Some(slots) = args.edge_vq_slots {
+        opts = opts.with_edge_vq_slots(slots);
+    }
+    opts
+}
+
 fn main() -> Result<()> {
     let args = Args::parse();
 
     let gray = image::open(&args.input)
         .with_context(|| format!("failed to open {}", args.input.display()))?
         .to_luma8();
+    let (w, h) = (gray.width(), gray.height());
 
-    let prepared = prepare_bilevel(&gray, &args.dither, args.threshold);
-    let bitimage =
-        binary_pixels_to_bitimage(&prepared, gray.width() as usize, gray.height() as usize)
+    if let Some(dither_mode) = &args.dither {
+        let prepared = prepare_bilevel(&gray, dither_mode, args.threshold);
+        let bitimage = binary_pixels_to_bitimage(&prepared, w as usize, h as usize)
             .map_err(|e| anyhow!(e))?;
-    write_pbm(
-        &args.prepared_pbm,
-        &prepared,
-        gray.width() as usize,
-        gray.height() as usize,
-    )?;
+        write_pbm(&args.prepared_pbm, &prepared, w as usize, h as usize)?;
 
-    let mut config = Jbig2Config::default();
-    config.want_full_headers = true;
-    config.symbol_mode = false;
-    config.refine = false;
-    config.generic.dpi = args.dpi;
-    config.dpi = args.dpi;
-    config.halftone.grid_size_m = args.grid_size;
-    config.halftone.quant_levels_n = args.levels;
-    config.halftone.sharpening_l = args.sharpening;
-    config.halftone.template = args.template;
-    config.halftone.lossless = args.lossless;
-    config.halftone.gray_mmr = matches!(args.gray_coding, GrayCodingMode::Mmr);
-    config.halftone.dict_mmr = matches!(args.dict_coding, DictCodingMode::Mmr);
+        let mut config = Jbig2Config::default();
+        config.want_full_headers = true;
+        config.symbol_mode = false;
+        config.refine = false;
+        config.generic.dpi = args.dpi;
+        config.dpi = args.dpi;
+        config.halftone.grid_size_m = args.grid_size.unwrap_or(4);
+        config.halftone.quant_levels_n = args.levels.unwrap_or(17);
+        config.halftone.sharpening_l = args.sharpening;
+        config.halftone.template = args.template;
+        config.halftone.lossless = args.lossless;
+        config.halftone.gray_mmr = matches!(args.gray_coding, GrayCodingMode::Mmr);
+        config.halftone.dict_mmr = matches!(args.dict_coding, DictCodingMode::Mmr);
 
-    let region = GenericRegionParams::new(gray.width(), gray.height(), args.dpi);
+        let region = GenericRegionParams::new(w, h, args.dpi);
+        let standalone = encode_halftone_document_auto(&bitimage, &config, &region, 0, Some(1))
+            .context("failed to encode standalone halftone JBIG2 document")?;
+        fs::write(&args.output, &standalone)
+            .with_context(|| format!("failed to write {}", args.output.display()))?;
 
-    let standalone = encode_halftone_document_auto(&bitimage, &config, &region, 0, Some(1))
-        .context("failed to encode standalone halftone JBIG2 document")?;
-    fs::write(&args.output, &standalone)
-        .with_context(|| format!("failed to write {}", args.output.display()))?;
+        let (globals, fragment) =
+            encode_halftone_pdf_split_auto(&bitimage, &config, &region, 1, Some(1))
+                .context("failed to encode JBIG2 halftone PDF split stream")?;
+        create_pdf(&args.pdf_output, Some(&globals), &fragment, w, h, args.dpi)?;
+        if let Ok(preview) = halftone_bilevel_preview(&bitimage, &config) {
+            write_bitimage_pbm(&args.preview_pbm, &preview)?;
+        }
+        println!("prepared: {}", args.prepared_pbm.display());
+    } else {
+        let opts = build_halftone_options(&args);
+        let raw_gray = gray.as_raw();
+        let standalone = encode_halftone_gray8(w, h, raw_gray, w as usize, &opts, false)
+            .map_err(|e| anyhow!(e))?;
+        fs::write(&args.output, &standalone.page_data)
+            .with_context(|| format!("failed to write {}", args.output.display()))?;
 
-    let (globals, fragment) =
-        encode_halftone_pdf_split_auto(&bitimage, &config, &region, 1, Some(1))
-            .context("failed to encode JBIG2 halftone PDF split stream")?;
-    create_pdf(
-        &args.pdf_output,
-        Some(&globals),
-        &fragment,
-        gray.width(),
-        gray.height(),
-        args.dpi,
-    )?;
-
-    if let Ok(preview) = halftone_bilevel_preview(&bitimage, &config) {
-        write_bitimage_pbm(&args.preview_pbm, &preview)?;
+        let split = encode_halftone_gray8(w, h, raw_gray, w as usize, &opts, true)
+            .map_err(|e| anyhow!(e))?;
+        create_pdf(
+            &args.pdf_output,
+            split.global_data.as_deref(),
+            &split.page_data,
+            w,
+            h,
+            args.dpi,
+        )?;
+        if let Ok(preview) = halftone_gray8_preview(w, h, raw_gray, w as usize, &opts) {
+            write_bitimage_pbm(&args.preview_pbm, &preview)?;
+        }
     }
 
     run_jbig2dec(&args.output, &args.decoded_pbm)?;
     run_pdftoppm(&args.pdf_output)?;
 
-    println!("prepared: {}", args.prepared_pbm.display());
     println!("jb2: {}", args.output.display());
     println!("decoded: {}", args.decoded_pbm.display());
     println!("pdf: {}", args.pdf_output.display());

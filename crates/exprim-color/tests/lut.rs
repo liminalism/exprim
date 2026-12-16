@@ -447,6 +447,24 @@ fn fill_identity_u8_tables(slice: &mut [u8]) {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum StageKind {
+    Curves(usize),
+    Matrix,
+    Clut,
+}
+
+fn stage_kinds(stages: &[LutStage<'_>]) -> Vec<StageKind> {
+    stages
+        .iter()
+        .map(|stage| match stage {
+            LutStage::Curves(c) => StageKind::Curves(c.len()),
+            LutStage::Matrix(_) => StageKind::Matrix,
+            LutStage::Clut(_) => StageKind::Clut,
+        })
+        .collect()
+}
+
 #[test]
 fn mab_mba_stage_ordering_and_intent_fallback() -> Result<(), Error> {
     // Full 4->3 mAB (A -> CLUT -> M -> Matrix -> B) and 3->4 mBA (B -> Matrix -> M -> CLUT -> A).
@@ -500,13 +518,16 @@ fn mab_mba_stage_ordering_and_intent_fallback() -> Result<(), Error> {
         return Err(Error::Directory);
     };
     assert_eq!(a2b_sig, *b"A2B0");
-    let a2b_stages = a2b_lut.stages(*b"CMYK");
-    assert_eq!(a2b_stages.len(), 5);
-    assert!(matches!(a2b_stages[0], LutStage::Curves(ref c) if c.len() == 4));
-    assert!(matches!(a2b_stages[1], LutStage::Clut(_)));
-    assert!(matches!(a2b_stages[2], LutStage::Curves(ref c) if c.len() == 3));
-    assert!(matches!(a2b_stages[3], LutStage::Matrix(_)));
-    assert!(matches!(a2b_stages[4], LutStage::Curves(ref c) if c.len() == 3));
+    assert_eq!(
+        stage_kinds(&a2b_lut.stages(*b"CMYK")),
+        [
+            StageKind::Curves(4),
+            StageKind::Clut,
+            StageKind::Curves(3),
+            StageKind::Matrix,
+            StageKind::Curves(3),
+        ]
+    );
 
     let Some(DeviceTransform::Lut {
         signature: b2a_sig,
@@ -516,13 +537,16 @@ fn mab_mba_stage_ordering_and_intent_fallback() -> Result<(), Error> {
         return Err(Error::Directory);
     };
     assert_eq!(b2a_sig, *b"B2A0");
-    let b2a_stages = b2a_lut.stages(*b"Lab ");
-    assert_eq!(b2a_stages.len(), 5);
-    assert!(matches!(b2a_stages[0], LutStage::Curves(ref c) if c.len() == 3));
-    assert!(matches!(b2a_stages[1], LutStage::Matrix(_)));
-    assert!(matches!(b2a_stages[2], LutStage::Curves(ref c) if c.len() == 3));
-    assert!(matches!(b2a_stages[3], LutStage::Clut(_)));
-    assert!(matches!(b2a_stages[4], LutStage::Curves(ref c) if c.len() == 4));
+    assert_eq!(
+        stage_kinds(&b2a_lut.stages(*b"Lab ")),
+        [
+            StageKind::Curves(3),
+            StageKind::Matrix,
+            StageKind::Curves(3),
+            StageKind::Clut,
+            StageKind::Curves(4),
+        ]
+    );
 
     // DeviceLink profiles always use A2B0 and expose no reverse B2A transform.
     let mut link = vec![0u8; 164];
@@ -605,7 +629,7 @@ fn reference_data_dir() -> std::path::PathBuf {
     for candidate in [
         manifest.join("../../reference-data"),
         manifest.join("../reference-data"),
-        std::path::PathBuf::from(r"D:\projects\color-print-project\reference-data"),
+        manifest.join("../../../color-print-project/reference-data"),
     ] {
         if candidate.is_dir() {
             return candidate;

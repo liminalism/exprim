@@ -13,7 +13,9 @@ pub mod counters;
 use crate::error::{Jp2LamError, Result};
 use crate::j2k::CodestreamParts;
 use crate::jp2;
-use crate::model::{EncodeOptions, Image, ImageView, OutputFormat, PerceptualTarget, RateControl};
+use crate::model::{
+    EncodeOptions, EncodeRequest, Image, ImageView, OutputFormat, PerceptualTarget, RateControl,
+};
 use backend::{CodestreamBackend, NativeBackend};
 use context::EncodeContext;
 use std::io::Write;
@@ -119,6 +121,24 @@ pub fn encode_view(image: ImageView<'_>, options: &EncodeOptions) -> Result<Vec<
     })
 }
 
+pub fn encode_with_request(image: &Image, request: &EncodeRequest<'_>) -> Result<Vec<u8>> {
+    encode_view_with_request(image.as_view()?, request)
+}
+
+pub fn encode_view_with_request(
+    image: ImageView<'_>,
+    request: &EncodeRequest<'_>,
+) -> Result<Vec<u8>> {
+    with_thread_limit(&request.base.resource_limits, || {
+        let resampled = display_resampled_source_for_request(&image, request)?;
+        encode_prepared_view(&prepared_context_with_request(
+            &image,
+            resampled.as_ref(),
+            request,
+        )?)
+    })
+}
+
 /// Runs `work` on a dedicated Rayon pool of
 /// [`ResourceLimits::max_threads`](crate::ResourceLimits::max_threads) workers
 /// when the caller set a limit, so the limit bounds every parallel stage (DWT,
@@ -154,6 +174,24 @@ fn prepared_context<'a>(
             image.clone(),
             &plain_when_display_is_identity(image, options),
         ),
+    }
+}
+
+fn prepared_context_with_request<'a>(
+    image: &ImageView<'a>,
+    resampled: Option<&'a Image>,
+    request: &EncodeRequest<'a>,
+) -> Result<EncodeContext<'a>> {
+    match resampled {
+        Some(small) => Ok(
+            EncodeContext::new_view_with_request(small.as_view()?, request)?
+                .with_metric_reference(image.clone()),
+        ),
+        None => {
+            let mut adjusted = request.clone();
+            adjusted.base = plain_when_display_is_identity(image, &request.base);
+            EncodeContext::new_view_with_request(image.clone(), &adjusted)
+        }
     }
 }
 
@@ -201,12 +239,16 @@ fn display_resampled_source(
     let Some(display) = target.display.filter(|profile| profile.resample_source) else {
         return Ok(None);
     };
-    // Subsampled or deep components would need their own geometry; the
-    // perceptual lane is 8-bit gray/sRGB anyway, so leave anything else alone.
+    if !matches!(
+        image.colorspace.encoding_domain(),
+        crate::model::ColorSpace::Gray | crate::model::ColorSpace::Srgb
+    ) {
+        return Ok(None);
+    }
     if image.components.iter().any(|component| {
         component.dx != 1
             || component.dy != 1
-            || component.precision != 8
+            || !(8..=16).contains(&component.precision)
             || component.signed
             || component.width != image.width
             || component.height != image.height
@@ -218,6 +260,20 @@ fn display_resampled_source(
         return Ok(None);
     }
     box_downscale_view(image, width, height).map(Some)
+}
+
+fn display_resampled_source_for_request(
+    image: &ImageView<'_>,
+    request: &EncodeRequest<'_>,
+) -> Result<Option<Image>> {
+    if request.color_space.is_some()
+        || request.color_encoding.is_some()
+        || request.linear_transform.is_some()
+        || request.component_transforms.is_some()
+    {
+        return Ok(None);
+    }
+    display_resampled_source(image, &request.base)
 }
 
 /// Horizontal pass of [`box_downscale_view`]: each output sample is its
@@ -235,18 +291,42 @@ fn box_filter_row(out: &mut [f32], row: &[f32], xmap: &[(usize, Vec<f32>)]) {
 /// Vertical pass of [`box_downscale_view`] for one output row: weights the
 /// horizontally filtered rows `start..` of `temp` per column and encodes the
 /// result back to sRGB codes.
-fn box_filter_column_taps(out: &mut [i32], temp: &[f32], start: usize, weights: &[f32]) {
+fn box_filter_column_taps(
+    out: &mut [i32],
+    temp: &[f32],
+    start: usize,
+    weights: &[f32],
+    precision: u32,
+) {
     let dst_width = out.len();
     for (x, slot) in out.iter_mut().enumerate() {
         let mut acc = 0.0f32;
         for (offset, weight) in weights.iter().enumerate() {
             acc += temp[(start + offset) * dst_width + x] * weight;
         }
-        *slot = i32::from(ssim::linear_to_srgb8(acc));
+        *slot = ssim::linear_to_srgb_code(acc, precision);
     }
 }
 
-/// Area-average an 8-bit image down to `width` x `height`, one plane at a time.
+fn linear_row_any(
+    component: &crate::model::ComponentView<'_>,
+    y: u32,
+    lut: &[f32; 256],
+    out: &mut [f32],
+) -> Result<()> {
+    if component.precision == 8 && !component.signed {
+        return ssim::linear_row(component, y, lut, out);
+    }
+    for (x, slot) in out.iter_mut().enumerate() {
+        let sample = component
+            .sample_at(x as u32, y)
+            .ok_or_else(|| Jp2LamError::InvalidInput("sample out of range".into()))?;
+        *slot = ssim::srgb_sample_to_linear(sample, component.precision);
+    }
+    Ok(())
+}
+
+/// Area-average an 8..=16-bit image down to `width` x `height`, one plane at a time.
 ///
 /// The averaging is in linear light, exactly like the metric's display
 /// conditioner: averaging gamma-encoded codes instead would darken every edge,
@@ -265,14 +345,14 @@ fn box_downscale_view(image: &ImageView<'_>, width: u32, height: u32) -> Result<
     let mut components = Vec::with_capacity(image.components.len());
     for source in &image.components {
         for y in 0..image.height {
-            ssim::linear_row(source, y, lut, &mut row)?;
+            linear_row_any(source, y, lut, &mut row)?;
             let out = &mut temp[y as usize * dst_width..(y as usize + 1) * dst_width];
             box_filter_row(out, &row, &xmap);
         }
         let mut data = vec![0i32; dst_width * height as usize];
         for (y, (start, weights)) in ymap.iter().enumerate() {
             let out = &mut data[y * dst_width..(y + 1) * dst_width];
-            box_filter_column_taps(out, &temp, *start, weights);
+            box_filter_column_taps(out, &temp, *start, weights, source.precision);
         }
         components.push(crate::model::Component {
             data,
@@ -300,16 +380,37 @@ fn encode_prepared_view(context: &EncodeContext<'_>) -> Result<Vec<u8>> {
             "native backend does not support this lane".to_string(),
         ));
     }
-    let backend_codestream = native.encode_codestream(context)?;
-    CodestreamParts::parse_single_tile(&backend_codestream)?;
-    let codestream = backend_codestream;
-
+    let (parts, emit_plan) = native.prepare_codestream_parts_and_plan(context)?;
+    let codestream_len = parts.byte_len(&emit_plan)?;
     let output = match context.plan.output_format {
-        OutputFormat::J2k => Ok(codestream),
-        OutputFormat::Jp2 => {
-            jp2::wrap_codestream_view(&context.image, &context.plan.color_encoding, &codestream)
+        OutputFormat::J2k => {
+            let mut out = Vec::with_capacity(codestream_len);
+            parts.write_to(&emit_plan, &mut out)?;
+            out
         }
-    }?;
+        OutputFormat::Jp2 => {
+            let roles = context.plan.channel_roles.as_deref();
+            let header_len = jp2::jp2_header_len_extended(
+                &context.image,
+                &context.plan.extended_color_encoding,
+                roles,
+                codestream_len,
+            )?;
+            let total_len = header_len.checked_add(codestream_len).ok_or_else(|| {
+                Jp2LamError::EncodeFailed("JP2 output length overflow".into())
+            })?;
+            let mut out = Vec::with_capacity(total_len);
+            jp2::write_jp2_header_extended(
+                &context.image,
+                &context.plan.extended_color_encoding,
+                roles,
+                codestream_len,
+                &mut out,
+            )?;
+            parts.write_to(&emit_plan, &mut out)?;
+            out
+        }
+    };
     counters::record_output_buffer(output.capacity());
     Ok(output)
 }
@@ -335,38 +436,35 @@ pub fn encode_view_to_writer<W: Write>(
     prepared.write_to(writer)
 }
 
+pub fn encode_view_to_writer_with_request<W: Write>(
+    image: ImageView<'_>,
+    request: &EncodeRequest<'_>,
+    writer: &mut W,
+) -> Result<()> {
+    let prepared = with_thread_limit(&request.base.resource_limits, || {
+        let resampled = display_resampled_source_for_request(&image, request)?;
+        let context = prepared_context_with_request(&image, resampled.as_ref(), request)?;
+        prepare_writer_output(&context)
+    })?;
+    prepared.write_to(writer)
+}
+
 /// Everything the writer path computes before it touches the writer, so the
 /// compute half can run on a thread-limited pool without requiring `W: Send`.
-enum PreparedOutput {
-    /// A complete J2K or JP2 byte stream (the perceptual path builds it whole).
-    Bytes(Vec<u8>),
-    /// Store-backed codestream parts, streamed after an optional JP2 header.
-    Parts {
-        jp2_header: Option<Vec<u8>>,
-        parts: CodestreamParts,
-        emit_plan: Box<crate::plan::EncodingPlan>,
-    },
+struct PreparedOutput {
+    jp2_header: Option<Vec<u8>>,
+    parts: CodestreamParts,
+    emit_plan: Box<crate::plan::EncodingPlan>,
 }
 
 impl PreparedOutput {
     fn write_to<W: Write>(self, writer: &mut W) -> Result<()> {
-        match self {
-            Self::Bytes(bytes) => writer
-                .write_all(&bytes)
-                .map_err(|err| Jp2LamError::Io(err.to_string())),
-            Self::Parts {
-                jp2_header,
-                parts,
-                emit_plan,
-            } => {
-                if let Some(header) = jp2_header {
-                    writer
-                        .write_all(&header)
-                        .map_err(|err| Jp2LamError::Io(err.to_string()))?;
-                }
-                parts.write_to(&emit_plan, writer)
-            }
+        if let Some(header) = self.jp2_header {
+            writer
+                .write_all(&header)
+                .map_err(|err| Jp2LamError::Io(err.to_string()))?;
         }
+        self.parts.write_to(&self.emit_plan, writer)
     }
 }
 
@@ -378,31 +476,24 @@ fn prepare_writer_output(context: &EncodeContext<'_>) -> Result<PreparedOutput> 
             "native backend does not support this lane".to_string(),
         ));
     }
-    if context.plan.perceptual.is_some() {
-        let j2k = native.encode_codestream(context)?;
-        return Ok(PreparedOutput::Bytes(match context.plan.output_format {
-            OutputFormat::J2k => j2k,
-            OutputFormat::Jp2 => {
-                jp2::wrap_codestream_view(&context.image, &context.plan.color_encoding, &j2k)?
-            }
-        }));
-    }
-    let parts = native.prepare_codestream_parts(context)?;
-    let emit_plan = Box::new(native.emit_plan(&context.plan));
+    let (parts, emit_plan_val) = native.prepare_codestream_parts_and_plan(context)?;
+    let emit_plan = Box::new(emit_plan_val);
     let jp2_header = match context.plan.output_format {
         OutputFormat::J2k => None,
         OutputFormat::Jp2 => {
+            let roles = context.plan.channel_roles.as_deref();
             let mut header = Vec::new();
-            jp2::write_jp2_header_for_view(
+            jp2::write_jp2_header_extended(
                 &context.image,
-                &context.plan.color_encoding,
+                &context.plan.extended_color_encoding,
+                roles,
                 parts.byte_len(&emit_plan)?,
                 &mut header,
             )?;
             Some(header)
         }
     };
-    Ok(PreparedOutput::Parts {
+    Ok(PreparedOutput {
         jp2_header,
         parts,
         emit_plan,

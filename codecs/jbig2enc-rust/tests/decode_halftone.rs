@@ -317,3 +317,130 @@ fn pattern_dict_graymax_overflow_is_typed_error() {
         Ok(_) => panic!("expected a limit/overflow error, got Ok"),
     }
 }
+
+fn count_black_in_cols(bm: &MonoBitmap, x0: u32, x1: u32, h: u32) -> usize {
+    let mut count = 0usize;
+    for y in 0..h {
+        for x in x0..x1 {
+            if bm.get(x, y) {
+                count += 1;
+            }
+        }
+    }
+    count
+}
+
+/// B11: Arithmetic pattern dictionary (`dict_mmr = false`) with `template` 0..=3
+/// must actually sample `AT1 = (-HDPW, 0)` and roundtrip cleanly without corrupting
+/// the pattern dictionary.
+#[test]
+fn halftone_dict_arith_all_templates_roundtrip() {
+    let (w, h) = (64u32, 64u32);
+    let img = gradient_bitimage(w, h);
+    let opts = DecodeOptions::default();
+
+    for template in 0u8..=3 {
+        for gray_mmr in [false, true] {
+            let mut cfg = halftone_config(false, gray_mmr, false);
+            cfg.halftone.template = template;
+            cfg.halftone.quant_levels_n = 17;
+            let region = GenericRegionParams::new(w, h, 300);
+            let stream = encode_halftone_document_auto(&img, &cfg, &region, 0, Some(1)).unwrap();
+
+            let doc = decode_file(&stream, &opts)
+                .unwrap_or_else(|e| panic!("t={template} gray_mmr={gray_mmr} native: {e}"));
+            let bm = doc.first_page().expect("a page");
+            assert_eq!(bm.width(), w);
+            assert_eq!(bm.height(), h);
+
+            let left_black = count_black_in_cols(bm, 0, 16, h);
+            let right_black = count_black_in_cols(bm, 48, 64, h);
+            assert!(
+                left_black < 300 && right_black > 700,
+                "t={template} gray_mmr={gray_mmr}: corrupted gradient left={left_black} right={right_black}"
+            );
+
+            if let Some(res) = oracle::decode_standalone(&stream) {
+                let jd = res.unwrap_or_else(|e| panic!("t={template} jbig2dec: {e}"));
+                let native = mono_to_pbm(bm);
+                assert_pixels_eq(&native, &jd, &format!("dict arith t={template} gray_mmr={gray_mmr}"));
+            }
+        }
+    }
+}
+
+/// B12: A sub-page halftone region placed at `(x=40, y=32)` on a `200x200` page
+/// must use region-local `HGX=0, HGY=0` so decoded ink lands strictly inside
+/// `(40..88, 32..80)` rather than double-offset to `(80, 64)`.
+#[test]
+fn halftone_subpage_region_origin_no_double_offset() {
+    let (page_w, page_h) = (200u32, 200u32);
+    let (reg_w, reg_h, reg_x, reg_y) = (48u32, 48u32, 40u32, 32u32);
+
+    let mut img = BitImage::new(reg_w, reg_h).unwrap();
+    for y in 0..reg_h {
+        for x in 0..reg_w {
+            img.set(x, y, true);
+        }
+    }
+
+    let mut cfg = halftone_config(true, false, false);
+    cfg.halftone.quant_levels_n = 17;
+    let mut region = GenericRegionParams::new(reg_w, reg_h, 300);
+    region.x = reg_x;
+    region.y = reg_y;
+
+    let (dict_seg, ht_seg) =
+        jbig2enc_rust::jbig2halftone::encode_halftone_region(&img, &cfg, &region, 1, 2, Some(1))
+            .unwrap();
+
+    let page_info = Segment {
+        number: 0,
+        seg_type: SegmentType::PageInformation,
+        deferred_non_retain: false,
+        retain_flags: 0,
+        page_association_type: 0,
+        referred_to: vec![],
+        page: Some(1),
+        payload: PageInfo {
+            width: page_w,
+            height: page_h,
+            xres: 300,
+            yres: 300,
+            default_pixel: false,
+            ..Default::default()
+        }
+        .to_bytes(),
+    };
+    let end_page = Segment {
+        number: 3,
+        seg_type: SegmentType::EndOfPage,
+        deferred_non_retain: false,
+        retain_flags: 0,
+        page_association_type: 0,
+        referred_to: vec![],
+        page: Some(1),
+        payload: Vec::new(),
+    };
+
+    let mut stream = Vec::new();
+    page_info.write_into(&mut stream).unwrap();
+    dict_seg.write_into(&mut stream).unwrap();
+    ht_seg.write_into(&mut stream).unwrap();
+    end_page.write_into(&mut stream).unwrap();
+
+    let bm = decode_embedded(None, &stream, &DecodeOptions::default()).expect("native decode");
+    assert_eq!(bm.width(), page_w);
+    assert_eq!(bm.height(), page_h);
+
+    for y in 0..page_h {
+        for x in 0..page_w {
+            let inside = x >= reg_x && x < reg_x + reg_w && y >= reg_y && y < reg_y + reg_h;
+            assert_eq!(
+                bm.get(x, y),
+                inside,
+                "pixel ({x},{y}) expected inside={inside}"
+            );
+        }
+    }
+}

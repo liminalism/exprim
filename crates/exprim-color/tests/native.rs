@@ -577,17 +577,21 @@ fn channel_mismatch_and_single_bit_mutations_never_panic() -> TestResult {
         0u16, 16384, 32768, 65535, 32768, 0, 12345, 54321, 0, 65535, 65535, 65535,
     ];
     for seed in &seeds {
-        for idx in (0..seed.len()).step_by(3) {
-            for bit in [0u8, 3, 7] {
-                let mut mutated = seed.clone();
-                mutated[idx] ^= 1 << bit;
-                if let Ok(parsed) = Profile::parse(&mutated, &limits) {
-                    exercise_mutated_profile(&parsed, &lab, &sample_in);
-                }
+        sweep_single_bit_mutations(seed, &lab, &sample_in, &limits);
+    }
+    Ok(())
+}
+
+fn sweep_single_bit_mutations(seed: &[u8], lab: &Profile<'_>, sample_in: &[u16], limits: &Limits) {
+    for idx in (0..seed.len()).step_by(3) {
+        for bit in [0u8, 3, 7] {
+            let mut mutated = seed.to_vec();
+            mutated[idx] ^= 1 << bit;
+            if let Ok(parsed) = Profile::parse(&mutated, limits) {
+                exercise_mutated_profile(&parsed, lab, sample_in);
             }
         }
     }
-    Ok(())
 }
 
 fn exercise_mutated_profile(parsed: &Profile<'_>, lab: &Profile<'_>, sample_in: &[u16]) {
@@ -654,14 +658,7 @@ fn clut_interpolation_preserves_rgb_diagonal_and_lab_vertical_neutral() -> TestR
     for il in 0..3usize {
         for ia in 0..3usize {
             for ib in 0..3usize {
-                let (c, m, y, k) = if ia == 1 && ib == 1 {
-                    (0u16, 0u16, 0u16, ((2 - il) * 65535 / 2) as u16)
-                } else {
-                    (40000u16, 30000u16, 20000u16, 10000u16)
-                };
-                for val in [c, m, y, k] {
-                    mba.extend_from_slice(&val.to_be_bytes());
-                }
+                push_vertical_neutral_clut_entry(&mut mba, il, ia, ib);
             }
         }
     }
@@ -703,4 +700,15 @@ fn clut_interpolation_preserves_rgb_diagonal_and_lab_vertical_neutral() -> TestR
     assert!(out[7].abs_diff(32768) <= 2, "{:?}", &out[4..8]);
     assert!(out[11].abs_diff(16384) <= 2, "{:?}", &out[8..12]);
     Ok(())
+}
+
+fn push_vertical_neutral_clut_entry(mba: &mut Vec<u8>, il: usize, ia: usize, ib: usize) {
+    let entry = if ia == 1 && ib == 1 {
+        [0u16, 0, 0, ((2 - il) * 65535 / 2) as u16]
+    } else {
+        [40000u16, 30000, 20000, 10000]
+    };
+    for val in entry {
+        mba.extend_from_slice(&val.to_be_bytes());
+    }
 }

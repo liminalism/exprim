@@ -5,7 +5,11 @@
 //! first contiguous codestream box (`jp2c`, I.5.4).
 
 use crate::error::{Jp2LamError, Result};
-use crate::model::{ColorEncoding, ColorSpace, IccComponentModel};
+use crate::model::{
+    ChannelRole, ColorEncoding, ColorSpace, ContainerConformance, ExtendedColorEncoding,
+    ExtendedColorSpace, ExtendedIccComponentModel, IccComponentModel, MAX_CODESTREAM_COMPONENTS,
+    validate_any_icc_for_decode, validate_icc_header,
+};
 use std::sync::Arc;
 
 const BOX_SIGNATURE: [u8; 4] = *b"jP  ";
@@ -22,6 +26,7 @@ const BOX_CODESTREAM: [u8; 4] = *b"jp2c";
 const JP2_SIGNATURE_PAYLOAD: [u8; 4] = [0x0d, 0x0a, 0x87, 0x0a];
 const JP2_COMPRESSION_TYPE_J2K: u8 = 7;
 const ENUM_CMYK: u32 = 12;
+const ENUM_CIELAB: u32 = 14;
 const ENUM_SRGB: u32 = 16;
 const ENUM_GRAY: u32 = 17;
 const ENUM_SYCC: u32 = 18;
@@ -30,6 +35,7 @@ const ENUM_SYCC: u32 = 18;
 pub(crate) struct ParsedJp2<'a> {
     pub(crate) header: Jp2Header,
     pub(crate) codestream: &'a [u8],
+    pub(crate) raw_icc: Option<&'a [u8]>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -41,6 +47,9 @@ pub(crate) struct Jp2Header {
     pub(crate) component_depths: Vec<(u8, bool)>,
     pub(crate) colorspace: ColorSpace,
     pub(crate) color_encoding: ColorEncoding,
+    pub(crate) extended_colorspace: ExtendedColorSpace,
+    pub(crate) extended_color_encoding: ExtendedColorEncoding,
+    pub(crate) channel_roles: Vec<ChannelRole>,
     pub(crate) has_ipr_metadata: bool,
     /// A resolved `pclr`+`cmap` palette, when the single decoded index
     /// component must be expanded into the container's output channels.
@@ -122,15 +131,17 @@ pub(crate) fn parse_jp2_with_options(bytes: &[u8], options: ParseOptions) -> Res
     let mut header = None;
     let mut codestream = None;
     let mut pclr_payload = None;
+    let mut raw_icc = None;
     // cmap may appear inside jp2h (spec) or as a top-level box (some encoders);
     // a top-level cmap wins only if jp2h did not carry one.
     let mut top_level_cmap = None;
     while let Some(box_) = cursor.next_box()? {
         match box_.box_type {
             BOX_JP2_HEADER => {
-                let (parsed, pclr, cmap) = parse_jp2_header(box_.payload, options.retain_icc)?;
+                let (parsed, pclr, cmap, icc) = parse_jp2_header(box_.payload, options.retain_icc)?;
                 header = Some(parsed);
                 pclr_payload = pclr;
+                raw_icc = icc;
                 if cmap.is_some() {
                     top_level_cmap = cmap;
                 }
@@ -163,15 +174,38 @@ pub(crate) fn parse_jp2_with_options(bytes: &[u8], options: ParseOptions) -> Res
     // channel count so the expanded channels pass through and match OpenJPEG,
     // instead of rejecting the stream on the colr/pclr disagreement. A count with
     // no standard enumerated space is left for the decode-scope check to reject.
-    if let Some(palette) = &header.palette {
-        header.colorspace = match palette.channel_count() {
-            1 => ColorSpace::Gray,
-            3 => ColorSpace::Srgb,
-            4 => ColorSpace::Cmyk,
-            _ => header.colorspace,
-        };
+    if let Some(count) = header.palette.as_ref().map(Palette::channel_count) {
+        apply_palette_colorspace(&mut header, count);
     }
-    Ok(ParsedJp2 { header, codestream })
+    Ok(ParsedJp2 {
+        header,
+        codestream,
+        raw_icc,
+    })
+}
+
+fn apply_palette_colorspace(header: &mut Jp2Header, channel_count: usize) {
+    match channel_count {
+        1 => {
+            header.colorspace = ColorSpace::Gray;
+            header.extended_colorspace = ExtendedColorSpace::Gray;
+        }
+        3 => {
+            header.colorspace = ColorSpace::Srgb;
+            header.extended_colorspace = ExtendedColorSpace::Srgb;
+        }
+        4 => {
+            header.colorspace = ColorSpace::Cmyk;
+            header.extended_colorspace = ExtendedColorSpace::Cmyk;
+        }
+        n if n >= 5 => {
+            if let Ok(count) = u16::try_from(n) {
+                header.colorspace = ColorSpace::Rgb;
+                header.extended_colorspace = ExtendedColorSpace::DeviceN(count);
+            }
+        }
+        _ => {}
+    }
 }
 
 fn validate_file_type(payload: &[u8]) -> Result<()> {
@@ -202,36 +236,47 @@ fn validate_file_type(payload: &[u8]) -> Result<()> {
 fn parse_jp2_header(
     payload: &[u8],
     retain_icc: bool,
-) -> Result<(Jp2Header, Option<&[u8]>, Option<&[u8]>)> {
+) -> Result<(Jp2Header, Option<&[u8]>, Option<&[u8]>, Option<&[u8]>)> {
     let mut cursor = BoxCursor::new(payload);
     let mut image_header = None;
-    let mut colr_payload = None;
+    let mut colr_payloads = Vec::new();
     let mut bpcc_payload = None;
     let mut pclr_payload = None;
     let mut cmap_payload = None;
     let mut alpha = None;
+    let mut channel_roles = Vec::new();
     while let Some(box_) = cursor.next_box()? {
         match box_.box_type {
             BOX_IMAGE_HEADER => image_header = Some(parse_image_header(box_.payload)?),
             BOX_BITS_PER_COMPONENT => bpcc_payload = Some(box_.payload),
-            // The colr box is captured raw and resolved after the loop: methods
-            // 3 (any-ICC fallback) and 4 (vendor colour) infer the colour space
-            // from the component count and channel definitions, which are not
-            // fully known until every jp2h box has been seen.
-            BOX_COLOR_SPEC if colr_payload.is_none() => colr_payload = Some(box_.payload),
-            // pclr and cmap are captured raw and resolved together after the
-            // box loop (either order is legal, and cmap references pclr).
+            BOX_COLOR_SPEC => colr_payloads.push(box_.payload),
             BOX_PALETTE => pclr_payload = Some(box_.payload),
             BOX_COMPONENT_MAPPING => cmap_payload = Some(box_.payload),
-            // cdef names channel types; a colour-only cdef is the identity
-            // default (harmless), but a declared opacity channel is the in-data
-            // alpha the PDF layer applies as a soft mask (`/SMaskInData`).
-            BOX_CHANNEL_DEFINITION => alpha = parse_channel_definitions(box_.payload)?,
+            BOX_CHANNEL_DEFINITION => {
+                let (parsed_alpha, roles) = parse_channel_definitions(box_.payload)?;
+                alpha = parsed_alpha;
+                channel_roles = roles;
+            }
             _ => {}
         }
     }
 
     let mut header = image_header.ok_or_else(|| invalid("JP2 header lacks ihdr box"))?;
+    apply_bpcc_depths(&mut header, bpcc_payload)?;
+    header.alpha = alpha;
+    header.channel_roles = channel_roles;
+    if colr_payloads.is_empty() {
+        return Err(invalid("JP2 header lacks colr box"));
+    }
+    let spec = select_best_color_spec(&colr_payloads, header.component_count, retain_icc)?;
+    header.colorspace = spec.colorspace;
+    header.color_encoding = spec.color_encoding;
+    header.extended_colorspace = spec.extended_colorspace;
+    header.extended_color_encoding = spec.extended_color_encoding;
+    Ok((header, pclr_payload, cmap_payload, spec.raw_icc))
+}
+
+fn apply_bpcc_depths(header: &mut Jp2Header, bpcc_payload: Option<&[u8]>) -> Result<()> {
     match (header.bits_per_component, bpcc_payload) {
         (0, Some(payload)) => {
             header.component_depths =
@@ -241,26 +286,14 @@ fn parse_jp2_header(
                 .first()
                 .map(|&(precision, _)| precision)
                 .ok_or_else(|| invalid("JP2 bpcc box has no component entries"))?;
+            Ok(())
         }
-        (0, None) => {
-            return Err(invalid(
-                "JP2 ihdr BPC=255 requires a bits-per-component box (bpcc)",
-            ));
-        }
-        (_, Some(_)) => {
-            return Err(invalid("JP2 bpcc box is only valid when ihdr BPC is 255"));
-        }
-        (_, None) => {}
+        (0, None) => Err(invalid(
+            "JP2 ihdr BPC=255 requires a bits-per-component box (bpcc)",
+        )),
+        (_, Some(_)) => Err(invalid("JP2 bpcc box is only valid when ihdr BPC is 255")),
+        (_, None) => Ok(()),
     }
-    header.alpha = alpha;
-    let colr = colr_payload.ok_or_else(|| invalid("JP2 header lacks colr box"))?;
-    let (colorspace, color_encoding) = parse_color_spec(colr, header.component_count, retain_icc)?;
-    header.colorspace = colorspace;
-    header.color_encoding = color_encoding;
-    // pclr/cmap resolution happens in `parse_jp2`: cmap may sit inside jp2h
-    // (per spec) OR as a top-level box (as some encoders emit), so both raw
-    // payloads are handed back for the caller to combine.
-    Ok((header, pclr_payload, cmap_payload))
 }
 
 /// One big-endian palette entry of `precision` bits, sign-extended when
@@ -469,6 +502,9 @@ fn parse_image_header(payload: &[u8]) -> Result<Jp2Header> {
         component_depths,
         colorspace: ColorSpace::Gray,
         color_encoding: ColorEncoding::Gray,
+        extended_colorspace: ExtendedColorSpace::Gray,
+        extended_color_encoding: ExtendedColorEncoding::Gray,
+        channel_roles: Vec::new(),
         has_ipr_metadata: payload[13] != 0,
         palette: None,
         alpha: None,
@@ -510,109 +546,306 @@ fn parse_component_depths(payload: &[u8], component_count: usize) -> Result<Vec<
 /// to the component layout). A 2-component stream is treated as Gray plus an
 /// auxiliary plane. PDF image decoding remains responsible for interpreting
 /// that auxiliary plane (typically alpha) from the image dictionary.
+struct ParsedColorSpec<'a> {
+    colorspace: ColorSpace,
+    extended_colorspace: ExtendedColorSpace,
+    color_encoding: ColorEncoding,
+    extended_color_encoding: ExtendedColorEncoding,
+    raw_icc: Option<&'a [u8]>,
+    prec: i8,
+}
+
+fn select_best_color_spec<'a>(
+    payloads: &[&'a [u8]],
+    component_count: u16,
+    retain_icc: bool,
+) -> Result<ParsedColorSpec<'a>> {
+    let mut best: Option<ParsedColorSpec<'a>> = None;
+    let mut first_error = None;
+    for &payload in payloads {
+        match parse_color_spec_detailed(payload, component_count, retain_icc) {
+            Ok(candidate) => {
+                if should_replace_color_spec(&best, &candidate) {
+                    best = Some(candidate);
+                }
+            }
+            Err(err) if first_error.is_none() => first_error = Some(err),
+            Err(_) => {}
+        }
+    }
+    if let Some(chosen) = best {
+        return Ok(chosen);
+    }
+    Err(first_error.unwrap_or_else(|| invalid("JP2 header lacks colr box")))
+}
+
+fn should_replace_color_spec(
+    current: &Option<ParsedColorSpec<'_>>,
+    candidate: &ParsedColorSpec<'_>,
+) -> bool {
+    let Some(existing) = current else {
+        return true;
+    };
+    if candidate.prec != existing.prec {
+        return candidate.prec > existing.prec;
+    }
+    candidate.raw_icc.is_some() && existing.raw_icc.is_none()
+}
+
+#[allow(dead_code)]
 fn parse_color_spec(
     payload: &[u8],
     component_count: u16,
     retain_icc: bool,
 ) -> Result<(ColorSpace, ColorEncoding)> {
+    let parsed = parse_color_spec_detailed(payload, component_count, retain_icc)?;
+    Ok((parsed.colorspace, parsed.color_encoding))
+}
+
+fn parse_color_spec_detailed<'a>(
+    payload: &'a [u8],
+    component_count: u16,
+    retain_icc: bool,
+) -> Result<ParsedColorSpec<'a>> {
     if payload.len() < 3 {
         return Err(invalid("JP2 colr box is too short"));
     }
     let method = payload[0];
+    let prec = payload[1] as i8;
     match method {
-        1 => {
-            if payload.len() != 7 {
-                return Err(invalid("enumerated JP2 colr box must be 7 bytes"));
-            }
-            match read_u32(payload, 3)? {
-                ENUM_GRAY => Ok((ColorSpace::Gray, ColorEncoding::Gray)),
-                ENUM_SRGB => Ok((ColorSpace::Srgb, ColorEncoding::Srgb)),
-                // sYCC (EnumCS 18): three Y/Cb/Cr planes carried without MCT;
-                // the decoder applies the inverse sYCC→sRGB matrix and outputs
-                // sRGB, so the container encoding is sRGB.
-                ENUM_SYCC => Ok((ColorSpace::YCbCr, ColorEncoding::Srgb)),
-                ENUM_CMYK => Ok((ColorSpace::Cmyk, ColorEncoding::Cmyk)),
-                value => Err(unsupported(format!("unsupported JP2 EnumCS value {value}"))),
-            }
-        }
-        2 => {
-            let profile = payload
-                .get(3..)
-                .ok_or_else(|| invalid("restricted ICC colr box is too short"))?;
-            let data_space = profile
-                .get(16..20)
-                .ok_or_else(|| invalid("restricted ICC profile header is too short"))?;
-            let (colorspace, component_model) = match data_space {
-                b"GRAY" => (ColorSpace::Gray, IccComponentModel::Gray),
-                b"RGB " => (ColorSpace::Srgb, IccComponentModel::Rgb),
-                _ => {
-                    return Err(unsupported(
-                        "restricted ICC component model is not Gray/RGB",
-                    ));
-                }
-            };
-            crate::model::validate_icc_header(profile, component_model)
-                .map_err(|error| invalid(error.to_string()))?;
-            let encoding = if retain_icc {
-                ColorEncoding::IccProfile {
-                    bytes: copy_icc_profile(profile)?,
-                    component_model,
-                }
-            } else {
-                match component_model {
-                    IccComponentModel::Gray => ColorEncoding::Gray,
-                    IccComponentModel::Rgb => ColorEncoding::Srgb,
-                }
-            };
-            Ok((colorspace, encoding))
-        }
-        // METH 3 (any ICC): the payload after method/prec/approx is a full ICC
-        // profile with the same header layout METH 2 reads. Use the profile's
-        // data colour space when it is Gray or RGB (embedding the profile as
-        // METH 2 does); otherwise fall back to component-count inference, the
-        // behaviour OpenJPEG lands on for profiles it cannot map to an
-        // enumerated space.
-        3 => {
-            let profile = payload
-                .get(3..)
-                .ok_or_else(|| invalid("any-ICC colr box is too short"))?;
-            match profile.get(16..20) {
-                // An any-ICC profile need not satisfy the restricted-profile
-                // constraints (XYZ PCS, etc.), so embed it when it happens to
-                // validate as one — preserving the profile like METH 2 — but
-                // fall back to the plain enumerated encoding otherwise. Either
-                // way the decoded colour space (and thus the pixels) is the same;
-                // never reject a decodable stream over profile validation.
-                Some(b"GRAY") => Ok((
-                    ColorSpace::Gray,
-                    retain_valid_icc_or_default(
-                        profile,
-                        IccComponentModel::Gray,
-                        ColorEncoding::Gray,
-                        retain_icc,
-                    )?,
-                )),
-                Some(b"RGB ") => Ok((
-                    ColorSpace::Srgb,
-                    retain_valid_icc_or_default(
-                        profile,
-                        IccComponentModel::Rgb,
-                        ColorEncoding::Srgb,
-                        retain_icc,
-                    )?,
-                )),
-                // Profile too short to name a space, or a non-Gray/RGB model
-                // (e.g. CMYK): defer to the component count.
-                _ => infer_colorspace_from_components(component_count, "any-ICC (colr METH 3)"),
-            }
-        }
-        // METH 4 (vendor colour): no interoperable profile, so the only signal
-        // is the component layout.
-        4 => infer_colorspace_from_components(component_count, "vendor colour (colr METH 4)"),
+        1 => parse_enumerated_color_spec(payload, prec),
+        2 => parse_restricted_icc_spec(payload, prec, retain_icc),
+        3 => parse_any_icc_spec(payload, prec, component_count, retain_icc),
+        4 => infer_colorspace_from_components_spec(
+            component_count,
+            prec,
+            "vendor colour (colr METH 4)",
+        ),
         other => Err(unsupported(format!(
             "unsupported JP2 colour specification method {other}"
         ))),
     }
+}
+
+fn parse_enumerated_color_spec(payload: &[u8], prec: i8) -> Result<ParsedColorSpec<'_>> {
+    let enum_cs = read_u32(payload, 3)?;
+    if payload.len() == 35 && enum_cs == ENUM_CIELAB {
+        return Ok(ParsedColorSpec {
+            colorspace: ColorSpace::Rgb,
+            extended_colorspace: ExtendedColorSpace::CieLab,
+            color_encoding: ColorEncoding::Srgb,
+            extended_color_encoding: ExtendedColorEncoding::CieLab { default_d50: false },
+            raw_icc: None,
+            prec,
+        });
+    }
+    if payload.len() != 7 {
+        return Err(invalid("enumerated JP2 colr box must be 7 bytes"));
+    }
+    let (colorspace, extended_colorspace, color_encoding, extended_color_encoding) = match enum_cs
+    {
+        ENUM_GRAY => (
+            ColorSpace::Gray,
+            ExtendedColorSpace::Gray,
+            ColorEncoding::Gray,
+            ExtendedColorEncoding::Gray,
+        ),
+        ENUM_SRGB => (
+            ColorSpace::Srgb,
+            ExtendedColorSpace::Srgb,
+            ColorEncoding::Srgb,
+            ExtendedColorEncoding::Srgb,
+        ),
+        ENUM_SYCC => (
+            ColorSpace::YCbCr,
+            ExtendedColorSpace::YCbCr,
+            ColorEncoding::Srgb,
+            ExtendedColorEncoding::Sycc,
+        ),
+        ENUM_CMYK => (
+            ColorSpace::Cmyk,
+            ExtendedColorSpace::Cmyk,
+            ColorEncoding::Cmyk,
+            ExtendedColorEncoding::Cmyk,
+        ),
+        ENUM_CIELAB => (
+            ColorSpace::Rgb,
+            ExtendedColorSpace::CieLab,
+            ColorEncoding::Srgb,
+            ExtendedColorEncoding::CieLab { default_d50: true },
+        ),
+        value => return Err(unsupported(format!("unsupported JP2 EnumCS value {value}"))),
+    };
+    Ok(ParsedColorSpec {
+        colorspace,
+        extended_colorspace,
+        color_encoding,
+        extended_color_encoding,
+        raw_icc: None,
+        prec,
+    })
+}
+
+fn parse_restricted_icc_spec<'a>(
+    payload: &'a [u8],
+    prec: i8,
+    retain_icc: bool,
+) -> Result<ParsedColorSpec<'a>> {
+    let profile = payload
+        .get(3..)
+        .ok_or_else(|| invalid("restricted ICC colr box is too short"))?;
+    let data_space = profile
+        .get(16..20)
+        .ok_or_else(|| invalid("restricted ICC profile header is too short"))?;
+    let (colorspace, ext_space, component_model, ext_model) = match data_space {
+        b"GRAY" => (
+            ColorSpace::Gray,
+            ExtendedColorSpace::Gray,
+            IccComponentModel::Gray,
+            ExtendedIccComponentModel::Gray,
+        ),
+        b"RGB " => (
+            ColorSpace::Srgb,
+            ExtendedColorSpace::Srgb,
+            IccComponentModel::Rgb,
+            ExtendedIccComponentModel::Rgb,
+        ),
+        _ => {
+            if let Some(ext_model) = validate_any_icc_for_decode(profile) {
+                return build_any_icc_spec(profile, prec, ext_model, retain_icc);
+            }
+            return Err(unsupported(
+                "restricted ICC component model is not Gray/RGB",
+            ));
+        }
+    };
+    if let Err(error) = validate_icc_header(profile, component_model) {
+        if let Some(ext_model) = validate_any_icc_for_decode(profile) {
+            return build_any_icc_spec(profile, prec, ext_model, retain_icc);
+        }
+        return Err(invalid(error.to_string()));
+    }
+    let (color_encoding, extended_color_encoding) =
+        retained_icc_encodings(profile, Some(component_model), ext_model, retain_icc)?;
+    Ok(ParsedColorSpec {
+        colorspace,
+        extended_colorspace: ext_space,
+        color_encoding,
+        extended_color_encoding,
+        raw_icc: Some(profile),
+        prec,
+    })
+}
+
+fn parse_any_icc_spec<'a>(
+    payload: &'a [u8],
+    prec: i8,
+    component_count: u16,
+    retain_icc: bool,
+) -> Result<ParsedColorSpec<'a>> {
+    let profile = payload
+        .get(3..)
+        .ok_or_else(|| invalid("any-ICC colr box is too short"))?;
+    if let Some(ext_model) = validate_any_icc_for_decode(profile) {
+        return build_any_icc_spec(profile, prec, ext_model, retain_icc);
+    }
+    match profile.get(16..20) {
+        Some(b"GRAY") => Ok(ParsedColorSpec {
+            colorspace: ColorSpace::Gray,
+            extended_colorspace: ExtendedColorSpace::Gray,
+            color_encoding: ColorEncoding::Gray,
+            extended_color_encoding: ExtendedColorEncoding::Gray,
+            raw_icc: None,
+            prec,
+        }),
+        Some(b"RGB ") => Ok(ParsedColorSpec {
+            colorspace: ColorSpace::Srgb,
+            extended_colorspace: ExtendedColorSpace::Srgb,
+            color_encoding: ColorEncoding::Srgb,
+            extended_color_encoding: ExtendedColorEncoding::Srgb,
+            raw_icc: None,
+            prec,
+        }),
+        _ => infer_colorspace_from_components_spec(component_count, prec, "any-ICC (colr METH 3)"),
+    }
+}
+
+fn build_any_icc_spec<'a>(
+    profile: &'a [u8],
+    prec: i8,
+    ext_model: ExtendedIccComponentModel,
+    retain_icc: bool,
+) -> Result<ParsedColorSpec<'a>> {
+    let (colorspace, extended_colorspace, legacy_model) = match ext_model {
+        ExtendedIccComponentModel::Gray => (
+            ColorSpace::Gray,
+            ExtendedColorSpace::Gray,
+            Some(IccComponentModel::Gray),
+        ),
+        ExtendedIccComponentModel::Rgb => (
+            ColorSpace::Srgb,
+            ExtendedColorSpace::Srgb,
+            Some(IccComponentModel::Rgb),
+        ),
+        ExtendedIccComponentModel::Cmyk => (ColorSpace::Cmyk, ExtendedColorSpace::Cmyk, None),
+        ExtendedIccComponentModel::Lab => (ColorSpace::Rgb, ExtendedColorSpace::CieLab, None),
+        ExtendedIccComponentModel::MultiChannel(n) => {
+            (ColorSpace::Rgb, ExtendedColorSpace::DeviceN(n), None)
+        }
+    };
+    let (color_encoding, extended_color_encoding) =
+        retained_icc_encodings(profile, legacy_model, ext_model, retain_icc)?;
+    Ok(ParsedColorSpec {
+        colorspace,
+        extended_colorspace,
+        color_encoding,
+        extended_color_encoding,
+        raw_icc: Some(profile),
+        prec,
+    })
+}
+
+fn retained_icc_encodings(
+    profile: &[u8],
+    legacy_model: Option<IccComponentModel>,
+    ext_model: ExtendedIccComponentModel,
+    retain_icc: bool,
+) -> Result<(ColorEncoding, ExtendedColorEncoding)> {
+    let default_legacy = match ext_model {
+        ExtendedIccComponentModel::Gray => ColorEncoding::Gray,
+        ExtendedIccComponentModel::Cmyk => ColorEncoding::Cmyk,
+        _ => ColorEncoding::Srgb,
+    };
+    if !retain_icc {
+        let default_ext = match ext_model {
+            ExtendedIccComponentModel::Gray => ExtendedColorEncoding::Gray,
+            ExtendedIccComponentModel::Rgb => ExtendedColorEncoding::Srgb,
+            ExtendedIccComponentModel::Cmyk => ExtendedColorEncoding::Cmyk,
+            ExtendedIccComponentModel::Lab => {
+                ExtendedColorEncoding::CieLab { default_d50: true }
+            }
+            ExtendedIccComponentModel::MultiChannel(n) => {
+                ExtendedColorEncoding::DeviceN { channels: n }
+            }
+        };
+        return Ok((default_legacy, default_ext));
+    }
+    let bytes = copy_icc_profile(profile)?;
+    let legacy = match legacy_model {
+        Some(component_model) if validate_icc_header(profile, component_model).is_ok() => {
+            ColorEncoding::IccProfile {
+                bytes: bytes.clone(),
+                component_model,
+            }
+        }
+        _ => default_legacy,
+    };
+    let extended = ExtendedColorEncoding::IccProfile {
+        bytes,
+        component_model: ext_model,
+        conformance: ContainerConformance::Standard,
+    };
+    Ok((legacy, extended))
 }
 
 fn copy_icc_profile(profile: &[u8]) -> Result<Vec<u8>> {
@@ -624,44 +857,44 @@ fn copy_icc_profile(profile: &[u8]) -> Result<Vec<u8>> {
     Ok(owned)
 }
 
-fn retain_valid_icc_or_default(
-    profile: &[u8],
-    component_model: IccComponentModel,
-    default: ColorEncoding,
-    retain_icc: bool,
-) -> Result<ColorEncoding> {
-    if crate::model::validate_icc_header(profile, component_model).is_err() || !retain_icc {
-        return Ok(default);
-    }
-    Ok(ColorEncoding::IccProfile {
-        bytes: copy_icc_profile(profile)?,
-        component_model,
-    })
-}
-
-/// Infer a colour space from the SIZ component count for colr methods that do
-/// not name one (METH 4, and the METH 3 non-Gray/RGB fallback), mirroring the
-/// raw-codestream default (1→Gray, 3→sRGB, 4→CMYK). Two components are
-/// genuinely ambiguous — gray+alpha vs two colour channels — and grayscale
-/// plus in-data alpha is not reconstructable here, so it is rejected cleanly
-/// rather than guessed; a clean blank beats a wrong colour interpretation.
-fn infer_colorspace_from_components(
+fn infer_colorspace_from_components_spec(
     component_count: u16,
+    prec: i8,
     context: &str,
-) -> Result<(ColorSpace, ColorEncoding)> {
+) -> Result<ParsedColorSpec<'static>> {
     match component_count {
-        1 => Ok((ColorSpace::Gray, ColorEncoding::Gray)),
-        3 => Ok((ColorSpace::Srgb, ColorEncoding::Srgb)),
-        4 => Ok((ColorSpace::Cmyk, ColorEncoding::Cmyk)),
-        // Two components is Gray plus one auxiliary plane. Which it is —
-        // opacity, or a second colorant — is genuinely ambiguous here, and JP2
-        // has no 2-channel enumerated space to name it, so report Gray and hand
-        // both planes to the consumer. For a PDF that is the right answer
-        // either way: ISO 32000-1 §7.4.9 makes the PDF `/ColorSpace`
-        // authoritative over the container's, so the caller knows whether the
-        // second plane is a soft mask or a `/DeviceN` colorant. Guessing here
-        // instead cost whole pages: rejecting the stream rendered them blank.
-        2 => Ok((ColorSpace::Gray, ColorEncoding::Gray)),
+        1 | 2 => Ok(ParsedColorSpec {
+            colorspace: ColorSpace::Gray,
+            extended_colorspace: ExtendedColorSpace::Gray,
+            color_encoding: ColorEncoding::Gray,
+            extended_color_encoding: ExtendedColorEncoding::Gray,
+            raw_icc: None,
+            prec,
+        }),
+        3 => Ok(ParsedColorSpec {
+            colorspace: ColorSpace::Srgb,
+            extended_colorspace: ExtendedColorSpace::Srgb,
+            color_encoding: ColorEncoding::Srgb,
+            extended_color_encoding: ExtendedColorEncoding::Srgb,
+            raw_icc: None,
+            prec,
+        }),
+        4 => Ok(ParsedColorSpec {
+            colorspace: ColorSpace::Cmyk,
+            extended_colorspace: ExtendedColorSpace::Cmyk,
+            color_encoding: ColorEncoding::Cmyk,
+            extended_color_encoding: ExtendedColorEncoding::Cmyk,
+            raw_icc: None,
+            prec,
+        }),
+        n if (5..=MAX_CODESTREAM_COMPONENTS as u16).contains(&n) => Ok(ParsedColorSpec {
+            colorspace: ColorSpace::Rgb,
+            extended_colorspace: ExtendedColorSpace::DeviceN(n),
+            color_encoding: ColorEncoding::Srgb,
+            extended_color_encoding: ExtendedColorEncoding::DeviceN { channels: n },
+            raw_icc: None,
+            prec,
+        }),
         n => Err(unsupported(format!(
             "{context}: {n}-component JP2 has no default colour space"
         ))),
@@ -674,7 +907,7 @@ fn infer_colorspace_from_components(
 /// Returns the single opacity channel, if any — `Cn` is the codestream
 /// component it maps to (identity when no `cmap` reorders channels, which is the
 /// layout these archival scans use).
-fn parse_channel_definitions(payload: &[u8]) -> Result<Option<AlphaChannel>> {
+fn parse_channel_definitions(payload: &[u8]) -> Result<(Option<AlphaChannel>, Vec<ChannelRole>)> {
     if payload.len() < 2 {
         return Err(invalid("JP2 cdef box is too short"));
     }
@@ -683,20 +916,41 @@ fn parse_channel_definitions(payload: &[u8]) -> Result<Option<AlphaChannel>> {
         .get(2..2 + count * 6)
         .ok_or_else(|| invalid("JP2 cdef channel records are truncated"))?;
     let mut alpha: Option<AlphaChannel> = None;
+    let mut max_channel = 0usize;
     for record in records.chunks_exact(6) {
-        let channel = u16::from_be_bytes([record[0], record[1]]);
+        let cn = usize::from(u16::from_be_bytes([record[0], record[1]]));
+        if cn >= usize::from(MAX_CODESTREAM_COMPONENTS) {
+            return Err(unsupported(format!(
+                "unsupported JP2 cdef channel index {cn}"
+            )));
+        }
+        max_channel = max_channel.max(cn);
+    }
+    let mut roles = if records.is_empty() {
+        Vec::new()
+    } else {
+        vec![ChannelRole::UnspecifiedAuxiliary; max_channel + 1]
+    };
+    for record in records.chunks_exact(6) {
+        let channel = usize::from(u16::from_be_bytes([record[0], record[1]]));
         let typ = u16::from_be_bytes([record[2], record[3]]);
-        // record[4..6] is Asoc (the colour component this channel is associated
-        // with); with the identity mapping these scans use it is not needed.
-        let premultiplied = match typ {
-            0 | 65535 => continue, // colour or unspecified
-            1 => false,            // opacity
-            2 => true,             // premultiplied opacity
+        let asoc = u16::from_be_bytes([record[4], record[5]]);
+        let role = match typ {
+            0 => ChannelRole::Color(asoc),
+            1 => ChannelRole::UnassociatedAlpha,
+            2 => ChannelRole::PremultipliedAlpha,
+            65535 => ChannelRole::UnspecifiedAuxiliary,
             other => {
                 return Err(unsupported(format!(
                     "unsupported JP2 cdef channel type {other}"
                 )));
             }
+        };
+        if let Some(slot) = roles.get_mut(channel) {
+            *slot = role;
+        }
+        let Some(premultiplied) = role_premultiplied(role) else {
+            continue;
         };
         if alpha.is_some() {
             return Err(unsupported(
@@ -704,11 +958,19 @@ fn parse_channel_definitions(payload: &[u8]) -> Result<Option<AlphaChannel>> {
             ));
         }
         alpha = Some(AlphaChannel {
-            component: usize::from(channel),
+            component: channel,
             premultiplied,
         });
     }
-    Ok(alpha)
+    Ok((alpha, roles))
+}
+
+fn role_premultiplied(role: ChannelRole) -> Option<bool> {
+    match role {
+        ChannelRole::UnassociatedAlpha => Some(false),
+        ChannelRole::PremultipliedAlpha => Some(true),
+        ChannelRole::Color(_) | ChannelRole::UnspecifiedAuxiliary => None,
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1210,6 +1472,40 @@ mod tests {
             parsed.header.palette.as_ref().map(|p| p.channel_count()),
             Some(4)
         );
+    }
+
+    #[test]
+    fn multi_colr_boxes_select_highest_precedence_and_retain_cmyk_icc() {
+        let mut cmyk_profile = vec![0u8; 132];
+        cmyk_profile[0..4].copy_from_slice(&132u32.to_be_bytes());
+        cmyk_profile[8..12].copy_from_slice(&[0x04, 0x30, 0, 0]);
+        cmyk_profile[16..20].copy_from_slice(b"CMYK");
+        cmyk_profile[20..24].copy_from_slice(b"Lab ");
+        cmyk_profile[36..40].copy_from_slice(b"acsp");
+
+        let mut colr_enum = enumerated_colr_payload(ENUM_CMYK);
+        colr_enum[1] = 0; // PREC=0
+
+        let mut colr_icc = vec![3u8, 10, 0]; // METH=3, PREC=10
+        colr_icc.extend_from_slice(&cmyk_profile);
+
+        let mut jp2h = Vec::new();
+        let mut ihdr = ihdr_payload();
+        ihdr[8..10].copy_from_slice(&4u16.to_be_bytes());
+        push_box(&mut jp2h, BOX_IMAGE_HEADER, &ihdr);
+        push_box(&mut jp2h, BOX_COLOR_SPEC, &colr_enum);
+        push_box(&mut jp2h, BOX_COLOR_SPEC, &colr_icc);
+
+        let (header, _, _, raw_icc) = parse_jp2_header(&jp2h, true).unwrap();
+        assert_eq!(header.extended_colorspace, ExtendedColorSpace::Cmyk);
+        assert!(matches!(
+            header.extended_color_encoding,
+            ExtendedColorEncoding::IccProfile {
+                component_model: ExtendedIccComponentModel::Cmyk,
+                ..
+            }
+        ));
+        assert_eq!(raw_icc, Some(cmyk_profile.as_slice()));
     }
 
     fn push_box(out: &mut Vec<u8>, box_type: [u8; 4], payload: &[u8]) {

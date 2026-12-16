@@ -5,14 +5,14 @@
 
 use crate::error::{Jp2LamError, Result};
 use crate::j2k::decode_markers::{CodeBlockStyle, CodestreamHeader, WaveletTransform};
-use crate::mq::{MqDecoder, RawDecoder, T1_CTXNO_AGG, T1_CTXNO_MAG, T1_CTXNO_UNI};
+use crate::mq::{MqDecoder, MqLocal, RawDecoder, T1_CTXNO_AGG, T1_CTXNO_MAG, T1_CTXNO_UNI};
 use crate::plan::BandOrientation;
 use crate::tier1::consts::{
     T1_LUT_SGN_E, T1_LUT_SGN_N, T1_LUT_SGN_S, T1_LUT_SGN_W, T1_SIGMA_E, T1_SIGMA_N, T1_SIGMA_NE,
     T1_SIGMA_NEIGHBOURS, T1_SIGMA_NW, T1_SIGMA_S, T1_SIGMA_W,
 };
 use crate::tier1::helpers::orientation_index;
-use crate::tier1::luts::{LUT_CTXNO_SC, LUT_CTXNO_ZC, LUT_SPB};
+use crate::tier1::luts::{LUT_CTXNO_ZC, LUT_SC_CTX_SPB};
 use crate::tier1::stripe::{
     StripeFlags, T1_CHI_0_I, T1_CHI_1_I, T1_CHI_2_I, T1_CHI_5_I, T1_MU_0, T1_PI_0, T1_PI_ALL,
     T1_SIGMA_15, T1_SIGMA_16, T1_SIGMA_17, T1_SIGMA_THIS,
@@ -43,8 +43,10 @@ pub(crate) struct DecodedCodeBlockCoefficients {
 pub(crate) enum CoefficientPlane {
     Integer(Vec<i32>),
     SplitInteger(crate::dwt::SplitSubbands<i32>),
+    WindowedInteger(crate::dwt::WindowedSplitSubbands<i32>),
     Real(Vec<f32>),
     SplitReal(crate::dwt::SplitSubbands<f32>),
+    WindowedReal(crate::dwt::WindowedSplitSubbands<f32>),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -54,6 +56,60 @@ pub(crate) struct DecodedTileCoefficients {
     pub(crate) height: usize,
     pub(crate) max_abs: u32,
     pub(crate) plane: CoefficientPlane,
+}
+
+fn copy_or_zero_band_rows_i32(
+    buf: &crate::dwt::SubbandBuf<i32>,
+    out: &mut [i32],
+    out_stride: usize,
+    out_x0: usize,
+    band_w: usize,
+    rows: usize,
+) {
+    if band_w == 0 || rows == 0 {
+        return;
+    }
+    match buf {
+        crate::dwt::SubbandBuf::Zero { .. } => {
+            for y in 0..rows {
+                let start = y * out_stride + out_x0;
+                out[start..start + band_w].fill(0);
+            }
+        }
+        crate::dwt::SubbandBuf::Plane(src) => {
+            for y in 0..rows {
+                let start = y * out_stride + out_x0;
+                out[start..start + band_w].copy_from_slice(&src[y * band_w..(y + 1) * band_w]);
+            }
+        }
+    }
+}
+
+fn copy_or_zero_band_rows_f32(
+    buf: &crate::dwt::SubbandBuf<f32>,
+    out: &mut [f32],
+    out_stride: usize,
+    out_x0: usize,
+    band_w: usize,
+    rows: usize,
+) {
+    if band_w == 0 || rows == 0 {
+        return;
+    }
+    match buf {
+        crate::dwt::SubbandBuf::Zero { .. } => {
+            for y in 0..rows {
+                let start = y * out_stride + out_x0;
+                out[start..start + band_w].fill(0.0);
+            }
+        }
+        crate::dwt::SubbandBuf::Plane(src) => {
+            for y in 0..rows {
+                let start = y * out_stride + out_x0;
+                out[start..start + band_w].copy_from_slice(&src[y * band_w..(y + 1) * band_w]);
+            }
+        }
+    }
 }
 
 fn flatten_split_i32(
@@ -66,18 +122,17 @@ fn flatten_split_i32(
     let sv = height.div_ceil(2);
     let dv = height - sv;
     let mut out = pool.take_for_overwrite_i32(width * height);
-    for y in 0..sv {
-        out[y * width..y * width + sn].copy_from_slice(&split.coarse[y * sn..(y + 1) * sn]);
-        if dn > 0 {
-            out[y * width + sn..(y + 1) * width].copy_from_slice(&split.hl1[y * dn..(y + 1) * dn]);
+    copy_or_zero_band_rows_i32(&split.coarse, &mut out, width, 0, sn, sv);
+    copy_or_zero_band_rows_i32(&split.hl1, &mut out, width, sn, dn, sv);
+    if dv > 0 {
+        match &split.lh_hh1 {
+            crate::dwt::SubbandBuf::Zero { .. } => out[sv * width..].fill(0),
+            crate::dwt::SubbandBuf::Plane(src) => out[sv * width..].copy_from_slice(src),
         }
     }
-    if dv > 0 {
-        out[sv * width..].copy_from_slice(&split.lh_hh1);
-    }
-    pool.park_i32(split.coarse);
-    pool.park_i32(split.hl1);
-    pool.park_i32(split.lh_hh1);
+    split.coarse.park(pool);
+    split.hl1.park(pool);
+    split.lh_hh1.park(pool);
     out
 }
 
@@ -91,18 +146,17 @@ fn flatten_split_f32(
     let sv = height.div_ceil(2);
     let dv = height - sv;
     let mut out = pool.take_for_overwrite_f32(width * height);
-    for y in 0..sv {
-        out[y * width..y * width + sn].copy_from_slice(&split.coarse[y * sn..(y + 1) * sn]);
-        if dn > 0 {
-            out[y * width + sn..(y + 1) * width].copy_from_slice(&split.hl1[y * dn..(y + 1) * dn]);
+    copy_or_zero_band_rows_f32(&split.coarse, &mut out, width, 0, sn, sv);
+    copy_or_zero_band_rows_f32(&split.hl1, &mut out, width, sn, dn, sv);
+    if dv > 0 {
+        match &split.lh_hh1 {
+            crate::dwt::SubbandBuf::Zero { .. } => out[sv * width..].fill(0.0),
+            crate::dwt::SubbandBuf::Plane(src) => out[sv * width..].copy_from_slice(src),
         }
     }
-    if dv > 0 {
-        out[sv * width..].copy_from_slice(&split.lh_hh1);
-    }
-    pool.park_f32(split.coarse);
-    pool.park_f32(split.hl1);
-    pool.park_f32(split.lh_hh1);
+    split.coarse.park(pool);
+    split.hl1.park(pool);
+    split.lh_hh1.park(pool);
     out
 }
 
@@ -119,7 +173,12 @@ impl DecodedTileCoefficients {
         match self.plane {
             CoefficientPlane::Integer(values) => Ok(values),
             CoefficientPlane::SplitInteger(split) => Ok(flatten_split_i32(split, pool)),
-            CoefficientPlane::Real(_) | CoefficientPlane::SplitReal(_) => Err(invalid(
+            CoefficientPlane::WindowedInteger(_) => Err(invalid(
+                "windowed region coefficient plane cannot be flattened to a full tile",
+            )),
+            CoefficientPlane::Real(_)
+            | CoefficientPlane::SplitReal(_)
+            | CoefficientPlane::WindowedReal(_) => Err(invalid(
                 "reversible reconstruction requested for an irreversible coefficient plane",
             )),
         }
@@ -137,7 +196,12 @@ impl DecodedTileCoefficients {
         match self.plane {
             CoefficientPlane::Real(values) => Ok(values),
             CoefficientPlane::SplitReal(split) => Ok(flatten_split_f32(split, pool)),
-            CoefficientPlane::Integer(_) | CoefficientPlane::SplitInteger(_) => Err(invalid(
+            CoefficientPlane::WindowedReal(_) => Err(invalid(
+                "windowed region coefficient plane cannot be flattened to a full tile",
+            )),
+            CoefficientPlane::Integer(_)
+            | CoefficientPlane::SplitInteger(_)
+            | CoefficientPlane::WindowedInteger(_) => Err(invalid(
                 "irreversible reconstruction requested for a reversible coefficient plane",
             )),
         }
@@ -183,10 +247,22 @@ impl Tier1Scratch {
     /// Row `y` of the decoded block: the columns of its stripe and the
     /// position of the row within each.
     #[inline(always)]
-    fn row(&self, y: usize) -> (&[[i32; 4]], usize) {
+    pub(crate) fn row(&self, y: usize) -> (&[[i32; 4]], usize) {
         let stripe = 4 * self.width * (y / 4);
         let (columns, _) = self.coefficients[stripe..stripe + 4 * self.width].as_chunks::<4>();
         (columns, y % 4)
+    }
+
+    #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+    #[inline(always)]
+    pub(crate) fn width(&self) -> usize {
+        self.width
+    }
+
+    #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+    #[inline(always)]
+    pub(crate) fn height(&self) -> usize {
+        self.height
     }
 
     fn reset(&mut self, width: usize, height: usize) -> Result<()> {
@@ -246,6 +322,113 @@ pub(crate) fn decode_tile_components_with_scratch(
     )
 }
 
+struct SplitMask {
+    need_coarse: bool,
+    need_hl1: bool,
+    need_lh_hh1: bool,
+}
+
+fn compute_split_masks(
+    packets: &DecodedTilePackets<'_>,
+    active_range: std::ops::Range<usize>,
+    levels: u8,
+) -> Vec<SplitMask> {
+    let mut masks: Vec<SplitMask> = (0..active_range.len())
+        .map(|_| SplitMask {
+            need_coarse: false,
+            need_hl1: false,
+            need_lh_hh1: false,
+        })
+        .collect();
+    for block in &packets.codeblocks {
+        if block.passes == 0 || !active_range.contains(&block.component) {
+            continue;
+        }
+        let mask = &mut masks[block.component - active_range.start];
+        if block.resolution < levels || levels == 0 {
+            mask.need_coarse = true;
+        } else if block.band == BandOrientation::Ll {
+            mask.need_coarse = true;
+        } else if block.band == BandOrientation::Hl {
+            mask.need_hl1 = true;
+        } else {
+            mask.need_lh_hh1 = true;
+        }
+    }
+    masks
+}
+
+fn window_band_flags(
+    packets: &DecodedTilePackets<'_>,
+    component: usize,
+    band_rects: &[(usize, usize, usize, usize)],
+) -> Vec<(usize, usize, usize, usize, bool)> {
+    let mut flags: Vec<(usize, usize, usize, usize, bool)> = band_rects
+        .iter()
+        .map(|&(x0, y0, x1, y1)| (x0, y0, x1, y1, false))
+        .collect();
+    for block in &packets.codeblocks {
+        if block.component != component || block.passes == 0 {
+            continue;
+        }
+        let slot = crate::dwt::windowed_band_slot(block.resolution, block.band);
+        let Some(entry) = flags.get_mut(slot) else {
+            continue;
+        };
+        let (bx0, by0, bx1, by1) = (
+            block.x0 as usize,
+            block.y0 as usize,
+            block.x1 as usize,
+            block.y1 as usize,
+        );
+        if bx0 < entry.2 && bx1 > entry.0 && by0 < entry.3 && by1 > entry.1 {
+            entry.4 = true;
+        }
+    }
+    flags
+}
+
+fn alloc_component_plane(
+    transform: WaveletTransform,
+    cw: usize,
+    ch: usize,
+    use_split: bool,
+    mask: &SplitMask,
+    zeroed: bool,
+    pool: &super::Jp2BufferPool,
+) -> CoefficientPlane {
+    match (transform, use_split) {
+        (WaveletTransform::Irreversible97, true) => CoefficientPlane::SplitReal(
+            crate::dwt::SplitSubbands::<f32>::new_with_pool(
+                cw,
+                ch,
+                mask.need_coarse,
+                mask.need_hl1,
+                mask.need_lh_hh1,
+                zeroed,
+                pool,
+            ),
+        ),
+        (WaveletTransform::Irreversible97, false) => {
+            CoefficientPlane::Real(pool.take_zeroed_f32(cw * ch))
+        }
+        (WaveletTransform::Reversible53, true) => CoefficientPlane::SplitInteger(
+            crate::dwt::SplitSubbands::<i32>::new_with_pool(
+                cw,
+                ch,
+                mask.need_coarse,
+                mask.need_hl1,
+                mask.need_lh_hh1,
+                zeroed,
+                pool,
+            ),
+        ),
+        (WaveletTransform::Reversible53, false) => {
+            CoefficientPlane::Integer(pool.take_zeroed_i32(cw * ch))
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn decode_tile_component_range_with_scratch(
     header: &CodestreamHeader,
@@ -268,24 +451,22 @@ pub(crate) fn decode_tile_component_range_with_scratch(
     }
     let levels = header.cod.decomposition_levels;
     let split_ok = allow_split && levels >= 1;
+    let masks = compute_split_masks(packets, active_range.clone(), levels);
     let mut components = Vec::with_capacity(active_range.len());
     for component in active_range.clone() {
         let (cw, ch) = header.tile_component_dims(component)?;
         let use_split = split_ok && cw > 0 && ch > 0;
-        let plane = match (header.transform_for(component), use_split) {
-            (WaveletTransform::Irreversible97, true) => CoefficientPlane::SplitReal(
-                crate::dwt::SplitSubbands::<f32>::new_zeroed_with_pool(cw, ch, pool),
-            ),
-            (WaveletTransform::Irreversible97, false) => {
-                CoefficientPlane::Real(pool.take_zeroed_f32(cw * ch))
-            }
-            (WaveletTransform::Reversible53, true) => CoefficientPlane::SplitInteger(
-                crate::dwt::SplitSubbands::<i32>::new_zeroed_with_pool(cw, ch, pool),
-            ),
-            (WaveletTransform::Reversible53, false) => {
-                CoefficientPlane::Integer(pool.take_zeroed_i32(cw * ch))
-            }
-        };
+        let mask = &masks[component - start_comp];
+        let zeroed = !split_ok;
+        let plane = alloc_component_plane(
+            header.transform_for(component),
+            cw,
+            ch,
+            use_split,
+            mask,
+            zeroed,
+            pool,
+        );
         components.push(DecodedTileCoefficients {
             component,
             width: cw,
@@ -294,63 +475,219 @@ pub(crate) fn decode_tile_component_range_with_scratch(
             plane,
         });
     }
-    if components.is_empty() {
-        return Ok(components);
-    }
+    decode_tile_planes_impl(
+        header,
+        packets,
+        active_range,
+        &mut components,
+        split_ok,
+        stats,
+        scratch,
+        worker_scratches,
+        worker_count,
+        cancel,
+    )?;
+    Ok(components)
+}
 
-    if stats.is_enabled() || worker_count <= 1 {
-        let planes = BlockPlanes::new(&mut components, start_comp);
-        let mut decoded_idx = 0usize;
-        for block in &packets.codeblocks {
-            if !active_range.contains(&block.component) {
-                continue;
-            }
-            if (decoded_idx & 15) == 0 && cancel.is_some_and(|f| f()) {
-                return Err(Jp2LamError::Cancelled);
-            }
-            decoded_idx += 1;
-            let params = block_params(header, block)?;
-            decode_codeblock_segments_into(
-                params.block_width,
-                params.block_height,
-                block.band,
-                params.max_bitplanes,
-                block.zero_bitplanes,
-                block.passes,
-                header.cod.code_block_style,
-                &block.segments,
-                scratch,
-                stats,
-            )?;
-            let output_start = stats.start();
-            // SAFETY: nothing else writes the planes while this loop runs.
-            unsafe {
-                planes.write_block(
-                    block.component,
-                    block.x0 as usize,
-                    block.y0 as usize,
-                    scratch,
-                    params.step,
-                )?;
-            }
-            stats.finish(output_start, |stats, elapsed| {
-                stats.tier1_block_output_ns = stats.tier1_block_output_ns.saturating_add(elapsed);
-            });
-        }
-        planes.store_max_abs(&mut components);
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn decode_tile_component_range_windowed_with_scratch(
+    header: &CodestreamHeader,
+    packets: &DecodedTilePackets<'_>,
+    component_range: std::ops::Range<usize>,
+    region_width: usize,
+    region_height: usize,
+    levels: &[crate::dwt::WindowedLevelGeom],
+    band_rects: &[(usize, usize, usize, usize)],
+    stats: &mut StatsSink<'_>,
+    scratch: &mut Tier1Scratch,
+    worker_scratches: &mut Vec<Tier1Scratch>,
+    worker_count: usize,
+    pool: &super::Jp2BufferPool,
+    cancel: Option<&(dyn Fn() -> bool + Sync)>,
+) -> Result<Vec<DecodedTileCoefficients>> {
+    let component_count = header.siz.components.len();
+    let end_comp = component_range.end.min(component_count);
+    let start_comp = component_range.start.min(end_comp);
+    let active_range = start_comp..end_comp;
+    if cancel.is_some_and(|f| f()) {
+        return Err(Jp2LamError::Cancelled);
+    }
+    let mut components = Vec::with_capacity(active_range.len());
+    for component in active_range.clone() {
+        let flags = window_band_flags(packets, component, band_rects);
+        let plane = match header.transform_for(component) {
+            WaveletTransform::Irreversible97 => CoefficientPlane::WindowedReal(
+                crate::dwt::WindowedSplitSubbands::<f32>::new_with_pool(
+                    region_width,
+                    region_height,
+                    levels.to_vec(),
+                    &flags,
+                    true,
+                    pool,
+                ),
+            ),
+            WaveletTransform::Reversible53 => CoefficientPlane::WindowedInteger(
+                crate::dwt::WindowedSplitSubbands::<i32>::new_with_pool(
+                    region_width,
+                    region_height,
+                    levels.to_vec(),
+                    &flags,
+                    true,
+                    pool,
+                ),
+            ),
+        };
+        components.push(DecodedTileCoefficients {
+            component,
+            width: region_width,
+            height: region_height,
+            max_abs: 0,
+            plane,
+        });
+    }
+    decode_tile_planes_impl(
+        header,
+        packets,
+        active_range,
+        &mut components,
+        false,
+        stats,
+        scratch,
+        worker_scratches,
+        worker_count,
+        cancel,
+    )?;
+    Ok(components)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_tile_planes_impl(
+    header: &CodestreamHeader,
+    packets: &DecodedTilePackets<'_>,
+    active_range: std::ops::Range<usize>,
+    components: &mut [DecodedTileCoefficients],
+    unscrubbed_split: bool,
+    stats: &mut StatsSink<'_>,
+    scratch: &mut Tier1Scratch,
+    worker_scratches: &mut Vec<Tier1Scratch>,
+    worker_count: usize,
+    cancel: Option<&(dyn Fn() -> bool + Sync)>,
+) -> Result<()> {
+    if components.is_empty() {
+        return Ok(());
+    }
+    let start_comp = active_range.start;
+    let planes = BlockPlanes::new(components, start_comp);
+    let zero_rects = if unscrubbed_split {
+        collect_zero_rects(packets, &active_range, &planes)
     } else {
-        decode_codeblocks_parallel(
+        Vec::new()
+    };
+    if stats.is_enabled() || worker_count <= 1 {
+        decode_tile_planes_serial(
             header,
             packets,
-            active_range,
-            &mut components,
-            worker_scratches,
-            worker_count,
+            &active_range,
+            &planes,
+            &zero_rects,
+            unscrubbed_split,
+            components,
+            scratch,
+            stats,
             cancel,
         )?;
+        return Ok(());
     }
+    decode_codeblocks_parallel(
+        header,
+        packets,
+        active_range,
+        &planes,
+        &zero_rects,
+        unscrubbed_split,
+        components,
+        worker_scratches,
+        worker_count,
+        cancel,
+    )?;
+    Ok(())
+}
 
-    Ok(components)
+const MAX_LOCAL_COMPS: usize = 16;
+
+#[repr(align(64))]
+struct CacheAligned<T>(T);
+
+#[allow(clippy::too_many_arguments)]
+fn decode_tile_planes_serial(
+    header: &CodestreamHeader,
+    packets: &DecodedTilePackets<'_>,
+    active_range: &std::ops::Range<usize>,
+    planes: &BlockPlanes,
+    zero_rects: &[ZeroRect],
+    unscrubbed_split: bool,
+    components: &mut [DecodedTileCoefficients],
+    scratch: &mut Tier1Scratch,
+    stats: &mut StatsSink<'_>,
+    cancel: Option<&(dyn Fn() -> bool + Sync)>,
+) -> Result<()> {
+    for rect in zero_rects {
+        // SAFETY: zero rects are pairwise disjoint with decoded blocks and each other.
+        unsafe { planes.zero_rect(rect)? };
+    }
+    let mut local_max = [0u32; MAX_LOCAL_COMPS];
+    let mut decoded_idx = 0usize;
+    for block in &packets.codeblocks {
+        if !active_range.contains(&block.component) {
+            continue;
+        }
+        if (decoded_idx & 15) == 0 && cancel.is_some_and(|f| f()) {
+            return Err(Jp2LamError::Cancelled);
+        }
+        decoded_idx += 1;
+        let params = block_params(header, block)?;
+        let has_nonzero = decode_codeblock_segments_into(
+            params.block_width,
+            params.block_height,
+            block.band,
+            params.max_bitplanes,
+            block.zero_bitplanes,
+            block.passes,
+            header.cod.code_block_style,
+            packets.block_segments(block),
+            scratch,
+            stats,
+        )?;
+        let output_start = stats.start();
+        if !has_nonzero {
+            if unscrubbed_split {
+                // SAFETY: code blocks are pairwise disjoint.
+                unsafe { planes.zero_block(block)? };
+            }
+        } else {
+            // SAFETY: nothing else writes the planes while this loop runs.
+            let bmax = unsafe { planes.write_block(block, scratch, params.step)? };
+            record_block_max(&mut local_max, &planes, block.component - active_range.start, bmax);
+        }
+        stats.finish(output_start, |stats, elapsed| {
+            stats.tier1_block_output_ns = stats.tier1_block_output_ns.saturating_add(elapsed);
+        });
+    }
+    planes.store_max_abs(components, &local_max);
+    Ok(())
+}
+
+#[inline]
+fn record_block_max(local_max: &mut [u32; MAX_LOCAL_COMPS], planes: &BlockPlanes, slot: usize, bmax: u32) {
+    if bmax == 0 {
+        return;
+    }
+    if slot < MAX_LOCAL_COMPS {
+        local_max[slot] = local_max[slot].max(bmax);
+    } else {
+        planes.max_abs[slot].fetch_max(bmax, Ordering::Relaxed);
+    }
 }
 
 struct BlockParams {
@@ -367,7 +704,7 @@ struct BlockParams {
 /// headers. Shared by the serial and parallel Tier-1 loops.
 fn block_params(
     header: &CodestreamHeader,
-    block: &super::t2::DecodedCodeBlock<'_>,
+    block: &super::t2::DecodedCodeBlock,
 ) -> Result<BlockParams> {
     // Per-component quantization: a QCC override for this component, else the
     // default QCD (ISO/IEC 15444-1 Annex A.6.5).
@@ -386,12 +723,17 @@ fn block_params(
         header.transform_for(block.component),
         WaveletTransform::Reversible53
     ) {
+        let effective_precision = if header.cod.use_mct && matches!(block.component, 1 | 2) {
+            u32::from(precision).saturating_add(1)
+        } else {
+            u32::from(precision)
+        };
         let maximum_exponent =
-            crate::dwt::norms::reversible_exponent(u32::from(precision), block.band);
+            crate::dwt::norms::reversible_exponent(effective_precision, block.band);
         if quant.exponent > maximum_exponent {
             return Err(invalid(format!(
-                "reversible subband exponent {} exceeds the {}-bit component bound {maximum_exponent}",
-                quant.exponent, precision
+                "reversible subband exponent {} exceeds the {effective_precision}-bit component bound {maximum_exponent}",
+                quant.exponent
             )));
         }
     }
@@ -416,9 +758,22 @@ fn block_params(
     })
 }
 
-/// A `Send`/`Sync` view of every tile-component plane as raw base pointers, so
-/// the parallel Tier-1 loop can write each code block into its own disjoint
-/// rectangle without a per-block result allocation.
+#[derive(Clone, Copy)]
+struct WindowedBandPtr<T> {
+    x0: usize,
+    y0: usize,
+    x1: usize,
+    y1: usize,
+    ptr: *mut T,
+}
+
+fn subband_buf_mut_ptr<T>(buf: &mut crate::dwt::SubbandBuf<T>) -> *mut T {
+    match buf {
+        crate::dwt::SubbandBuf::Zero { .. } => std::ptr::null_mut(),
+        crate::dwt::SubbandBuf::Plane(vec) => vec.as_mut_ptr(),
+    }
+}
+
 enum PlanePtr {
     Integer {
         ptr: *mut i32,
@@ -435,6 +790,7 @@ enum PlanePtr {
         sv: usize,
         dv: usize,
     },
+    WindowedInteger(Vec<WindowedBandPtr<i32>>),
     Real {
         ptr: *mut f32,
         stride: usize,
@@ -450,23 +806,65 @@ enum PlanePtr {
         sv: usize,
         dv: usize,
     },
+    WindowedReal(Vec<WindowedBandPtr<f32>>),
 }
 
-enum ResolvedSubbandPtr {
+enum ResolvedTarget {
     Integer {
         ptr: *mut i32,
         stride: usize,
         len: usize,
-        x0: usize,
-        y0: usize,
+        dst_x0: usize,
+        dst_y0: usize,
+        src_x0: usize,
+        src_y0: usize,
+        copy_w: usize,
+        copy_h: usize,
     },
     Real {
         ptr: *mut f32,
         stride: usize,
         len: usize,
-        x0: usize,
-        y0: usize,
+        dst_x0: usize,
+        dst_y0: usize,
+        src_x0: usize,
+        src_y0: usize,
+        copy_w: usize,
+        copy_h: usize,
     },
+}
+
+struct ZeroRect {
+    component: usize,
+    x0: usize,
+    y0: usize,
+    x1: usize,
+    y1: usize,
+}
+
+fn collect_zero_rects(
+    packets: &DecodedTilePackets<'_>,
+    active_range: &std::ops::Range<usize>,
+    planes: &BlockPlanes,
+) -> Vec<ZeroRect> {
+    let mut rects = Vec::with_capacity(packets.absent_blocks.len());
+    for absent in &packets.absent_blocks {
+        if !active_range.contains(&absent.component) {
+            continue;
+        }
+        let slot = absent.component - active_range.start;
+        if !planes.has_subband_buffer(slot, absent.x0 as usize, absent.y0 as usize) {
+            continue;
+        }
+        rects.push(ZeroRect {
+            component: absent.component,
+            x0: absent.x0 as usize,
+            y0: absent.y0 as usize,
+            x1: absent.x1 as usize,
+            y1: absent.y1 as usize,
+        });
+    }
+    rects
 }
 
 struct BlockPlanes {
@@ -476,11 +874,126 @@ struct BlockPlanes {
 }
 
 // SAFETY: `BlockPlanes` only ever hands out `&mut` to pairwise-disjoint plane
-// rectangles (one code block each). The raw pointers alias the `components`
-// planes, which outlive every parallel task, and no task reads another task's
-// region, so sharing the base pointers across threads is sound.
+// rectangles (one code block or zero rect each). The raw pointers alias the
+// `components` planes, which outlive every parallel task, and no task reads
+// another task's region, so sharing the base pointers across threads is sound.
 unsafe impl Send for BlockPlanes {}
 unsafe impl Sync for BlockPlanes {}
+
+fn make_plane_ptr(component: &mut DecodedTileCoefficients) -> PlanePtr {
+    let w = component.width;
+    let h = component.height;
+    match &mut component.plane {
+        CoefficientPlane::Integer(values) => PlanePtr::Integer {
+            ptr: values.as_mut_ptr(),
+            stride: w,
+            len: values.len(),
+        },
+        CoefficientPlane::SplitInteger(split) => {
+            let sn = w.div_ceil(2);
+            let sv = h.div_ceil(2);
+            PlanePtr::SplitInteger {
+                coarse: subband_buf_mut_ptr(&mut split.coarse),
+                hl1: subband_buf_mut_ptr(&mut split.hl1),
+                lh_hh1: subband_buf_mut_ptr(&mut split.lh_hh1),
+                width: w,
+                sn,
+                dn: w - sn,
+                sv,
+                dv: h - sv,
+            }
+        }
+        CoefficientPlane::WindowedInteger(win) => PlanePtr::WindowedInteger(
+            win.bands
+                .iter_mut()
+                .map(|b| WindowedBandPtr {
+                    x0: b.x0,
+                    y0: b.y0,
+                    x1: b.x0 + b.width(),
+                    y1: b.y0 + b.height(),
+                    ptr: subband_buf_mut_ptr(&mut b.buf),
+                })
+                .collect(),
+        ),
+        CoefficientPlane::Real(values) => PlanePtr::Real {
+            ptr: values.as_mut_ptr(),
+            stride: w,
+            len: values.len(),
+        },
+        CoefficientPlane::SplitReal(split) => {
+            let sn = w.div_ceil(2);
+            let sv = h.div_ceil(2);
+            PlanePtr::SplitReal {
+                coarse: subband_buf_mut_ptr(&mut split.coarse),
+                hl1: subband_buf_mut_ptr(&mut split.hl1),
+                lh_hh1: subband_buf_mut_ptr(&mut split.lh_hh1),
+                width: w,
+                sn,
+                dn: w - sn,
+                sv,
+                dv: h - sv,
+            }
+        }
+        CoefficientPlane::WindowedReal(win) => PlanePtr::WindowedReal(
+            win.bands
+                .iter_mut()
+                .map(|b| WindowedBandPtr {
+                    x0: b.x0,
+                    y0: b.y0,
+                    x1: b.x0 + b.width(),
+                    y1: b.y0 + b.height(),
+                    ptr: subband_buf_mut_ptr(&mut b.buf),
+                })
+                .collect(),
+        ),
+    }
+}
+
+fn split_subband_offset_i32(
+    coarse: *mut i32,
+    hl1: *mut i32,
+    lh_hh1: *mut i32,
+    width: usize,
+    sn: usize,
+    dn: usize,
+    sv: usize,
+    dv: usize,
+    x0: usize,
+    y0: usize,
+) -> (*mut i32, usize, usize, usize, usize) {
+    if y0 < sv {
+        if x0 < sn {
+            (coarse, sn, sn * sv, x0, y0)
+        } else {
+            (hl1, dn, dn * sv, x0 - sn, y0)
+        }
+    } else {
+        (lh_hh1, width, width * dv, x0, y0 - sv)
+    }
+}
+
+fn split_subband_offset_f32(
+    coarse: *mut f32,
+    hl1: *mut f32,
+    lh_hh1: *mut f32,
+    width: usize,
+    sn: usize,
+    dn: usize,
+    sv: usize,
+    dv: usize,
+    x0: usize,
+    y0: usize,
+) -> (*mut f32, usize, usize, usize, usize) {
+    if y0 < sv {
+        if x0 < sn {
+            (coarse, sn, sn * sv, x0, y0)
+        } else {
+            (hl1, dn, dn * sv, x0 - sn, y0)
+        }
+    } else {
+        (lh_hh1, width, width * dv, x0, y0 - sv)
+    }
+}
 
 impl BlockPlanes {
     fn new(components: &mut [DecodedTileCoefficients], start_component: usize) -> Self {
@@ -489,48 +1002,7 @@ impl BlockPlanes {
             .iter_mut()
             .map(|component| {
                 max_abs.push(AtomicU32::new(0));
-                let w = component.width;
-                let h = component.height;
-                match &mut component.plane {
-                    CoefficientPlane::Integer(values) => PlanePtr::Integer {
-                        ptr: values.as_mut_ptr(),
-                        stride: w,
-                        len: values.len(),
-                    },
-                    CoefficientPlane::SplitInteger(split) => {
-                        let sn = w.div_ceil(2);
-                        let sv = h.div_ceil(2);
-                        PlanePtr::SplitInteger {
-                            coarse: split.coarse.as_mut_ptr(),
-                            hl1: split.hl1.as_mut_ptr(),
-                            lh_hh1: split.lh_hh1.as_mut_ptr(),
-                            width: w,
-                            sn,
-                            dn: w - sn,
-                            sv,
-                            dv: h - sv,
-                        }
-                    }
-                    CoefficientPlane::Real(values) => PlanePtr::Real {
-                        ptr: values.as_mut_ptr(),
-                        stride: w,
-                        len: values.len(),
-                    },
-                    CoefficientPlane::SplitReal(split) => {
-                        let sn = w.div_ceil(2);
-                        let sv = h.div_ceil(2);
-                        PlanePtr::SplitReal {
-                            coarse: split.coarse.as_mut_ptr(),
-                            hl1: split.hl1.as_mut_ptr(),
-                            lh_hh1: split.lh_hh1.as_mut_ptr(),
-                            width: w,
-                            sn,
-                            dn: w - sn,
-                            sv,
-                            dv: h - sv,
-                        }
-                    }
-                }
+                make_plane_ptr(component)
             })
             .collect();
         Self {
@@ -540,25 +1012,77 @@ impl BlockPlanes {
         }
     }
 
-    fn store_max_abs(&self, components: &mut [DecodedTileCoefficients]) {
-        for (comp, max_slot) in components.iter_mut().zip(&self.max_abs) {
-            comp.max_abs = max_slot.load(Ordering::Relaxed);
+    fn store_max_abs(&self, components: &mut [DecodedTileCoefficients], local_max: &[u32; MAX_LOCAL_COMPS]) {
+        for (slot, comp) in components.iter_mut().enumerate() {
+            let atomic_max = self.max_abs[slot].load(Ordering::Relaxed);
+            comp.max_abs = if slot < MAX_LOCAL_COMPS {
+                atomic_max.max(local_max[slot])
+            } else {
+                atomic_max
+            };
         }
     }
 
-    fn resolve(&self, slot: usize, x0: usize, y0: usize) -> Result<ResolvedSubbandPtr> {
+    fn has_subband_buffer(&self, slot: usize, x0: usize, y0: usize) -> bool {
+        let Some(plane) = self.planes.get(slot) else {
+            return false;
+        };
+        match *plane {
+            PlanePtr::Integer { ptr, .. } => !ptr.is_null(),
+            PlanePtr::Real { ptr, .. } => !ptr.is_null(),
+            PlanePtr::SplitInteger {
+                coarse,
+                hl1,
+                lh_hh1,
+                width,
+                sn,
+                dn,
+                sv,
+                dv,
+            } => !split_subband_offset_i32(coarse, hl1, lh_hh1, width, sn, dn, sv, dv, x0, y0)
+                .0
+                .is_null(),
+            PlanePtr::SplitReal {
+                coarse,
+                hl1,
+                lh_hh1,
+                width,
+                sn,
+                dn,
+                sv,
+                dv,
+            } => !split_subband_offset_f32(coarse, hl1, lh_hh1, width, sn, dn, sv, dv, x0, y0)
+                .0
+                .is_null(),
+            PlanePtr::WindowedInteger(_) | PlanePtr::WindowedReal(_) => false,
+        }
+    }
+
+    fn resolve_rect(
+        &self,
+        slot: usize,
+        x0: usize,
+        y0: usize,
+        w: usize,
+        h: usize,
+        band_slot: usize,
+    ) -> Result<Option<ResolvedTarget>> {
         let plane = self
             .planes
             .get(slot)
             .ok_or_else(|| invalid("decoded code-block references invalid component"))?;
-        Ok(match *plane {
-            PlanePtr::Integer { ptr, stride, len } => ResolvedSubbandPtr::Integer {
-                ptr,
-                stride,
-                len,
-                x0,
-                y0,
-            },
+        Ok(match plane {
+            PlanePtr::Integer { ptr, stride, len } => Some(ResolvedTarget::Integer {
+                ptr: *ptr,
+                stride: *stride,
+                len: *len,
+                dst_x0: x0,
+                dst_y0: y0,
+                src_x0: 0,
+                src_y0: 0,
+                copy_w: w,
+                copy_h: h,
+            }),
             PlanePtr::SplitInteger {
                 coarse,
                 hl1,
@@ -569,41 +1093,63 @@ impl BlockPlanes {
                 sv,
                 dv,
             } => {
-                if y0 < sv {
-                    if x0 < sn {
-                        ResolvedSubbandPtr::Integer {
-                            ptr: coarse,
-                            stride: sn,
-                            len: sn * sv,
-                            x0,
-                            y0,
-                        }
-                    } else {
-                        ResolvedSubbandPtr::Integer {
-                            ptr: hl1,
-                            stride: dn,
-                            len: dn * sv,
-                            x0: x0 - sn,
-                            y0,
-                        }
-                    }
-                } else {
-                    ResolvedSubbandPtr::Integer {
-                        ptr: lh_hh1,
-                        stride: width,
-                        len: width * dv,
-                        x0,
-                        y0: y0 - sv,
-                    }
+                let (ptr, stride, len, dst_x0, dst_y0) = split_subband_offset_i32(
+                    *coarse, *hl1, *lh_hh1, *width, *sn, *dn, *sv, *dv, x0, y0,
+                );
+                if ptr.is_null() {
+                    return Ok(None);
                 }
+                Some(ResolvedTarget::Integer {
+                    ptr,
+                    stride,
+                    len,
+                    dst_x0,
+                    dst_y0,
+                    src_x0: 0,
+                    src_y0: 0,
+                    copy_w: w,
+                    copy_h: h,
+                })
             }
-            PlanePtr::Real { ptr, stride, len } => ResolvedSubbandPtr::Real {
-                ptr,
-                stride,
-                len,
-                x0,
-                y0,
-            },
+            PlanePtr::WindowedInteger(bands) => {
+                let wb = bands
+                    .get(band_slot)
+                    .ok_or_else(|| invalid("windowed band slot out of bounds"))?;
+                if wb.ptr.is_null() {
+                    return Ok(None);
+                }
+                let ix0 = x0.max(wb.x0);
+                let iy0 = y0.max(wb.y0);
+                let ix1 = (x0 + w).min(wb.x1);
+                let iy1 = (y0 + h).min(wb.y1);
+                if ix0 >= ix1 || iy0 >= iy1 {
+                    return Ok(None);
+                }
+                let stride = wb.x1 - wb.x0;
+                let len = stride * (wb.y1 - wb.y0);
+                Some(ResolvedTarget::Integer {
+                    ptr: wb.ptr,
+                    stride,
+                    len,
+                    dst_x0: ix0 - wb.x0,
+                    dst_y0: iy0 - wb.y0,
+                    src_x0: ix0 - x0,
+                    src_y0: iy0 - y0,
+                    copy_w: ix1 - ix0,
+                    copy_h: iy1 - iy0,
+                })
+            }
+            PlanePtr::Real { ptr, stride, len } => Some(ResolvedTarget::Real {
+                ptr: *ptr,
+                stride: *stride,
+                len: *len,
+                dst_x0: x0,
+                dst_y0: y0,
+                src_x0: 0,
+                src_y0: 0,
+                copy_w: w,
+                copy_h: h,
+            }),
             PlanePtr::SplitReal {
                 coarse,
                 hl1,
@@ -614,35 +1160,176 @@ impl BlockPlanes {
                 sv,
                 dv,
             } => {
-                if y0 < sv {
-                    if x0 < sn {
-                        ResolvedSubbandPtr::Real {
-                            ptr: coarse,
-                            stride: sn,
-                            len: sn * sv,
-                            x0,
-                            y0,
-                        }
-                    } else {
-                        ResolvedSubbandPtr::Real {
-                            ptr: hl1,
-                            stride: dn,
-                            len: dn * sv,
-                            x0: x0 - sn,
-                            y0,
-                        }
-                    }
-                } else {
-                    ResolvedSubbandPtr::Real {
-                        ptr: lh_hh1,
-                        stride: width,
-                        len: width * dv,
-                        x0,
-                        y0: y0 - sv,
-                    }
+                let (ptr, stride, len, dst_x0, dst_y0) = split_subband_offset_f32(
+                    *coarse, *hl1, *lh_hh1, *width, *sn, *dn, *sv, *dv, x0, y0,
+                );
+                if ptr.is_null() {
+                    return Ok(None);
                 }
+                Some(ResolvedTarget::Real {
+                    ptr,
+                    stride,
+                    len,
+                    dst_x0,
+                    dst_y0,
+                    src_x0: 0,
+                    src_y0: 0,
+                    copy_w: w,
+                    copy_h: h,
+                })
+            }
+            PlanePtr::WindowedReal(bands) => {
+                let wb = bands
+                    .get(band_slot)
+                    .ok_or_else(|| invalid("windowed band slot out of bounds"))?;
+                if wb.ptr.is_null() {
+                    return Ok(None);
+                }
+                let ix0 = x0.max(wb.x0);
+                let iy0 = y0.max(wb.y0);
+                let ix1 = (x0 + w).min(wb.x1);
+                let iy1 = (y0 + h).min(wb.y1);
+                if ix0 >= ix1 || iy0 >= iy1 {
+                    return Ok(None);
+                }
+                let stride = wb.x1 - wb.x0;
+                let len = stride * (wb.y1 - wb.y0);
+                Some(ResolvedTarget::Real {
+                    ptr: wb.ptr,
+                    stride,
+                    len,
+                    dst_x0: ix0 - wb.x0,
+                    dst_y0: iy0 - wb.y0,
+                    src_x0: ix0 - x0,
+                    src_y0: iy0 - y0,
+                    copy_w: ix1 - ix0,
+                    copy_h: iy1 - iy0,
+                })
             }
         })
+    }
+
+    /// # Safety
+    /// The caller must guarantee that `rect` is disjoint from every other
+    /// rectangle written concurrently.
+    unsafe fn zero_rect(&self, rect: &ZeroRect) -> Result<()> {
+        let w = rect.x1.saturating_sub(rect.x0);
+        let h = rect.y1.saturating_sub(rect.y0);
+        if w == 0 || h == 0 {
+            return Ok(());
+        }
+        let slot = rect
+            .component
+            .checked_sub(self.start_component)
+            .ok_or_else(|| invalid("zero rect references inactive component"))?;
+        let Some(target) = self.resolve_rect(slot, rect.x0, rect.y0, w, h, 0)? else {
+            return Ok(());
+        };
+        match target {
+            ResolvedTarget::Integer {
+                ptr,
+                stride,
+                len,
+                dst_x0,
+                dst_y0,
+                copy_w,
+                copy_h,
+                ..
+            } => {
+                validate_target_bounds(dst_x0, dst_y0, copy_w, copy_h, stride, len)?;
+                for y in 0..copy_h {
+                    let start = (dst_y0 + y) * stride + dst_x0;
+                    // SAFETY: bounds checked above and disjoint from concurrent writers.
+                    let slice = unsafe { std::slice::from_raw_parts_mut(ptr.add(start), copy_w) };
+                    slice.fill(0);
+                }
+            }
+            ResolvedTarget::Real {
+                ptr,
+                stride,
+                len,
+                dst_x0,
+                dst_y0,
+                copy_w,
+                copy_h,
+                ..
+            } => {
+                validate_target_bounds(dst_x0, dst_y0, copy_w, copy_h, stride, len)?;
+                for y in 0..copy_h {
+                    let start = (dst_y0 + y) * stride + dst_x0;
+                    // SAFETY: bounds checked above and disjoint from concurrent writers.
+                    let slice = unsafe { std::slice::from_raw_parts_mut(ptr.add(start), copy_w) };
+                    slice.fill(0.0);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// # Safety
+    /// The caller must guarantee that the `(component, rectangle)` zeroed here
+    /// does not overlap any other rectangle written concurrently.
+    unsafe fn zero_block(&self, block_meta: &super::t2::DecodedCodeBlock) -> Result<()> {
+        let w = (block_meta.x1 - block_meta.x0) as usize;
+        let h = (block_meta.y1 - block_meta.y0) as usize;
+        if w == 0 || h == 0 {
+            return Ok(());
+        }
+        let slot = block_meta
+            .component
+            .checked_sub(self.start_component)
+            .ok_or_else(|| invalid("zero block references inactive component"))?;
+        let band_slot = crate::dwt::windowed_band_slot(block_meta.resolution, block_meta.band);
+        let Some(target) = self.resolve_rect(
+            slot,
+            block_meta.x0 as usize,
+            block_meta.y0 as usize,
+            w,
+            h,
+            band_slot,
+        )?
+        else {
+            return Ok(());
+        };
+        match target {
+            ResolvedTarget::Integer {
+                ptr,
+                stride,
+                len,
+                dst_x0,
+                dst_y0,
+                copy_w,
+                copy_h,
+                ..
+            } => {
+                validate_target_bounds(dst_x0, dst_y0, copy_w, copy_h, stride, len)?;
+                for y in 0..copy_h {
+                    let start = (dst_y0 + y) * stride + dst_x0;
+                    // SAFETY: bounds checked above and disjoint from concurrent writers.
+                    let slice = unsafe { std::slice::from_raw_parts_mut(ptr.add(start), copy_w) };
+                    slice.fill(0);
+                }
+            }
+            ResolvedTarget::Real {
+                ptr,
+                stride,
+                len,
+                dst_x0,
+                dst_y0,
+                copy_w,
+                copy_h,
+                ..
+            } => {
+                validate_target_bounds(dst_x0, dst_y0, copy_w, copy_h, stride, len)?;
+                for y in 0..copy_h {
+                    let start = (dst_y0 + y) * stride + dst_x0;
+                    // SAFETY: bounds checked above and disjoint from concurrent writers.
+                    let slice = unsafe { std::slice::from_raw_parts_mut(ptr.add(start), copy_w) };
+                    slice.fill(0.0);
+                }
+            }
+        }
+        Ok(())
     }
 
     /// # Safety
@@ -650,93 +1337,171 @@ impl BlockPlanes {
     /// does not overlap any other rectangle written concurrently.
     unsafe fn write_block(
         &self,
-        component: usize,
-        x0: usize,
-        y0: usize,
+        block_meta: &super::t2::DecodedCodeBlock,
         block: &Tier1Scratch,
         step: Option<f32>,
-    ) -> Result<()> {
+    ) -> Result<u32> {
         if block.width == 0 || block.height == 0 {
-            return Ok(());
+            return Ok(0);
         }
-        let slot = component
+        let slot = block_meta
+            .component
             .checked_sub(self.start_component)
             .ok_or_else(|| invalid("decoded code-block references inactive component"))?;
-        match self.resolve(slot, x0, y0)? {
-            ResolvedSubbandPtr::Integer {
+        let band_slot = crate::dwt::windowed_band_slot(block_meta.resolution, block_meta.band);
+        let Some(target) = self.resolve_rect(
+            slot,
+            block_meta.x0 as usize,
+            block_meta.y0 as usize,
+            block.width,
+            block.height,
+            band_slot,
+        )?
+        else {
+            return Ok(0);
+        };
+        let kernel = crate::simd::PRIMITIVES.kernel;
+        let use_avx2 = kernel == crate::simd::Kernel::Avx2;
+        let use_neon = kernel == crate::simd::Kernel::Neon;
+        match target {
+            ResolvedTarget::Integer {
                 ptr,
                 stride,
                 len,
-                x0,
-                y0,
+                dst_x0,
+                dst_y0,
+                src_x0,
+                src_y0,
+                copy_w,
+                copy_h,
             } => {
-                if x0
-                    .checked_add(block.width)
-                    .is_none_or(|end_x| end_x > stride)
-                {
-                    return Err(invalid("decoded block extends past subband width"));
-                }
-                let last_row_end = (y0 + block.height - 1)
-                    .checked_mul(stride)
-                    .and_then(|row| row.checked_add(x0))
-                    .and_then(|start| start.checked_add(block.width))
-                    .ok_or_else(|| invalid("block copy offset overflow"))?;
-                if last_row_end > len {
-                    return Err(invalid("decoded block extends past subband"));
-                }
+                validate_target_bounds(dst_x0, dst_y0, copy_w, copy_h, stride, len)?;
+                let full = src_x0 == 0 && src_y0 == 0 && copy_w == block.width && copy_h == block.height;
                 // SAFETY: bounds checked above and code blocks are pairwise disjoint.
                 let block_max = unsafe {
-                    write_integer_block(
-                        ptr,
-                        stride,
-                        x0,
-                        y0,
-                        block,
-                        crate::simd::PRIMITIVES.kernel == crate::simd::Kernel::Avx2,
-                    )
+                    if full {
+                        write_integer_block(ptr, stride, dst_x0, dst_y0, block, use_avx2, use_neon)
+                    } else {
+                        write_clipped_integer_block(
+                            ptr, stride, dst_x0, dst_y0, src_x0, src_y0, copy_w, copy_h, block,
+                        )
+                    }
                 };
-                if block_max > 0 {
-                    self.max_abs[slot].fetch_max(block_max, Ordering::Relaxed);
-                }
+                Ok(block_max)
             }
-            ResolvedSubbandPtr::Real {
+            ResolvedTarget::Real {
                 ptr,
                 stride,
                 len,
-                x0,
-                y0,
+                dst_x0,
+                dst_y0,
+                src_x0,
+                src_y0,
+                copy_w,
+                copy_h,
             } => {
                 let step = step
                     .ok_or_else(|| invalid("irreversible plane write missing quantization step"))?;
-                if x0
-                    .checked_add(block.width)
-                    .is_none_or(|end_x| end_x > stride)
-                {
-                    return Err(invalid("decoded block extends past subband width"));
-                }
-                let last_row_end = (y0 + block.height - 1)
-                    .checked_mul(stride)
-                    .and_then(|row| row.checked_add(x0))
-                    .and_then(|start| start.checked_add(block.width))
-                    .ok_or_else(|| invalid("block copy offset overflow"))?;
-                if last_row_end > len {
-                    return Err(invalid("decoded block extends past subband"));
-                }
+                validate_target_bounds(dst_x0, dst_y0, copy_w, copy_h, stride, len)?;
+                let full = src_x0 == 0 && src_y0 == 0 && copy_w == block.width && copy_h == block.height;
                 // SAFETY: bounds checked above and code blocks are pairwise disjoint.
                 unsafe {
-                    write_real_block(
-                        ptr,
-                        stride,
-                        x0,
-                        y0,
-                        block,
-                        step,
-                        crate::simd::PRIMITIVES.kernel == crate::simd::Kernel::Avx2,
-                    );
+                    if full {
+                        write_real_block(
+                            ptr, stride, dst_x0, dst_y0, block, step, use_avx2, use_neon,
+                        );
+                    } else {
+                        write_clipped_real_block(
+                            ptr, stride, dst_x0, dst_y0, src_x0, src_y0, copy_w, copy_h, block,
+                            step,
+                        );
+                    }
                 }
+                Ok(0)
             }
         }
-        Ok(())
+    }
+}
+
+fn validate_target_bounds(
+    dst_x0: usize,
+    dst_y0: usize,
+    copy_w: usize,
+    copy_h: usize,
+    stride: usize,
+    len: usize,
+) -> Result<()> {
+    if copy_w == 0 || copy_h == 0 {
+        return Ok(());
+    }
+    if dst_x0
+        .checked_add(copy_w)
+        .is_none_or(|end_x| end_x > stride)
+    {
+        return Err(invalid("decoded block extends past subband width"));
+    }
+    let last_row_end = (dst_y0 + copy_h - 1)
+        .checked_mul(stride)
+        .and_then(|row| row.checked_add(dst_x0))
+        .and_then(|start| start.checked_add(copy_w))
+        .ok_or_else(|| invalid("block copy offset overflow"))?;
+    if last_row_end > len {
+        return Err(invalid("decoded block extends past subband"));
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn write_clipped_integer_block(
+    ptr: *mut i32,
+    stride: usize,
+    dst_x0: usize,
+    dst_y0: usize,
+    src_x0: usize,
+    src_y0: usize,
+    copy_w: usize,
+    copy_h: usize,
+    block: &Tier1Scratch,
+) -> u32 {
+    let mut max_abs = 0u32;
+    for y in 0..copy_h {
+        let dst = (dst_y0 + y) * stride + dst_x0;
+        let (columns, ci) = block.row(src_y0 + y);
+        // SAFETY: caller verified bounds and disjointness.
+        let dst_slice = unsafe { std::slice::from_raw_parts_mut(ptr.add(dst), copy_w) };
+        for (out, column) in dst_slice.iter_mut().zip(&columns[src_x0..src_x0 + copy_w]) {
+            let v = column[ci];
+            *out = v;
+            let u = v.unsigned_abs();
+            if u > max_abs {
+                max_abs = u;
+            }
+        }
+    }
+    max_abs
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn write_clipped_real_block(
+    ptr: *mut f32,
+    stride: usize,
+    dst_x0: usize,
+    dst_y0: usize,
+    src_x0: usize,
+    src_y0: usize,
+    copy_w: usize,
+    copy_h: usize,
+    block: &Tier1Scratch,
+    step: f32,
+) {
+    for y in 0..copy_h {
+        let dst = (dst_y0 + y) * stride + dst_x0;
+        let (columns, ci) = block.row(src_y0 + y);
+        // SAFETY: caller verified bounds and disjointness.
+        let dst_slice = unsafe { std::slice::from_raw_parts_mut(ptr.add(dst), copy_w) };
+        for (out, column) in dst_slice.iter_mut().zip(&columns[src_x0..src_x0 + copy_w]) {
+            *out = crate::simd::scalar::dequantize_i32_to_f32(column[ci], step);
+        }
     }
 }
 
@@ -753,13 +1518,19 @@ unsafe fn write_integer_block(
     y0: usize,
     block: &Tier1Scratch,
     use_avx2: bool,
+    use_neon: bool,
 ) -> u32 {
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     if use_avx2 {
         // SAFETY: `use_avx2` is true only when `PRIMITIVES.kernel == Kernel::Avx2`.
         return unsafe { block_out_avx2::write_integer_block(ptr, stride, x0, y0, block) };
     }
-    let _ = use_avx2;
+    #[cfg(target_arch = "aarch64")]
+    if use_neon {
+        // SAFETY: `use_neon` is true only on aarch64 with `Kernel::Neon`.
+        return unsafe { crate::simd::neon::write_integer_block(ptr, stride, x0, y0, block) };
+    }
+    let _ = (use_avx2, use_neon);
     let mut max_abs = 0u32;
     for y in 0..block.height {
         let dst = (y0 + y) * stride + x0;
@@ -790,6 +1561,7 @@ unsafe fn write_real_block(
     block: &Tier1Scratch,
     step: f32,
     use_avx2: bool,
+    use_neon: bool,
 ) {
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     if use_avx2 {
@@ -797,7 +1569,13 @@ unsafe fn write_real_block(
         unsafe { block_out_avx2::write_real_block(ptr, stride, x0, y0, block, step) };
         return;
     }
-    let _ = use_avx2;
+    #[cfg(target_arch = "aarch64")]
+    if use_neon {
+        // SAFETY: `use_neon` is true only on aarch64 with `Kernel::Neon`.
+        unsafe { crate::simd::neon::write_real_block(ptr, stride, x0, y0, block, step) };
+        return;
+    }
+    let _ = (use_avx2, use_neon);
     for y in 0..block.height {
         let dst = (y0 + y) * stride + x0;
         let (columns, ci) = block.row(y);
@@ -978,109 +1756,575 @@ mod block_out_avx2 {
     }
 }
 
-/// Decode every active code block across the active worker budget, reusing
-/// caller-owned [`Tier1Scratch`] instances across tiles and decodes.
+#[allow(clippy::too_many_arguments)]
+fn run_parallel_codeblock_task(
+    header: &CodestreamHeader,
+    packets: &DecodedTilePackets<'_>,
+    block: &super::t2::DecodedCodeBlock,
+    style: CodeBlockStyle,
+    planes: &BlockPlanes,
+    unscrubbed_split: bool,
+    start_comp: usize,
+    local_max: &mut [u32; MAX_LOCAL_COMPS],
+    scratch: &mut Tier1Scratch,
+    sink: &mut StatsSink<'_>,
+) -> Result<()> {
+    let params = block_params(header, block)?;
+    let has_nonzero = decode_codeblock_segments_into(
+        params.block_width,
+        params.block_height,
+        block.band,
+        params.max_bitplanes,
+        block.zero_bitplanes,
+        block.passes,
+        style,
+        packets.block_segments(block),
+        scratch,
+        sink,
+    )?;
+    if !has_nonzero {
+        if unscrubbed_split {
+            // SAFETY: code blocks tile pairwise-disjoint rectangles of each component plane.
+            unsafe { planes.zero_block(block)? };
+        }
+        return Ok(());
+    }
+    // SAFETY: code blocks tile pairwise-disjoint rectangles of each component plane.
+    let bmax = unsafe { planes.write_block(block, scratch, params.step)? };
+    if bmax > 0 {
+        let slot = block.component - start_comp;
+        if slot < MAX_LOCAL_COMPS {
+            local_max[slot] = local_max[slot].max(bmax);
+        } else {
+            planes.max_abs[slot].fetch_max(bmax, Ordering::Relaxed);
+        }
+    }
+    Ok(())
+}
+
+/// Decode every active code block (and zero any absent gaps in parallel) across
+/// the active worker budget, reusing caller-owned [`Tier1Scratch`] instances.
+#[allow(clippy::too_many_arguments)]
 fn decode_codeblocks_parallel(
     header: &CodestreamHeader,
     packets: &DecodedTilePackets<'_>,
     active_range: std::ops::Range<usize>,
+    planes: &BlockPlanes,
+    zero_rects: &[ZeroRect],
+    unscrubbed_split: bool,
     components: &mut [DecodedTileCoefficients],
     worker_scratches: &mut Vec<Tier1Scratch>,
     worker_count: usize,
     cancel: Option<&(dyn Fn() -> bool + Sync)>,
 ) -> Result<()> {
-    let start_comp = active_range.start;
-    let planes = BlockPlanes::new(components, start_comp);
     let style = header.cod.code_block_style;
     let blocks = &packets.codeblocks;
+    let start_comp = active_range.start;
 
     let mut order: Vec<usize> = (0..blocks.len())
         .filter(|&i| active_range.contains(&blocks[i].component))
         .collect();
-    if order.is_empty() {
-        return Ok(());
-    }
     order.sort_unstable_by_key(|&i| {
         let block = &blocks[i];
         let area = u64::from(block.x1.saturating_sub(block.x0))
             * u64::from(block.y1.saturating_sub(block.y0));
-        core::cmp::Reverse(area.saturating_mul(u64::from(block.passes)))
+        let compressed_bytes: u64 = packets
+            .block_segments(block)
+            .iter()
+            .map(|seg| seg.data.len() as u64)
+            .sum();
+        core::cmp::Reverse(
+            compressed_bytes
+                .saturating_mul(16)
+                .saturating_add(area.saturating_mul(u64::from(block.passes))),
+        )
     });
+    let total_tasks = order.len() + zero_rects.len();
+    if total_tasks == 0 {
+        planes.store_max_abs(components, &[0u32; MAX_LOCAL_COMPS]);
+        return Ok(());
+    }
 
-    let cursor = AtomicUsize::new(0);
-    let failed = AtomicBool::new(false);
-    let cancelled = AtomicBool::new(false);
+    let cursor = CacheAligned(AtomicUsize::new(0));
+    let failed = CacheAligned(AtomicBool::new(false));
+    let cancelled = CacheAligned(AtomicBool::new(false));
 
-    let task_count = worker_count.min(order.len()).max(1);
+    let task_count = worker_count.min(total_tasks).max(1);
     if worker_scratches.len() < task_count {
         worker_scratches.resize_with(task_count, Tier1Scratch::new);
     }
     let results = worker_scratches[..task_count]
         .par_iter_mut()
-        .map(|scratch| -> Result<()> {
+        .map(|scratch| -> Result<[u32; MAX_LOCAL_COMPS]> {
             let mut sink = StatsSink::disabled();
+            let mut local_max = [0u32; MAX_LOCAL_COMPS];
             loop {
-                if failed.load(Ordering::Relaxed) {
-                    return Ok(());
+                if failed.0.load(Ordering::Relaxed) {
+                    return Ok(local_max);
                 }
-                let next = cursor.fetch_add(1, Ordering::Relaxed);
+                let next = cursor.0.fetch_add(1, Ordering::Relaxed);
                 if (next & 15) == 0 && cancel.is_some_and(|f| f()) {
-                    cancelled.store(true, Ordering::Relaxed);
-                    failed.store(true, Ordering::Relaxed);
+                    cancelled.0.store(true, Ordering::Relaxed);
+                    failed.0.store(true, Ordering::Relaxed);
                     return Err(Jp2LamError::Cancelled);
                 }
-                let Some(&index) = order.get(next) else {
-                    return Ok(());
-                };
-                let block = &blocks[index];
-                let params = match block_params(header, block) {
-                    Ok(params) => params,
-                    Err(error) => {
-                        failed.store(true, Ordering::Relaxed);
-                        return Err(error);
-                    }
-                };
-                if let Err(error) = decode_codeblock_segments_into(
-                    params.block_width,
-                    params.block_height,
-                    block.band,
-                    params.max_bitplanes,
-                    block.zero_bitplanes,
-                    block.passes,
-                    style,
-                    &block.segments,
-                    scratch,
-                    &mut sink,
-                ) {
-                    failed.store(true, Ordering::Relaxed);
-                    return Err(error);
+                if next >= total_tasks {
+                    return Ok(local_max);
                 }
-                // SAFETY: code blocks tile pairwise-disjoint rectangles of each
-                // component plane, so no two parallel writes overlap.
-                let write = unsafe {
-                    planes.write_block(
-                        block.component,
-                        block.x0 as usize,
-                        block.y0 as usize,
+                let res = if let Some(&index) = order.get(next) {
+                    run_parallel_codeblock_task(
+                        header,
+                        packets,
+                        &blocks[index],
+                        style,
+                        planes,
+                        unscrubbed_split,
+                        start_comp,
+                        &mut local_max,
                         scratch,
-                        params.step,
+                        &mut sink,
                     )
+                } else {
+                    let rect = &zero_rects[next - order.len()];
+                    // SAFETY: zero rects are disjoint from each other and from coded blocks.
+                    unsafe { planes.zero_rect(rect) }
                 };
-                if let Err(error) = write {
-                    failed.store(true, Ordering::Relaxed);
+                if let Err(error) = res {
+                    failed.0.store(true, Ordering::Relaxed);
                     return Err(error);
                 }
             }
         })
         .collect::<Vec<_>>();
 
-    if cancelled.load(Ordering::Relaxed) {
+    if cancelled.0.load(Ordering::Relaxed) {
         return Err(Jp2LamError::Cancelled);
     }
+    let mut combined_max = [0u32; MAX_LOCAL_COMPS];
     for result in results {
-        result?;
+        let worker_max = result?;
+        for (dst, &src) in combined_max.iter_mut().zip(&worker_max) {
+            *dst = (*dst).max(src);
+        }
     }
-    planes.store_max_abs(components);
+    planes.store_max_abs(components, &combined_max);
+    Ok(())
+}
+
+struct StripSlicePtr<T> {
+    ptr: *mut T,
+    len: usize,
+    stride: usize,
+}
+
+// SAFETY: `StripSlicePtr` points into caller-owned `dst` slice which outlives
+// the parallel task loop, and every strip block/rect writes a disjoint rect.
+unsafe impl<T> Send for StripSlicePtr<T> {}
+unsafe impl<T> Sync for StripSlicePtr<T> {}
+
+fn zero_strip_rect_i32(dst: &mut [i32], stride: usize, rect: (usize, usize, usize, usize)) {
+    let (x0, y0, x1, y1) = rect;
+    for y in y0..y1 {
+        let start = y * stride + x0;
+        dst[start..start + (x1 - x0)].fill(0);
+    }
+}
+
+fn zero_strip_rect_f32(dst: &mut [f32], stride: usize, rect: (usize, usize, usize, usize)) {
+    let (x0, y0, x1, y1) = rect;
+    for y in y0..y1 {
+        let start = y * stride + x0;
+        dst[start..start + (x1 - x0)].fill(0.0);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn decode_strip_blocks_i32(
+    header: &CodestreamHeader,
+    packets: &DecodedTilePackets<'_>,
+    blocks: &[(super::t2::DecodedCodeBlock, usize, usize)],
+    zero_rects: &[(usize, usize, usize, usize)],
+    dst: &mut [i32],
+    stride: usize,
+    max_abs_out: &mut u32,
+    scratch: &mut Tier1Scratch,
+    worker_scratches: &mut Vec<Tier1Scratch>,
+    worker_count: usize,
+    stats: &mut StatsSink<'_>,
+    cancel: Option<&(dyn Fn() -> bool + Sync)>,
+) -> Result<()> {
+    for &rect in zero_rects {
+        zero_strip_rect_i32(dst, stride, rect);
+    }
+    let kernel = crate::simd::PRIMITIVES.kernel;
+    let use_avx2 = kernel == crate::simd::Kernel::Avx2;
+    let use_neon = kernel == crate::simd::Kernel::Neon;
+    if stats.is_enabled() || worker_count <= 1 || blocks.len() <= 1 {
+        for &(block, lx, ly) in blocks {
+            if cancel.is_some_and(|f| f()) {
+                return Err(Jp2LamError::Cancelled);
+            }
+            let params = block_params(header, &block)?;
+            let has_nonzero = decode_codeblock_segments_into(
+                params.block_width,
+                params.block_height,
+                block.band,
+                params.max_bitplanes,
+                block.zero_bitplanes,
+                block.passes,
+                header.cod.code_block_style,
+                packets.block_segments(&block),
+                scratch,
+                stats,
+            )?;
+            validate_target_bounds(
+                lx,
+                ly,
+                params.block_width,
+                params.block_height,
+                stride,
+                dst.len(),
+            )?;
+            if !has_nonzero {
+                zero_strip_rect_i32(
+                    dst,
+                    stride,
+                    (lx, ly, lx + params.block_width, ly + params.block_height),
+                );
+            } else {
+                // SAFETY: bounds checked above and strip blocks are pairwise disjoint.
+                let bmax = unsafe {
+                    write_integer_block(
+                        dst.as_mut_ptr(),
+                        stride,
+                        lx,
+                        ly,
+                        scratch,
+                        use_avx2,
+                        use_neon,
+                    )
+                };
+                *max_abs_out = (*max_abs_out).max(bmax);
+            }
+        }
+        return Ok(());
+    }
+    let slice_ptr = StripSlicePtr {
+        ptr: dst.as_mut_ptr(),
+        len: dst.len(),
+        stride,
+    };
+    let cursor = CacheAligned(AtomicUsize::new(0));
+    let failed = CacheAligned(AtomicBool::new(false));
+    let cancelled = CacheAligned(AtomicBool::new(false));
+    let task_count = worker_count.min(blocks.len()).max(1);
+    if worker_scratches.len() < task_count {
+        worker_scratches.resize_with(task_count, Tier1Scratch::new);
+    }
+    let style = header.cod.code_block_style;
+    let results = worker_scratches[..task_count]
+        .par_iter_mut()
+        .map(|s| -> Result<u32> {
+            let mut sink = StatsSink::disabled();
+            let mut local_max = 0u32;
+            loop {
+                if failed.0.load(Ordering::Relaxed) {
+                    return Ok(local_max);
+                }
+                let next = cursor.0.fetch_add(1, Ordering::Relaxed);
+                if (next & 7) == 0 && cancel.is_some_and(|f| f()) {
+                    cancelled.0.store(true, Ordering::Relaxed);
+                    failed.0.store(true, Ordering::Relaxed);
+                    return Err(Jp2LamError::Cancelled);
+                }
+                let Some(&(block, lx, ly)) = blocks.get(next) else {
+                    return Ok(local_max);
+                };
+                let res = strip_worker_i32(
+                    header,
+                    packets,
+                    &block,
+                    lx,
+                    ly,
+                    style,
+                    &slice_ptr,
+                    use_avx2,
+                    use_neon,
+                    s,
+                    &mut sink,
+                );
+                match res {
+                    Ok(bmax) => local_max = local_max.max(bmax),
+                    Err(err) => {
+                        failed.0.store(true, Ordering::Relaxed);
+                        return Err(err);
+                    }
+                }
+            }
+        })
+        .collect::<Vec<_>>();
+    if cancelled.0.load(Ordering::Relaxed) {
+        return Err(Jp2LamError::Cancelled);
+    }
+    for r in results {
+        *max_abs_out = (*max_abs_out).max(r?);
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn strip_worker_i32(
+    header: &CodestreamHeader,
+    packets: &DecodedTilePackets<'_>,
+    block: &super::t2::DecodedCodeBlock,
+    lx: usize,
+    ly: usize,
+    style: CodeBlockStyle,
+    slice_ptr: &StripSlicePtr<i32>,
+    use_avx2: bool,
+    use_neon: bool,
+    scratch: &mut Tier1Scratch,
+    sink: &mut StatsSink<'_>,
+) -> Result<u32> {
+    let params = block_params(header, block)?;
+    let has_nonzero = decode_codeblock_segments_into(
+        params.block_width,
+        params.block_height,
+        block.band,
+        params.max_bitplanes,
+        block.zero_bitplanes,
+        block.passes,
+        style,
+        packets.block_segments(block),
+        scratch,
+        sink,
+    )?;
+    validate_target_bounds(
+        lx,
+        ly,
+        params.block_width,
+        params.block_height,
+        slice_ptr.stride,
+        slice_ptr.len,
+    )?;
+    if !has_nonzero {
+        for y in 0..params.block_height {
+            let start = (ly + y) * slice_ptr.stride + lx;
+            // SAFETY: bounds validated above and strip code-blocks are disjoint.
+            let slice =
+                unsafe { std::slice::from_raw_parts_mut(slice_ptr.ptr.add(start), params.block_width) };
+            slice.fill(0);
+        }
+        return Ok(0);
+    }
+    // SAFETY: bounds validated above and strip code-blocks are disjoint.
+    let bmax = unsafe {
+        write_integer_block(
+            slice_ptr.ptr,
+            slice_ptr.stride,
+            lx,
+            ly,
+            scratch,
+            use_avx2,
+            use_neon,
+        )
+    };
+    Ok(bmax)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn decode_strip_blocks_f32(
+    header: &CodestreamHeader,
+    packets: &DecodedTilePackets<'_>,
+    blocks: &[(super::t2::DecodedCodeBlock, usize, usize)],
+    zero_rects: &[(usize, usize, usize, usize)],
+    dst: &mut [f32],
+    stride: usize,
+    scratch: &mut Tier1Scratch,
+    worker_scratches: &mut Vec<Tier1Scratch>,
+    worker_count: usize,
+    stats: &mut StatsSink<'_>,
+    cancel: Option<&(dyn Fn() -> bool + Sync)>,
+) -> Result<()> {
+    for &rect in zero_rects {
+        zero_strip_rect_f32(dst, stride, rect);
+    }
+    let kernel = crate::simd::PRIMITIVES.kernel;
+    let use_avx2 = kernel == crate::simd::Kernel::Avx2;
+    let use_neon = kernel == crate::simd::Kernel::Neon;
+    if stats.is_enabled() || worker_count <= 1 || blocks.len() <= 1 {
+        for &(block, lx, ly) in blocks {
+            if cancel.is_some_and(|f| f()) {
+                return Err(Jp2LamError::Cancelled);
+            }
+            let params = block_params(header, &block)?;
+            let step = params
+                .step
+                .ok_or_else(|| invalid("irreversible strip decode missing quantization step"))?;
+            let has_nonzero = decode_codeblock_segments_into(
+                params.block_width,
+                params.block_height,
+                block.band,
+                params.max_bitplanes,
+                block.zero_bitplanes,
+                block.passes,
+                header.cod.code_block_style,
+                packets.block_segments(&block),
+                scratch,
+                stats,
+            )?;
+            validate_target_bounds(
+                lx,
+                ly,
+                params.block_width,
+                params.block_height,
+                stride,
+                dst.len(),
+            )?;
+            if !has_nonzero {
+                zero_strip_rect_f32(
+                    dst,
+                    stride,
+                    (lx, ly, lx + params.block_width, ly + params.block_height),
+                );
+            } else {
+                // SAFETY: bounds checked above and strip blocks are pairwise disjoint.
+                unsafe {
+                    write_real_block(
+                        dst.as_mut_ptr(),
+                        stride,
+                        lx,
+                        ly,
+                        scratch,
+                        step,
+                        use_avx2,
+                        use_neon,
+                    );
+                }
+            }
+        }
+        return Ok(());
+    }
+    let slice_ptr = StripSlicePtr {
+        ptr: dst.as_mut_ptr(),
+        len: dst.len(),
+        stride,
+    };
+    let cursor = CacheAligned(AtomicUsize::new(0));
+    let failed = CacheAligned(AtomicBool::new(false));
+    let cancelled = CacheAligned(AtomicBool::new(false));
+    let task_count = worker_count.min(blocks.len()).max(1);
+    if worker_scratches.len() < task_count {
+        worker_scratches.resize_with(task_count, Tier1Scratch::new);
+    }
+    let style = header.cod.code_block_style;
+    let results = worker_scratches[..task_count]
+        .par_iter_mut()
+        .map(|s| -> Result<()> {
+            let mut sink = StatsSink::disabled();
+            loop {
+                if failed.0.load(Ordering::Relaxed) {
+                    return Ok(());
+                }
+                let next = cursor.0.fetch_add(1, Ordering::Relaxed);
+                if (next & 7) == 0 && cancel.is_some_and(|f| f()) {
+                    cancelled.0.store(true, Ordering::Relaxed);
+                    failed.0.store(true, Ordering::Relaxed);
+                    return Err(Jp2LamError::Cancelled);
+                }
+                let Some(&(block, lx, ly)) = blocks.get(next) else {
+                    return Ok(());
+                };
+                let res = strip_worker_f32(
+                    header,
+                    packets,
+                    &block,
+                    lx,
+                    ly,
+                    style,
+                    &slice_ptr,
+                    use_avx2,
+                    use_neon,
+                    s,
+                    &mut sink,
+                );
+                if let Err(err) = res {
+                    failed.0.store(true, Ordering::Relaxed);
+                    return Err(err);
+                }
+            }
+        })
+        .collect::<Vec<_>>();
+    if cancelled.0.load(Ordering::Relaxed) {
+        return Err(Jp2LamError::Cancelled);
+    }
+    for r in results {
+        r?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn strip_worker_f32(
+    header: &CodestreamHeader,
+    packets: &DecodedTilePackets<'_>,
+    block: &super::t2::DecodedCodeBlock,
+    lx: usize,
+    ly: usize,
+    style: CodeBlockStyle,
+    slice_ptr: &StripSlicePtr<f32>,
+    use_avx2: bool,
+    use_neon: bool,
+    scratch: &mut Tier1Scratch,
+    sink: &mut StatsSink<'_>,
+) -> Result<()> {
+    let params = block_params(header, block)?;
+    let step = params
+        .step
+        .ok_or_else(|| invalid("irreversible strip decode missing quantization step"))?;
+    let has_nonzero = decode_codeblock_segments_into(
+        params.block_width,
+        params.block_height,
+        block.band,
+        params.max_bitplanes,
+        block.zero_bitplanes,
+        block.passes,
+        style,
+        packets.block_segments(block),
+        scratch,
+        sink,
+    )?;
+    validate_target_bounds(
+        lx,
+        ly,
+        params.block_width,
+        params.block_height,
+        slice_ptr.stride,
+        slice_ptr.len,
+    )?;
+    if !has_nonzero {
+        for y in 0..params.block_height {
+            let start = (ly + y) * slice_ptr.stride + lx;
+            // SAFETY: bounds validated above and strip code-blocks are disjoint.
+            let slice =
+                unsafe { std::slice::from_raw_parts_mut(slice_ptr.ptr.add(start), params.block_width) };
+            slice.fill(0.0);
+        }
+        return Ok(());
+    }
+    // SAFETY: bounds validated above and strip code-blocks are disjoint.
+    unsafe {
+        write_real_block(
+            slice_ptr.ptr,
+            slice_ptr.stride,
+            lx,
+            ly,
+            scratch,
+            step,
+            use_avx2,
+            use_neon,
+        );
+    }
     Ok(())
 }
 
@@ -1137,7 +2381,7 @@ pub(crate) fn decode_pass_prefix(
         data: std::borrow::Cow::Borrowed(data),
     };
     let mut stats = StatsSink::disabled();
-    decode_codeblock_segments_into(
+    if !decode_codeblock_segments_into(
         width,
         height,
         band,
@@ -1148,7 +2392,10 @@ pub(crate) fn decode_pass_prefix(
         std::slice::from_ref(&segment),
         scratch,
         &mut stats,
-    )
+    )? {
+        scratch.reset(width, height)?;
+    }
+    Ok(())
 }
 
 /// Decode one code-block's coding passes.
@@ -1202,7 +2449,7 @@ fn decode_codeblock_segments(
 ) -> Result<DecodedCodeBlockCoefficients> {
     let mut scratch = Tier1Scratch::new();
     let mut stats = StatsSink::disabled();
-    decode_codeblock_segments_into(
+    if !decode_codeblock_segments_into(
         width,
         height,
         band,
@@ -1213,7 +2460,9 @@ fn decode_codeblock_segments(
         segments,
         &mut scratch,
         &mut stats,
-    )?;
+    )? {
+        scratch.reset(width, height)?;
+    }
     Ok(DecodedCodeBlockCoefficients {
         width,
         height,
@@ -1233,10 +2482,9 @@ fn decode_codeblock_segments_into(
     segments: &[DecodedCodewordSegment<'_>],
     scratch: &mut Tier1Scratch,
     stats: &mut StatsSink<'_>,
-) -> Result<()> {
-    scratch.reset(width, height)?;
+) -> Result<bool> {
     if pass_count == 0 {
-        return Ok(());
+        return Ok(false);
     }
     let segment_passes = segments.iter().try_fold(0u32, |total, segment| {
         total
@@ -1260,7 +2508,7 @@ fn decode_codeblock_segments_into(
     // layer. There is nothing those passes could code, so decoding stops at
     // the last bit-plane, as OpenJPEG's does, instead of rejecting the image.
     if magnitude_bitplanes == 0 {
-        return Ok(());
+        return Ok(false);
     }
     // Coefficients are represented as signed i32 magnitudes throughout this
     // decoder. A 32nd magnitude bit would make `1i32 << bitplane` negative,
@@ -1272,6 +2520,7 @@ fn decode_codeblock_segments_into(
             "code-block magnitude bit-plane count {magnitude_bitplanes} exceeds the i32 decoder limit of 31"
         )));
     }
+    scratch.reset(width, height)?;
     let max_passes = 1u32 + 3u32 * u32::from(magnitude_bitplanes.saturating_sub(1));
 
     let block = CodeBlockPasses {
@@ -1294,7 +2543,7 @@ fn decode_codeblock_segments_into(
         // fifth and later significant bit-planes; MQ contexts are untouched.
         if style.pass_is_raw(pass_index) {
             if !block.decode_raw_segment(segment, &mut pass_index, scratch, stats)? {
-                return Ok(());
+                return Ok(true);
             }
             continue;
         }
@@ -1307,7 +2556,7 @@ fn decode_codeblock_segments_into(
 
         for _ in 0..segment.passes {
             if pass_index == block.pass_limit {
-                return Ok(());
+                return Ok(true);
             }
             let (pass_kind, bitplane) = pass_kind_and_bitplane(pass_index, block.top)?;
             if style.pass_is_raw(pass_index) {
@@ -1323,7 +2572,7 @@ fn decode_codeblock_segments_into(
         }
         contexts = Some(decoder.contexts());
     }
-    Ok(())
+    Ok(true)
 }
 
 /// The parameters every coding pass of one code-block shares.
@@ -1575,12 +2824,29 @@ fn significance_candidates(word: u32) -> u32 {
 /// Sign-coding LUT index (Table D.3 contribution bits) for the sample at
 /// `shift` from its column word and the west and east column words.
 #[inline(always)]
-fn sign_lut_index(word: u32, west: u32, east: u32, shift: u32) -> usize {
+fn sign_lut_index_const<const ROW: usize>(word: u32, west: u32, east: u32) -> usize {
+    let shift = (ROW as u32) * 3;
     let mut lu = (word >> shift) & (T1_SIGMA_N | T1_SIGMA_W | T1_SIGMA_E | T1_SIGMA_S);
     lu |= (west >> (T1_CHI_1_I + shift)) & T1_LUT_SGN_W;
     lu |= (east >> (T1_CHI_1_I - 2 + shift)) & T1_LUT_SGN_E;
     // The sign above sample 0 is the stripe above's; above the others it is
     // the previous sample's.
+    let north = if ROW == 0 {
+        T1_CHI_0_I - 4
+    } else {
+        T1_CHI_1_I - 7 + shift
+    };
+    lu |= (word >> north) & T1_LUT_SGN_N;
+    lu |= (word >> (T1_CHI_2_I - 6 + shift)) & T1_LUT_SGN_S;
+    (lu & 0xff) as usize
+}
+
+/// Sign-coding LUT index for dynamic `shift` (used by short trailing stripes).
+#[inline(always)]
+fn sign_lut_index(word: u32, west: u32, east: u32, shift: u32) -> usize {
+    let mut lu = (word >> shift) & (T1_SIGMA_N | T1_SIGMA_W | T1_SIGMA_E | T1_SIGMA_S);
+    lu |= (west >> (T1_CHI_1_I + shift)) & T1_LUT_SGN_W;
+    lu |= (east >> (T1_CHI_1_I - 2 + shift)) & T1_LUT_SGN_E;
     let north = if shift == 0 {
         T1_CHI_0_I - 4
     } else {
@@ -1591,10 +2857,33 @@ fn sign_lut_index(word: u32, west: u32, east: u32, shift: u32) -> usize {
     (lu & 0xff) as usize
 }
 
-/// Record that the sample at `shift` of column `x` became significant with
-/// sign `sign` (1 = negative): its own word (kept in `word`) and the
-/// neighbouring columns' words learn about it. In vertically causal mode the
-/// stripe above never learns about row 0 (Annex D.7).
+/// Record that the sample at `ROW` of column `x` became significant with
+/// sign `sign` (1 = negative). In vertically causal mode the stripe above
+/// never learns about row 0 (Annex D.7).
+#[inline(always)]
+fn mark_significant_const<const VC: bool, const ROW: usize>(
+    s: &mut Stripe<'_>,
+    x: usize,
+    word: &mut u32,
+    sign: u32,
+) {
+    let shift = (ROW as u32) * 3;
+    s.mid[x] |= T1_SIGMA_E << shift;
+    *word |= ((sign << T1_CHI_1_I) | T1_SIGMA_THIS) << shift;
+    s.mid[x + 2] |= T1_SIGMA_W << shift;
+    if ROW == 0 && !VC {
+        s.north[x + 1] |= (sign << T1_CHI_5_I) | T1_SIGMA_16;
+        s.north[x] |= T1_SIGMA_17;
+        s.north[x + 2] |= T1_SIGMA_15;
+    }
+    if ROW == 3 {
+        s.south[x + 1] |= (sign << T1_CHI_0_I) | T1_SIGMA_N;
+        s.south[x] |= T1_SIGMA_NE;
+        s.south[x + 2] |= T1_SIGMA_NW;
+    }
+}
+
+/// Record significance for dynamic `shift` (used by short trailing stripes and raw pass).
 #[inline(always)]
 fn mark_significant(
     s: &mut Stripe<'_>,
@@ -1619,11 +2908,30 @@ fn mark_significant(
     }
 }
 
+#[inline(always)]
+fn decode_new_significant_const<const VC: bool, const ROW: usize>(
+    mq: &mut MqLocal<'_>,
+    s: &mut Stripe<'_>,
+    x: usize,
+    word: &mut u32,
+    one_plus_half: i32,
+) {
+    let lu = sign_lut_index_const::<ROW>(*word, s.mid[x], s.mid[x + 2]);
+    let entry = LUT_SC_CTX_SPB[lu];
+    let sign = u32::from(mq.decode_with_ctx(entry >> 1) ^ (entry & 1));
+    s.columns[x][ROW] = if sign != 0 {
+        -one_plus_half
+    } else {
+        one_plus_half
+    };
+    mark_significant_const::<VC, ROW>(s, x, word, sign);
+}
+
 /// Decode the sign of a sample that just became significant and store its
-/// midpoint value.
+/// midpoint value (dynamic `shift` for short trailing stripes).
 #[inline(always)]
 fn decode_new_significant(
-    decoder: &mut MqDecoder<'_>,
+    mq: &mut MqLocal<'_>,
     s: &mut Stripe<'_>,
     x: usize,
     word: &mut u32,
@@ -1632,7 +2940,8 @@ fn decode_new_significant(
     vertical_causal: bool,
 ) {
     let lu = sign_lut_index(*word, s.mid[x], s.mid[x + 2], shift);
-    let sign = u32::from(decoder.decode_with_ctx(LUT_CTXNO_SC[lu]) ^ LUT_SPB[lu]);
+    let entry = LUT_SC_CTX_SPB[lu];
+    let sign = u32::from(mq.decode_with_ctx(entry >> 1) ^ (entry & 1));
     *s.sample(x, shift) = if sign != 0 {
         -one_plus_half
     } else {
@@ -1641,12 +2950,101 @@ fn decode_new_significant(
     mark_significant(s, x, word, shift, sign, vertical_causal);
 }
 
+#[inline(always)]
+fn sigpass_row<const VC: bool, const ROW: usize>(
+    mq: &mut MqLocal<'_>,
+    lut: &[u8; 512],
+    s: &mut Stripe<'_>,
+    x: usize,
+    word: &mut u32,
+    one_plus_half: i32,
+) {
+    let shift = (ROW as u32) * 3;
+    let sig_or_pi = (T1_SIGMA_THIS | T1_PI_0) << shift;
+    let neigh = T1_SIGMA_NEIGHBOURS << shift;
+    if (*word & sig_or_pi) == 0 && (*word & neigh) != 0 {
+        let ctx = lut[((*word >> shift) & T1_SIGMA_NEIGHBOURS) as usize];
+        *word |= T1_PI_0 << shift;
+        if mq.decode_with_ctx(ctx) != 0 {
+            decode_new_significant_const::<VC, ROW>(mq, s, x, word, one_plus_half);
+        }
+    }
+}
+
+fn sigpass_full_stripe<const VC: bool>(
+    mq: &mut MqLocal<'_>,
+    lut: &[u8; 512],
+    s: &mut Stripe<'_>,
+    width: usize,
+    one_plus_half: i32,
+) {
+    for x in 0..width {
+        let mut word = s.mid[x + 1];
+        if significance_candidates(word) == 0 {
+            continue;
+        }
+        sigpass_row::<VC, 0>(mq, lut, s, x, &mut word, one_plus_half);
+        sigpass_row::<VC, 1>(mq, lut, s, x, &mut word, one_plus_half);
+        sigpass_row::<VC, 2>(mq, lut, s, x, &mut word, one_plus_half);
+        sigpass_row::<VC, 3>(mq, lut, s, x, &mut word, one_plus_half);
+        s.mid[x + 1] = word;
+    }
+}
+
+fn sigpass_short_stripe(
+    mq: &mut MqLocal<'_>,
+    lut: &[u8; 512],
+    s: &mut Stripe<'_>,
+    width: usize,
+    one_plus_half: i32,
+    vertical_causal: bool,
+) {
+    for x in 0..width {
+        let mut word = s.mid[x + 1];
+        let mut pending = significance_candidates(word) & s.rows;
+        if pending == 0 {
+            continue;
+        }
+        loop {
+            let shift = pending.trailing_zeros();
+            let ctx = lut[((word >> shift) & T1_SIGMA_NEIGHBOURS) as usize];
+            word |= T1_PI_0 << shift;
+            if mq.decode_with_ctx(ctx) != 0 {
+                decode_new_significant(mq, s, x, &mut word, shift, one_plus_half, vertical_causal);
+                pending = significance_candidates(word) & s.rows;
+            }
+            pending &= !1 << shift;
+            if pending == 0 {
+                break;
+            }
+        }
+        s.mid[x + 1] = word;
+    }
+}
+
+fn sigpass_decode_vc<const VC: bool>(
+    mq: &mut MqLocal<'_>,
+    lut: &[u8; 512],
+    bitplane: u8,
+    flags: &mut StripeFlags,
+    data: &mut [i32],
+    width: usize,
+    height: usize,
+) {
+    let one = 1i32 << bitplane;
+    let one_plus_half = one | (one >> 1);
+    let full_stripes = height / 4;
+    for stripe in 0..full_stripes {
+        let mut s = Stripe::new(flags, data, stripe, width, height);
+        sigpass_full_stripe::<VC>(mq, lut, &mut s, width, one_plus_half);
+    }
+    if !height.is_multiple_of(4) {
+        let mut s = Stripe::new(flags, data, full_stripes, width, height);
+        sigpass_short_stripe(mq, lut, &mut s, width, one_plus_half, VC);
+    }
+}
+
 /// Significance propagation pass (D.3.1) over the whole block.
-#[allow(clippy::too_many_arguments)]
-#[allow(
-    clippy::excessive_nesting,
-    reason = "Tier-1 significance propagation pass (ITU-T T.800 D.3.1): stripe, column and pending-sample loops are the standard's scan order, and the per-sample body is the decoder's measured hot loop, kept inline as the optimiser sees it"
-)]
 fn sigpass_decode(
     decoder: &mut MqDecoder<'_>,
     band: BandOrientation,
@@ -1657,43 +3055,14 @@ fn sigpass_decode(
     height: usize,
     vertical_causal: bool,
 ) {
-    let one = 1i32 << bitplane;
-    let one_plus_half = one | (one >> 1);
     let lut = &LUT_CTXNO_ZC[orientation_index(band)];
-    for stripe in 0..height.div_ceil(4) {
-        let mut s = Stripe::new(flags, data, stripe, width, height);
-        for x in 0..width {
-            let mut word = s.mid[x + 1];
-            let mut pending = significance_candidates(word) & s.rows;
-            if pending == 0 {
-                continue;
-            }
-            loop {
-                let shift = pending.trailing_zeros();
-                let ctx = lut[((word >> shift) & T1_SIGMA_NEIGHBOURS) as usize];
-                word |= T1_PI_0 << shift;
-                if decoder.decode_with_ctx(ctx) != 0 {
-                    decode_new_significant(
-                        decoder,
-                        &mut s,
-                        x,
-                        &mut word,
-                        shift,
-                        one_plus_half,
-                        vertical_causal,
-                    );
-                    // The sample below just gained a neighbour.
-                    pending = significance_candidates(word) & s.rows;
-                }
-                // Only samples after this one in the scan remain.
-                pending &= !1 << shift;
-                if pending == 0 {
-                    break;
-                }
-            }
-            s.mid[x + 1] = word;
-        }
+    let mut mq = decoder.to_local();
+    if vertical_causal {
+        sigpass_decode_vc::<true>(&mut mq, lut, bitplane, flags, data, width, height);
+    } else {
+        sigpass_decode_vc::<false>(&mut mq, lut, bitplane, flags, data, width, height);
     }
+    decoder.commit_local(mq);
 }
 
 /// Raw significance pass (D.6): the same traversal and membership test as
@@ -1775,11 +3144,23 @@ fn magnitude_context(word: u32, shift: u32) -> u8 {
     T1_CTXNO_MAG + (2 * u8::from(refined_before)).max(u8::from(has_neighbour))
 }
 
+#[inline(always)]
+fn refpass_row<const ROW: usize>(
+    mq: &mut MqLocal<'_>,
+    s: &mut Stripe<'_>,
+    x: usize,
+    word: u32,
+    refined: u32,
+    one: i32,
+) {
+    let shift = (ROW as u32) * 3;
+    if (refined & (1 << shift)) != 0 {
+        let bit = mq.decode_with_ctx(magnitude_context(word, shift));
+        refine_sample(&mut s.columns[x][ROW], bit, one);
+    }
+}
+
 /// Magnitude refinement pass (D.3.3) over the whole block.
-#[allow(
-    clippy::excessive_nesting,
-    reason = "Tier-1 magnitude refinement pass (ITU-T T.800 D.3.3): stripe, column and per-sample scan of the standard, the decoder's measured hot loop"
-)]
 fn refpass_decode(
     decoder: &mut MqDecoder<'_>,
     bitplane: u8,
@@ -1789,6 +3170,7 @@ fn refpass_decode(
     height: usize,
 ) {
     let one = 1i32 << bitplane;
+    let mut mq = decoder.to_local();
     for stripe in 0..height.div_ceil(4) {
         let mut s = Stripe::new(flags, data, stripe, width, height);
         for x in 0..width {
@@ -1797,19 +3179,14 @@ fn refpass_decode(
             if refined == 0 {
                 continue;
             }
-            let mut pending = refined;
-            loop {
-                let shift = pending.trailing_zeros();
-                let bit = decoder.decode_with_ctx(magnitude_context(word, shift));
-                refine_sample(s.sample(x, shift), bit, one);
-                pending &= pending - 1;
-                if pending == 0 {
-                    break;
-                }
-            }
+            refpass_row::<0>(&mut mq, &mut s, x, word, refined, one);
+            refpass_row::<1>(&mut mq, &mut s, x, word, refined, one);
+            refpass_row::<2>(&mut mq, &mut s, x, word, refined, one);
+            refpass_row::<3>(&mut mq, &mut s, x, word, refined, one);
             s.mid[x + 1] = word | (refined * T1_MU_0);
         }
     }
+    decoder.commit_local(mq);
 }
 
 /// Raw magnitude refinement pass (D.6): [`refpass_decode`] with the
@@ -1839,13 +3216,132 @@ fn refpass_decode_raw(
     }
 }
 
+#[inline(always)]
+fn cleanup_row<const VC: bool, const ROW: usize>(
+    mq: &mut MqLocal<'_>,
+    lut: &[u8; 512],
+    s: &mut Stripe<'_>,
+    x: usize,
+    word: &mut u32,
+    one_plus_half: i32,
+) {
+    let shift = (ROW as u32) * 3;
+    if (*word & ((T1_SIGMA_THIS | T1_PI_0) << shift)) == 0 {
+        let ctx = lut[((*word >> shift) & T1_SIGMA_NEIGHBOURS) as usize];
+        if mq.decode_with_ctx(ctx) != 0 {
+            decode_new_significant_const::<VC, ROW>(mq, s, x, word, one_plus_half);
+        }
+    }
+}
+
+#[inline(always)]
+fn cleanup_run_length<const VC: bool>(
+    mq: &mut MqLocal<'_>,
+    lut: &[u8; 512],
+    s: &mut Stripe<'_>,
+    x: usize,
+    word: &mut u32,
+    one_plus_half: i32,
+) -> bool {
+    if mq.decode_with_ctx(T1_CTXNO_AGG) == 0 {
+        return false;
+    }
+    let hi = u32::from(mq.decode_with_ctx(T1_CTXNO_UNI));
+    let lo = u32::from(mq.decode_with_ctx(T1_CTXNO_UNI));
+    match (hi << 1) | lo {
+        0 => {
+            decode_new_significant_const::<VC, 0>(mq, s, x, word, one_plus_half);
+            cleanup_row::<VC, 1>(mq, lut, s, x, word, one_plus_half);
+            cleanup_row::<VC, 2>(mq, lut, s, x, word, one_plus_half);
+            cleanup_row::<VC, 3>(mq, lut, s, x, word, one_plus_half);
+        }
+        1 => {
+            decode_new_significant_const::<VC, 1>(mq, s, x, word, one_plus_half);
+            cleanup_row::<VC, 2>(mq, lut, s, x, word, one_plus_half);
+            cleanup_row::<VC, 3>(mq, lut, s, x, word, one_plus_half);
+        }
+        2 => {
+            decode_new_significant_const::<VC, 2>(mq, s, x, word, one_plus_half);
+            cleanup_row::<VC, 3>(mq, lut, s, x, word, one_plus_half);
+        }
+        _ => {
+            decode_new_significant_const::<VC, 3>(mq, s, x, word, one_plus_half);
+        }
+    }
+    true
+}
+
+fn cleanup_full_stripe<const VC: bool>(
+    mq: &mut MqLocal<'_>,
+    lut: &[u8; 512],
+    s: &mut Stripe<'_>,
+    width: usize,
+    one_plus_half: i32,
+) {
+    for x in 0..width {
+        let mut word = s.mid[x + 1];
+        if word == 0 {
+            if !cleanup_run_length::<VC>(mq, lut, s, x, &mut word, one_plus_half) {
+                continue;
+            }
+        } else {
+            cleanup_row::<VC, 0>(mq, lut, s, x, &mut word, one_plus_half);
+            cleanup_row::<VC, 1>(mq, lut, s, x, &mut word, one_plus_half);
+            cleanup_row::<VC, 2>(mq, lut, s, x, &mut word, one_plus_half);
+            cleanup_row::<VC, 3>(mq, lut, s, x, &mut word, one_plus_half);
+        }
+        s.mid[x + 1] = word & !T1_PI_ALL;
+    }
+}
+
+fn cleanup_short_stripe(
+    mq: &mut MqLocal<'_>,
+    lut: &[u8; 512],
+    s: &mut Stripe<'_>,
+    width: usize,
+    one_plus_half: i32,
+    vertical_causal: bool,
+) {
+    for x in 0..width {
+        let mut word = s.mid[x + 1];
+        let mut pending = !(word >> 4) & !(word >> 21) & s.rows;
+        while pending != 0 {
+            let shift = pending.trailing_zeros();
+            let ctx = lut[((word >> shift) & T1_SIGMA_NEIGHBOURS) as usize];
+            if mq.decode_with_ctx(ctx) != 0 {
+                decode_new_significant(mq, s, x, &mut word, shift, one_plus_half, vertical_causal);
+            }
+            pending &= pending - 1;
+        }
+        s.mid[x + 1] = word & !T1_PI_ALL;
+    }
+}
+
+fn cleanup_decode_vc<const VC: bool>(
+    mq: &mut MqLocal<'_>,
+    lut: &[u8; 512],
+    bitplane: u8,
+    flags: &mut StripeFlags,
+    data: &mut [i32],
+    width: usize,
+    height: usize,
+) {
+    let one = 1i32 << bitplane;
+    let one_plus_half = one | (one >> 1);
+    let full_stripes = height / 4;
+    for stripe in 0..full_stripes {
+        let mut s = Stripe::new(flags, data, stripe, width, height);
+        cleanup_full_stripe::<VC>(mq, lut, &mut s, width, one_plus_half);
+    }
+    if !height.is_multiple_of(4) {
+        let mut s = Stripe::new(flags, data, full_stripes, width, height);
+        cleanup_short_stripe(mq, lut, &mut s, width, one_plus_half, VC);
+    }
+}
+
 /// Cleanup pass (D.3.4) over the whole block, with run-length coding of
 /// columns whose word is zero in a full stripe.
 #[allow(clippy::too_many_arguments)]
-#[allow(
-    clippy::excessive_nesting,
-    reason = "Tier-1 cleanup pass (ITU-T T.800 D.3.4): the run-length branch and the per-sample loop sit inside the stripe and column scan the standard prescribes, the decoder's measured hot loop"
-)]
 fn cleanup_decode(
     decoder: &mut MqDecoder<'_>,
     band: BandOrientation,
@@ -1856,58 +3352,14 @@ fn cleanup_decode(
     height: usize,
     vertical_causal: bool,
 ) {
-    let one = 1i32 << bitplane;
-    let one_plus_half = one | (one >> 1);
     let lut = &LUT_CTXNO_ZC[orientation_index(band)];
-    for stripe in 0..height.div_ceil(4) {
-        let mut s = Stripe::new(flags, data, stripe, width, height);
-        for x in 0..width {
-            let mut word = s.mid[x + 1];
-            let mut pending;
-            if word == 0 && s.rows == COLUMN_SAMPLES {
-                // Run-length mode: one symbol says the whole column stays
-                // insignificant; otherwise two more name the first sample
-                // that does not, and only its sign is left to read.
-                if decoder.decode_with_ctx(T1_CTXNO_AGG) == 0 {
-                    continue;
-                }
-                let hi = u32::from(decoder.decode_with_ctx(T1_CTXNO_UNI));
-                let lo = u32::from(decoder.decode_with_ctx(T1_CTXNO_UNI));
-                let shift = 3 * ((hi << 1) | lo);
-                decode_new_significant(
-                    decoder,
-                    &mut s,
-                    x,
-                    &mut word,
-                    shift,
-                    one_plus_half,
-                    vertical_causal,
-                );
-                pending = COLUMN_SAMPLES & (!1 << shift);
-            } else {
-                // Everything neither significant nor coded in this
-                // bit-plane's significance pass.
-                pending = !(word >> 4) & !(word >> 21) & s.rows;
-            }
-            while pending != 0 {
-                let shift = pending.trailing_zeros();
-                let ctx = lut[((word >> shift) & T1_SIGMA_NEIGHBOURS) as usize];
-                if decoder.decode_with_ctx(ctx) != 0 {
-                    decode_new_significant(
-                        decoder,
-                        &mut s,
-                        x,
-                        &mut word,
-                        shift,
-                        one_plus_half,
-                        vertical_causal,
-                    );
-                }
-                pending &= pending - 1;
-            }
-            s.mid[x + 1] = word & !T1_PI_ALL;
-        }
+    let mut mq = decoder.to_local();
+    if vertical_causal {
+        cleanup_decode_vc::<true>(&mut mq, lut, bitplane, flags, data, width, height);
+    } else {
+        cleanup_decode_vc::<false>(&mut mq, lut, bitplane, flags, data, width, height);
     }
+    decoder.commit_local(mq);
 }
 
 pub(super) fn invalid(message: impl Into<String>) -> Jp2LamError {

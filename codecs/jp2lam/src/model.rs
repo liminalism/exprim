@@ -140,24 +140,7 @@ pub(crate) fn validate_restricted_icc(
             ))
         })?;
         let data = tag.data(bytes);
-        let ok = match data.get(0..4) {
-            Some(b"curv") => data
-                .get(8..12)
-                .map(|count| u32::from_be_bytes(count.try_into().expect("four bytes")))
-                .is_some_and(|count| {
-                    (count as usize)
-                        .checked_mul(2)
-                        .and_then(|len| len.checked_add(12))
-                        .is_some_and(|len| len <= data.len())
-                }),
-            Some(b"para") => data
-                .get(8..10)
-                .map(|kind| u16::from_be_bytes(kind.try_into().expect("two bytes")))
-                .and_then(|kind| [4usize, 12, 16, 20, 28].get(usize::from(kind)).copied())
-                .is_some_and(|params| 12 + params <= data.len()),
-            _ => false,
-        };
-        if !ok {
+        if !is_valid_trc_tag(data) {
             return Err(invalid_input(format!(
                 "ICC '{}' tag is not a well-formed 'curv' or 'para' curve",
                 String::from_utf8_lossy(*signature)
@@ -182,28 +165,54 @@ pub(crate) fn validate_restricted_icc(
     Ok(())
 }
 
-struct IccTag {
-    signature: [u8; 4],
-    offset: usize,
-    size: usize,
+fn is_valid_trc_tag(data: &[u8]) -> bool {
+    match data.get(0..4) {
+        Some(b"curv") => {
+            let Some(count_bytes) = data.get(8..12) else {
+                return false;
+            };
+            let Ok(count_arr) = <[u8; 4]>::try_from(count_bytes) else {
+                return false;
+            };
+            let count = u32::from_be_bytes(count_arr) as usize;
+            count
+                .checked_mul(2)
+                .and_then(|len| len.checked_add(12))
+                .is_some_and(|len| len <= data.len())
+        }
+        Some(b"para") => {
+            let Some(kind_bytes) = data.get(8..10) else {
+                return false;
+            };
+            let Ok(kind_arr) = <[u8; 2]>::try_from(kind_bytes) else {
+                return false;
+            };
+            let kind = u16::from_be_bytes(kind_arr);
+            [4usize, 12, 16, 20, 28]
+                .get(usize::from(kind))
+                .copied()
+                .is_some_and(|params| 12 + params <= data.len())
+        }
+        _ => false,
+    }
+}
+
+pub(crate) struct IccTag {
+    pub(crate) signature: [u8; 4],
+    pub(crate) offset: usize,
+    pub(crate) size: usize,
 }
 
 impl IccTag {
-    fn data<'a>(&self, profile: &'a [u8]) -> &'a [u8] {
+    pub(crate) fn data<'a>(&self, profile: &'a [u8]) -> &'a [u8] {
         &profile[self.offset..self.offset + self.size]
     }
 }
 
 /// The ICC tag table (ICC.1 7.3): a count at byte 128, then 12-byte
 /// signature/offset/size entries, every one inside the profile.
-fn icc_tag_table(bytes: &[u8]) -> crate::error::Result<Vec<IccTag>> {
-    let read_u32 = |at: usize| {
-        bytes
-            .get(at..at + 4)
-            .map(|word| u32::from_be_bytes(word.try_into().expect("four bytes")) as usize)
-            .ok_or_else(|| invalid_input("ICC tag table is truncated"))
-    };
-    let count = read_u32(128)?;
+pub(crate) fn icc_tag_table(bytes: &[u8]) -> crate::error::Result<Vec<IccTag>> {
+    let count = read_icc_u32(bytes, 128)?;
     let table_end = count
         .checked_mul(12)
         .and_then(|len| len.checked_add(132))
@@ -212,18 +221,32 @@ fn icc_tag_table(bytes: &[u8]) -> crate::error::Result<Vec<IccTag>> {
     (132..table_end)
         .step_by(12)
         .map(|entry| {
-            let offset = read_u32(entry + 4)?;
-            let size = read_u32(entry + 8)?;
+            let sig_slice = bytes
+                .get(entry..entry + 4)
+                .ok_or_else(|| invalid_input("ICC tag table is truncated"))?;
+            let signature = <[u8; 4]>::try_from(sig_slice)
+                .map_err(|_| invalid_input("ICC tag table is truncated"))?;
+            let offset = read_icc_u32(bytes, entry + 4)?;
+            let size = read_icc_u32(bytes, entry + 8)?;
             if offset.checked_add(size).is_none_or(|end| end > bytes.len()) {
                 return Err(invalid_input("ICC tag data lies outside the profile"));
             }
             Ok(IccTag {
-                signature: bytes[entry..entry + 4].try_into().expect("four bytes"),
+                signature,
                 offset,
                 size,
             })
         })
         .collect()
+}
+
+fn read_icc_u32(bytes: &[u8], at: usize) -> crate::error::Result<usize> {
+    let slice = bytes
+        .get(at..at + 4)
+        .ok_or_else(|| invalid_input("ICC tag table is truncated"))?;
+    let arr = <[u8; 4]>::try_from(slice)
+        .map_err(|_| invalid_input("ICC tag table is truncated"))?;
+    Ok(u32::from_be_bytes(arr) as usize)
 }
 
 /// The ICC header fields a JP2 reader relies on: size, `acsp` signature, an
@@ -240,7 +263,9 @@ pub(crate) fn validate_icc_header(
             bytes.len()
         )));
     }
-    let declared_len = u32::from_be_bytes(bytes[0..4].try_into().expect("four-byte ICC length"));
+    let len_arr = <[u8; 4]>::try_from(&bytes[0..4])
+        .map_err(|_| invalid_input("ICC profile header is too short"))?;
+    let declared_len = u32::from_be_bytes(len_arr);
     if declared_len as usize != bytes.len() {
         return Err(invalid_input(
             "ICC header size does not match profile bytes",
@@ -266,13 +291,546 @@ pub(crate) fn validate_icc_header(
     Ok(())
 }
 
+/// Maximum number of codestream components supported by Part 1/2 SIZ (1..=16384).
+pub(crate) const MAX_CODESTREAM_COMPONENTS: u16 = 16384;
+
+/// Selects how extended color encodings (CMYK/LUT/Lab-PCS ICC, CIELab, DeviceN)
+/// are packaged into the JP2/JPX container.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ContainerConformance {
+    /// Strict ISO/IEC 15444-1/2 conformance: Part-1 features (`Gray`, `Srgb`,
+    /// `Sycc`, enumerated `Cmyk`, restricted matrix-shaper ICC) use `"jp2 "`,
+    /// while Part-2 features (unrestricted CMYK/LUT/`Lab`-PCS ICC `METH=3`,
+    /// `CieLab` `EnumCS=14`, `DeviceN`) use `"jpx "` + `rreq`.
+    #[default]
+    Standard,
+    /// Legacy OpenJPEG-compatible mode: emit `"jp2 "` + `colr METH=2` even for
+    /// CMYK or LUT ICC profiles.
+    LegacyJp2Icc,
+}
+
+/// Extended color space model supporting `CIELab` and `DeviceN` spot plates
+/// alongside the legacy [`ColorSpace`] variants.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExtendedColorSpace {
+    Gray,
+    Rgb,
+    Srgb,
+    Cmyk,
+    Yuv,
+    YCbCr,
+    CieLab,
+    DeviceN(u16),
+}
+
+impl From<ColorSpace> for ExtendedColorSpace {
+    fn from(cs: ColorSpace) -> Self {
+        match cs {
+            ColorSpace::Gray => Self::Gray,
+            ColorSpace::Rgb => Self::Rgb,
+            ColorSpace::Srgb => Self::Srgb,
+            ColorSpace::Cmyk => Self::Cmyk,
+            ColorSpace::Yuv => Self::Yuv,
+            ColorSpace::YCbCr => Self::YCbCr,
+        }
+    }
+}
+
+impl ExtendedColorSpace {
+    pub fn try_to_legacy(self) -> Option<ColorSpace> {
+        match self {
+            Self::Gray => Some(ColorSpace::Gray),
+            Self::Rgb => Some(ColorSpace::Rgb),
+            Self::Srgb => Some(ColorSpace::Srgb),
+            Self::Cmyk => Some(ColorSpace::Cmyk),
+            Self::Yuv => Some(ColorSpace::Yuv),
+            Self::YCbCr => Some(ColorSpace::YCbCr),
+            Self::CieLab | Self::DeviceN(_) => None,
+        }
+    }
+
+    pub fn component_count(self) -> usize {
+        match self {
+            Self::Gray => 1,
+            Self::Rgb | Self::Srgb | Self::Yuv | Self::YCbCr | Self::CieLab => 3,
+            Self::Cmyk => 4,
+            Self::DeviceN(n) => usize::from(n),
+        }
+    }
+
+    pub fn encoding_domain(self) -> Self {
+        match self {
+            Self::Rgb | Self::Srgb => Self::Srgb,
+            Self::Yuv | Self::YCbCr => Self::YCbCr,
+            other => other,
+        }
+    }
+
+    pub fn is_mct_rgb_domain(self) -> bool {
+        matches!(self, Self::Rgb | Self::Srgb)
+    }
+}
+
+/// Extended ICC profile data color space model (including CMYK, Lab, and `nCLR`).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExtendedIccComponentModel {
+    Gray,
+    Rgb,
+    Cmyk,
+    Lab,
+    MultiChannel(u16),
+}
+
+impl From<IccComponentModel> for ExtendedIccComponentModel {
+    fn from(model: IccComponentModel) -> Self {
+        match model {
+            IccComponentModel::Gray => Self::Gray,
+            IccComponentModel::Rgb => Self::Rgb,
+        }
+    }
+}
+
+impl ExtendedIccComponentModel {
+    pub fn channel_count(self) -> usize {
+        match self {
+            Self::Gray => 1,
+            Self::Rgb | Self::Lab => 3,
+            Self::Cmyk => 4,
+            Self::MultiChannel(n) => usize::from(n),
+        }
+    }
+
+    pub(crate) fn matches_data_space(self, sig: &[u8]) -> bool {
+        match self {
+            Self::Gray => sig == b"GRAY",
+            Self::Rgb => sig == b"RGB ",
+            Self::Cmyk => sig == b"CMYK",
+            Self::Lab => sig == b"Lab ",
+            Self::MultiChannel(n) => match_nclr_signature(sig, n),
+        }
+    }
+}
+
+fn match_nclr_signature(sig: &[u8], channels: u16) -> bool {
+    if sig.len() != 4 {
+        return false;
+    }
+    if channels == 1 && sig == b"GRAY" {
+        return true;
+    }
+    if channels == 3 && (sig == b"RGB " || sig == b"Lab ") {
+        return true;
+    }
+    if channels == 4 && sig == b"CMYK" {
+        return true;
+    }
+    if (2..=15).contains(&channels) && &sig[1..4] == b"CLR" {
+        let hex = match sig[0] {
+            b'2'..=b'9' => u16::from(sig[0] - b'0'),
+            b'A'..=b'F' => u16::from(sig[0] - b'A' + 10),
+            _ => return false,
+        };
+        return hex == channels;
+    }
+    false
+}
+
+/// Role of a codestream channel as signaled in the JP2 `cdef` box.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChannelRole {
+    /// Color channel associated with 1-based color channel index `u16` (or `0` for whole-image).
+    Color(u16),
+    /// Straight (unassociated) opacity channel (`Typ = 1`).
+    UnassociatedAlpha,
+    /// Premultiplied opacity channel (`Typ = 2`).
+    PremultipliedAlpha,
+    /// Unspecified / spot / auxiliary channel (`Typ = 65535`).
+    UnspecifiedAuxiliary,
+}
+
+/// Extended JP2/JPX container color specification.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExtendedColorEncoding {
+    Gray,
+    Srgb,
+    Sycc,
+    Cmyk,
+    CieLab {
+        default_d50: bool,
+    },
+    DeviceN {
+        channels: u16,
+    },
+    IccProfile {
+        bytes: Vec<u8>,
+        component_model: ExtendedIccComponentModel,
+        conformance: ContainerConformance,
+    },
+}
+
+impl ExtendedColorEncoding {
+    pub fn from_color_encoding(encoding: &ColorEncoding) -> Self {
+        match encoding {
+            ColorEncoding::Gray => Self::Gray,
+            ColorEncoding::Srgb => Self::Srgb,
+            ColorEncoding::Cmyk => Self::Cmyk,
+            ColorEncoding::IccProfile {
+                bytes,
+                component_model,
+            } => Self::IccProfile {
+                bytes: bytes.clone(),
+                component_model: (*component_model).into(),
+                conformance: ContainerConformance::Standard,
+            },
+        }
+    }
+
+    pub fn restricted_icc(
+        bytes: Vec<u8>,
+        component_model: IccComponentModel,
+    ) -> crate::error::Result<Self> {
+        validate_restricted_icc(&bytes, component_model)?;
+        Ok(Self::IccProfile {
+            bytes,
+            component_model: component_model.into(),
+            conformance: ContainerConformance::Standard,
+        })
+    }
+
+    pub fn any_icc(
+        bytes: Vec<u8>,
+        component_model: ExtendedIccComponentModel,
+    ) -> crate::error::Result<Self> {
+        validate_unrestricted_icc(&bytes, component_model)?;
+        Ok(Self::IccProfile {
+            bytes,
+            component_model,
+            conformance: ContainerConformance::Standard,
+        })
+    }
+
+    pub fn legacy_jp2_icc(
+        bytes: Vec<u8>,
+        component_model: ExtendedIccComponentModel,
+    ) -> crate::error::Result<Self> {
+        validate_unrestricted_icc(&bytes, component_model)?;
+        Ok(Self::IccProfile {
+            bytes,
+            component_model,
+            conformance: ContainerConformance::LegacyJp2Icc,
+        })
+    }
+
+    pub(crate) fn to_legacy_fallback(&self) -> ColorEncoding {
+        match self {
+            Self::Gray => ColorEncoding::Gray,
+            Self::Srgb | Self::Sycc | Self::CieLab { .. } | Self::DeviceN { .. } => {
+                ColorEncoding::Srgb
+            }
+            Self::Cmyk => ColorEncoding::Cmyk,
+            Self::IccProfile {
+                bytes,
+                component_model,
+                ..
+            } => match component_model {
+                ExtendedIccComponentModel::Gray => ColorEncoding::IccProfile {
+                    bytes: bytes.clone(),
+                    component_model: IccComponentModel::Gray,
+                },
+                ExtendedIccComponentModel::Rgb => ColorEncoding::IccProfile {
+                    bytes: bytes.clone(),
+                    component_model: IccComponentModel::Rgb,
+                },
+                ExtendedIccComponentModel::Cmyk => ColorEncoding::Cmyk,
+                ExtendedIccComponentModel::Lab | ExtendedIccComponentModel::MultiChannel(_) => {
+                    ColorEncoding::Srgb
+                }
+            },
+        }
+    }
+
+    pub(crate) fn colour_channel_count(&self) -> usize {
+        match self {
+            Self::Gray => 1,
+            Self::Srgb | Self::Sycc | Self::CieLab { .. } => 3,
+            Self::Cmyk => 4,
+            Self::DeviceN { channels } => usize::from(*channels),
+            Self::IccProfile {
+                component_model, ..
+            } => component_model.channel_count(),
+        }
+    }
+
+    pub(crate) fn validate_for_extended(
+        &self,
+        colorspace: ExtendedColorSpace,
+        component_count: usize,
+    ) -> crate::error::Result<()> {
+        let valid = match (colorspace, self) {
+            (ExtendedColorSpace::Gray, Self::Gray)
+            | (ExtendedColorSpace::Cmyk, Self::Cmyk)
+            | (ExtendedColorSpace::Srgb | ExtendedColorSpace::Rgb, Self::Srgb)
+            | (ExtendedColorSpace::YCbCr | ExtendedColorSpace::Yuv, Self::Sycc)
+            | (ExtendedColorSpace::CieLab, Self::CieLab { .. }) => true,
+            (ExtendedColorSpace::DeviceN(n), Self::DeviceN { channels }) => n == *channels,
+            (
+                ExtendedColorSpace::Gray,
+                Self::IccProfile {
+                    component_model: ExtendedIccComponentModel::Gray,
+                    ..
+                },
+            )
+            | (
+                ExtendedColorSpace::Srgb | ExtendedColorSpace::Rgb,
+                Self::IccProfile {
+                    component_model: ExtendedIccComponentModel::Rgb,
+                    ..
+                },
+            )
+            | (
+                ExtendedColorSpace::Cmyk,
+                Self::IccProfile {
+                    component_model: ExtendedIccComponentModel::Cmyk,
+                    ..
+                },
+            )
+            | (
+                ExtendedColorSpace::CieLab,
+                Self::IccProfile {
+                    component_model: ExtendedIccComponentModel::Lab,
+                    ..
+                },
+            ) => true,
+            (
+                ExtendedColorSpace::DeviceN(n),
+                Self::IccProfile {
+                    component_model, ..
+                },
+            ) => usize::from(n) == component_model.channel_count() && component_count >= usize::from(n),
+            (
+                cs,
+                Self::IccProfile {
+                    component_model: ExtendedIccComponentModel::MultiChannel(n),
+                    ..
+                },
+            ) => cs.component_count() == usize::from(*n),
+            _ => false,
+        };
+        if !valid {
+            return Err(invalid_input(
+                "extended color encoding is incompatible with the image component model",
+            ));
+        }
+        if let Self::IccProfile {
+            bytes,
+            component_model,
+            ..
+        } = self
+        {
+            validate_unrestricted_icc(bytes, *component_model)?;
+        }
+        Ok(())
+    }
+}
+
+/// Validates an unrestricted v2/v4 ICC profile (ISO 15444-2 `colr METH=3` /
+/// ICC.1 §7.2-7.3).
+pub(crate) fn validate_unrestricted_icc(
+    bytes: &[u8],
+    model: ExtendedIccComponentModel,
+) -> crate::error::Result<()> {
+    let parsed_model = validate_icc_common(bytes)?;
+    let class = &bytes[12..16];
+    if !matches!(class, b"scnr" | b"mntr" | b"prtr" | b"spac" | b"abst") {
+        return Err(invalid_input(format!(
+            "ICC profile class '{}' is not supported (expected scnr/mntr/prtr/spac/abst)",
+            String::from_utf8_lossy(class)
+        )));
+    }
+    if !model.matches_data_space(&bytes[16..20]) {
+        return Err(invalid_input(format!(
+            "ICC data color space '{}' does not match declared component model ({:?}, parsed {:?})",
+            String::from_utf8_lossy(&bytes[16..20]),
+            model,
+            parsed_model
+        )));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_any_icc_for_decode(bytes: &[u8]) -> Option<ExtendedIccComponentModel> {
+    let model = validate_icc_common(bytes).ok()?;
+    Some(model)
+}
+
+fn validate_icc_common(bytes: &[u8]) -> crate::error::Result<ExtendedIccComponentModel> {
+    if !(128..=MAX_ICC_PROFILE_BYTES).contains(&bytes.len()) {
+        return Err(invalid_input(format!(
+            "ICC profile length {} is outside 128..={MAX_ICC_PROFILE_BYTES}",
+            bytes.len()
+        )));
+    }
+    let len_arr = <[u8; 4]>::try_from(&bytes[0..4])
+        .map_err(|_| invalid_input("ICC profile header is too short"))?;
+    let declared_len = u32::from_be_bytes(len_arr);
+    if declared_len as usize != bytes.len() {
+        return Err(invalid_input(
+            "ICC header size does not match profile bytes",
+        ));
+    }
+    if &bytes[36..40] != b"acsp" {
+        return Err(invalid_input("ICC profile signature is not 'acsp'"));
+    }
+    let pcs = &bytes[20..24];
+    if pcs != b"XYZ " && pcs != b"Lab " {
+        return Err(invalid_input(format!(
+            "ICC profile PCS must be 'XYZ ' or 'Lab ', got '{}'",
+            String::from_utf8_lossy(pcs)
+        )));
+    }
+    let _ = icc_tag_table(bytes)?;
+    parse_icc_data_space(&bytes[16..20]).ok_or_else(|| {
+        invalid_input(format!(
+            "unsupported ICC data color space '{}'",
+            String::from_utf8_lossy(&bytes[16..20])
+        ))
+    })
+}
+
+pub(crate) fn parse_icc_data_space(sig: &[u8]) -> Option<ExtendedIccComponentModel> {
+    match sig {
+        b"GRAY" => Some(ExtendedIccComponentModel::Gray),
+        b"RGB " => Some(ExtendedIccComponentModel::Rgb),
+        b"CMYK" => Some(ExtendedIccComponentModel::Cmyk),
+        b"Lab " => Some(ExtendedIccComponentModel::Lab),
+        [digit, b'C', b'L', b'R'] => {
+            let channels = match *digit {
+                b'2'..=b'9' => u16::from(digit - b'0'),
+                b'A'..=b'F' => u16::from(digit - b'A' + 10),
+                _ => return None,
+            };
+            Some(ExtendedIccComponentModel::MultiChannel(channels))
+        }
+        _ => None,
+    }
+}
+
+/// Per-component wavelet transform override signaled via codestream `COC` markers.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ComponentWaveletOverride {
+    #[default]
+    Default,
+    Reversible53,
+    Irreversible97,
+}
+
+/// External color conversion hook mapping normalized source color samples
+/// (`0.0..=1.0` per channel) to linear sRGB `[0.0..=1.0]` for perceptual
+/// SSIMULACRA2 targeting on CMYK, LUT-based ICC, or DeviceN sources.
+pub trait LinearSrgbTransform: Send + Sync {
+    fn transform_row_to_linear_srgb(
+        &self,
+        row: &[&[f32]],
+        out_r: &mut [f32],
+        out_g: &mut [f32],
+        out_b: &mut [f32],
+    ) -> crate::error::Result<()>;
+}
+
+/// Additive 0.4.2 encode request supporting extended color spaces (`CIELab`,
+/// `DeviceN`), unrestricted ICC profiles (`METH=3` / `LegacyJp2Icc`), rich
+/// `cdef` channel roles, per-component `COC` wavelet overrides, and external
+/// [`LinearSrgbTransform`] hooks.
+#[derive(Clone)]
+pub struct EncodeRequest<'a> {
+    pub(crate) base: EncodeOptions,
+    pub(crate) color_space: Option<ExtendedColorSpace>,
+    pub(crate) color_encoding: Option<ExtendedColorEncoding>,
+    pub(crate) channel_roles: Option<Vec<ChannelRole>>,
+    pub(crate) component_transforms: Option<Vec<ComponentWaveletOverride>>,
+    pub(crate) linear_transform: Option<&'a dyn LinearSrgbTransform>,
+}
+
+impl std::fmt::Debug for EncodeRequest<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EncodeRequest")
+            .field("base", &self.base)
+            .field("color_space", &self.color_space)
+            .field("color_encoding", &self.color_encoding)
+            .field("channel_roles", &self.channel_roles)
+            .field("component_transforms", &self.component_transforms)
+            .field("has_linear_transform", &self.linear_transform.is_some())
+            .finish()
+    }
+}
+
+impl<'a> EncodeRequest<'a> {
+    #[must_use]
+    pub fn new(options: EncodeOptions) -> Self {
+        Self {
+            base: options,
+            color_space: None,
+            color_encoding: None,
+            channel_roles: None,
+            component_transforms: None,
+            linear_transform: None,
+        }
+    }
+
+    #[must_use]
+    pub fn with_color_space(mut self, color_space: ExtendedColorSpace) -> Self {
+        self.color_space = Some(color_space);
+        self
+    }
+
+    #[must_use]
+    pub fn with_color_encoding(mut self, color_encoding: ExtendedColorEncoding) -> Self {
+        self.color_encoding = Some(color_encoding);
+        self
+    }
+
+    #[must_use]
+    pub fn with_channel_roles(mut self, roles: Vec<ChannelRole>) -> Self {
+        self.channel_roles = Some(roles);
+        self
+    }
+
+    #[must_use]
+    pub fn with_component_transforms(mut self, transforms: Vec<ComponentWaveletOverride>) -> Self {
+        self.component_transforms = Some(transforms);
+        self
+    }
+
+    #[must_use]
+    pub fn with_linear_transform(mut self, transform: &'a dyn LinearSrgbTransform) -> Self {
+        self.linear_transform = Some(transform);
+        self
+    }
+
+    #[must_use]
+    pub fn options(&self) -> &EncodeOptions {
+        &self.base
+    }
+}
+
 impl ColorSpace {
     pub fn encoding_domain(self) -> Self {
         match self {
             Self::Gray => Self::Gray,
             Self::Cmyk => Self::Cmyk,
-            Self::Rgb | Self::Srgb | Self::Yuv | Self::YCbCr => Self::Srgb,
+            Self::Rgb | Self::Srgb => Self::Srgb,
+            Self::Yuv | Self::YCbCr => Self::YCbCr,
         }
+    }
+
+    pub fn is_mct_rgb_domain(self) -> bool {
+        matches!(self, Self::Rgb | Self::Srgb)
     }
 
     pub fn component_count(self) -> usize {
@@ -821,6 +1379,67 @@ impl<'a> ImageView<'a> {
         Self::interleaved_u8(width, height, data, 4, ColorSpace::Srgb)
     }
 
+    /// Interleaved 8-bit CMYK (4 bytes per pixel, C-M-Y-K order).
+    pub fn from_cmyk8_interleaved(
+        width: u32,
+        height: u32,
+        data: &'a [u8],
+    ) -> crate::error::Result<Self> {
+        validate_exact_len("cmyk8", data.len(), width, height, 4)?;
+        Self::interleaved_u8(width, height, data, 4, ColorSpace::Cmyk)
+    }
+
+    /// Interleaved 8-bit CMYK plus straight alpha (5 bytes per pixel, C-M-Y-K-A order).
+    pub fn from_cmyk_alpha8_interleaved(
+        width: u32,
+        height: u32,
+        data: &'a [u8],
+    ) -> crate::error::Result<Self> {
+        validate_exact_len("cmyk-alpha8", data.len(), width, height, 5)?;
+        Self::interleaved_u8(width, height, data, 5, ColorSpace::Cmyk)
+    }
+
+    /// Interleaved 8-bit sYCC (3 bytes per pixel, Y-Cb-Cr order).
+    pub fn from_sycc8_interleaved(
+        width: u32,
+        height: u32,
+        data: &'a [u8],
+    ) -> crate::error::Result<Self> {
+        validate_exact_len("sycc8", data.len(), width, height, 3)?;
+        Self::interleaved_u8(width, height, data, 3, ColorSpace::YCbCr)
+    }
+
+    /// Construct a multi-channel view (such as `DeviceN` or `CIELab`) from planar
+    /// component views; pair with [`EncodeRequest::with_color_space`] when the
+    /// channel count exceeds standard `ColorSpace` variants.
+    pub fn from_device_n_planar(
+        width: u32,
+        height: u32,
+        components: Vec<ComponentView<'a>>,
+    ) -> crate::error::Result<Self> {
+        validate_nonzero_dimensions(width, height)?;
+        if components.is_empty() || components.len() > usize::from(MAX_CODESTREAM_COMPONENTS) {
+            return Err(invalid_input(format!(
+                "component count {} is outside 1..={MAX_CODESTREAM_COMPONENTS}",
+                components.len()
+            )));
+        }
+        for (index, component) in components.iter().enumerate() {
+            if component.width != width || component.height != height {
+                return Err(invalid_input(format!(
+                    "component {index} dimensions {}×{} do not match image view {}×{}",
+                    component.width, component.height, width, height
+                )));
+            }
+        }
+        Ok(Self {
+            width,
+            height,
+            components,
+            colorspace: ColorSpace::Rgb,
+        })
+    }
+
     fn interleaved_u8(
         width: u32,
         height: u32,
@@ -1049,6 +1668,22 @@ impl Image {
             height,
             components: vec![make_component(samples, width, height)],
             colorspace: ColorSpace::Gray,
+        })
+    }
+
+    /// Construct from interleaved CMYK bytes (4 bytes per pixel, C-M-Y-K order).
+    ///
+    /// `data.len()` must equal `width * height * 4`.
+    pub fn from_cmyk_bytes(width: u32, height: u32, data: &[u8]) -> crate::error::Result<Self> {
+        validate_exact_len("CMYK", data.len(), width, height, 4)?;
+        Ok(Self {
+            width,
+            height,
+            components: deinterleave(data, 4)
+                .into_iter()
+                .map(|plane| make_component(plane, width, height))
+                .collect(),
+            colorspace: ColorSpace::Cmyk,
         })
     }
 

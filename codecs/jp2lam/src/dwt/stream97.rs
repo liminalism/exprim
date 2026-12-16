@@ -26,8 +26,8 @@
 //! `wide` kernels across sizes, levels, degenerate axes and band starts.
 
 use super::InverseDwtTiming;
-use super::SplitSubbands;
 use super::irrev97::{ALPHA, BETA, DELTA, GAMMA, INV_K, K};
+use super::{SplitSubbands, SubbandBuf, WindowedLevelGeom, WindowedSplitSubbands};
 use crate::simd::Kernel;
 #[cfg(feature = "simd")]
 use wide::f32x8;
@@ -37,6 +37,13 @@ const LAG: usize = 4;
 /// Ring slots. Rows referenced at step `r` lie in `[r - 5, r]` (the mirrored
 /// bottom neighbour reaches back furthest), so eight slots never alias.
 const RING: usize = 8;
+/// L1D strip width for tiled horizontal+vertical 2-D synthesis.
+/// A `264 * 8 * 4 B = 8.45 KB` ring fits cleanly inside a 32 KB L1D cache.
+const STRIP_W: usize = 256;
+/// Horizontal filter overlap on each side of a 9/7 strip.
+const STRIP_OVERLAP: usize = 4;
+/// Number of rows synthesized per strip-blocked batch in `LevelSynth`/`LevelSynthBorrowed`.
+const STRIP_BATCH_ROWS: usize = 32;
 
 /// Sizes of the resolutions `0 ..= levels` (coarse to fine): `sizes[k]` is the
 /// output of synthesis level `k`, `sizes[0]` the LL band.
@@ -83,8 +90,22 @@ pub(crate) fn inverse_97_2d_even_with_pool(
     height: usize,
     levels: u8,
     kernel: Kernel,
+    timing: Option<&mut InverseDwtTiming>,
+    pool: &crate::decode::Jp2BufferPool,
+) -> Vec<f32> {
+    inverse_97_2d_even_with_pool_workers(data, width, height, levels, kernel, timing, pool, 1)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn inverse_97_2d_even_with_pool_workers(
+    data: Vec<f32>,
+    width: usize,
+    height: usize,
+    levels: u8,
+    kernel: Kernel,
     mut timing: Option<&mut InverseDwtTiming>,
     pool: &crate::decode::Jp2BufferPool,
+    workers: usize,
 ) -> Vec<f32> {
     debug_assert_eq!(data.len(), width * height);
     if width == 0 || height == 0 || levels == 0 {
@@ -101,13 +122,13 @@ pub(crate) fn inverse_97_2d_even_with_pool(
     );
     let level_start = timing.as_ref().map(|_| std::time::Instant::now());
     let mut out = pool.take_for_overwrite_f32(width * height);
-    let horizontal_ns = {
-        let mut synth = prefix.final_level(kernel, 0);
-        for y in 0..height {
-            out[y * width..(y + 1) * width].copy_from_slice(synth.next_row());
-        }
-        synth.horizontal_ns
-    };
+    let horizontal_ns = prefix.synthesize_final_to_plane(
+        kernel,
+        &mut out,
+        width,
+        workers,
+        timing.is_some(),
+    );
     prefix.recycle(pool);
     if let (Some(timing), Some(start)) = (timing, level_start) {
         record_level(timing, start, horizontal_ns);
@@ -141,12 +162,51 @@ pub(crate) fn inverse_97_2d_even_split_with_pool(
 ) -> Vec<f32> {
     let (width, height) = (split.width, split.height);
     if width == 0 || height == 0 || levels == 0 {
-        pool.park_f32(split.hl1);
-        pool.park_f32(split.lh_hh1);
-        return split.coarse;
+        split.hl1.park(pool);
+        split.lh_hh1.park(pool);
+        return split.coarse.into_vec_with_pool(pool);
     }
-    let prefix = inverse_97_2d_even_but_last_split_with_pool(
+    let prefix = inverse_97_2d_even_but_last_split_with_pool_workers(
         split,
+        levels,
+        kernel,
+        timing.as_deref_mut(),
+        pool,
+        1,
+    );
+    let level_start = timing.as_ref().map(|_| std::time::Instant::now());
+    let mut out = pool.take_for_overwrite_f32(width * height);
+    let horizontal_ns = prefix.synthesize_final_to_plane(
+        kernel,
+        &mut out,
+        width,
+        1,
+        timing.is_some(),
+    );
+    prefix.recycle(pool);
+    if let (Some(timing), Some(start)) = (timing, level_start) {
+        record_level(timing, start, horizontal_ns);
+    }
+    out
+}
+
+pub(crate) fn inverse_97_2d_even_windowed_with_pool(
+    mut windowed: WindowedSplitSubbands<f32>,
+    levels: u8,
+    kernel: Kernel,
+    mut timing: Option<&mut InverseDwtTiming>,
+    pool: &crate::decode::Jp2BufferPool,
+) -> Vec<f32> {
+    let (width, height) = (windowed.region_width, windowed.region_height);
+    if width == 0 || height == 0 {
+        return Vec::new();
+    }
+    if levels == 0 {
+        let ll0 = std::mem::replace(&mut windowed.bands[0].buf, SubbandBuf::Zero { len: 0 });
+        return ll0.into_vec_with_pool(pool);
+    }
+    let prefix = inverse_97_2d_even_but_last_windowed_with_pool(
+        windowed,
         levels,
         kernel,
         timing.as_deref_mut(),
@@ -154,8 +214,9 @@ pub(crate) fn inverse_97_2d_even_split_with_pool(
     );
     let level_start = timing.as_ref().map(|_| std::time::Instant::now());
     let mut out = pool.take_for_overwrite_f32(width * height);
+    let mut scratch = LevelSynthScratch::new();
     let horizontal_ns = {
-        let mut synth = prefix.final_level(kernel, 0);
+        let mut synth = prefix.final_level_with_scratch(kernel, 0, &mut scratch);
         for y in 0..height {
             out[y * width..(y + 1) * width].copy_from_slice(synth.next_row());
         }
@@ -183,9 +244,16 @@ enum PrefixBands {
         ll_width: usize,
     },
     Split {
-        ll1: Vec<f32>,
-        hl1: Vec<f32>,
-        lh_hh1: Vec<f32>,
+        ll1: SubbandBuf<f32>,
+        hl1: SubbandBuf<f32>,
+        lh_hh1: SubbandBuf<f32>,
+    },
+    Windowed {
+        ll: SubbandBuf<f32>,
+        hl: SubbandBuf<f32>,
+        lh: SubbandBuf<f32>,
+        hh: SubbandBuf<f32>,
+        geom: WindowedLevelGeom,
     },
 }
 
@@ -248,23 +316,39 @@ pub(crate) fn inverse_97_2d_even_but_last_with_pool(
             out.truncate(need);
         }
         let source = match &prev {
-            None => LlSource {
+            None => LlSource::Slice {
                 rows: &data,
                 stride: width,
             },
-            Some(prev) => LlSource {
+            Some(prev) => LlSource::Slice {
                 rows: prev,
                 stride: sizes[level - 1].0,
             },
         };
+        let (hl, lh, hh) = monolithic_detail_sources(&data, width, rw, rh);
+        let mut scratch = LevelSynthScratch::new();
         let level_start = timing.as_ref().map(|_| std::time::Instant::now());
-        let mut synth =
-            LevelSynth::new_monolithic(source, &data, width, rw, rh, kernel, 0, timing.is_some());
-        for y in 0..rh {
-            out[y * rw..(y + 1) * rw].copy_from_slice(synth.next_row());
-        }
+        let mut horizontal_ns = 0u64;
+        synthesize_window_strips_97(
+            source,
+            hl,
+            lh,
+            hh,
+            rw,
+            rh,
+            kernel,
+            0,
+            rw,
+            0,
+            rh,
+            &mut out,
+            rw,
+            &mut scratch,
+            timing.is_some(),
+            &mut horizontal_ns,
+        );
         if let (Some(timing), Some(start)) = (timing.as_deref_mut(), level_start) {
-            record_level(timing, start, synth.horizontal_ns);
+            record_level(timing, start, horizontal_ns);
         }
         spare = prev.replace(out).unwrap_or_default();
     }
@@ -307,13 +391,39 @@ pub(crate) fn inverse_97_2d_even_but_last_split_with_pool(
     timing: Option<&mut InverseDwtTiming>,
     pool: &crate::decode::Jp2BufferPool,
 ) -> SynthesisPrefix {
+    inverse_97_2d_even_but_last_split_with_pool_workers(split, levels, kernel, timing, pool, 1)
+}
+
+pub(crate) fn inverse_97_2d_even_but_last_split_with_pool_workers(
+    split: SplitSubbands<f32>,
+    levels: u8,
+    kernel: Kernel,
+    timing: Option<&mut InverseDwtTiming>,
+    pool: &crate::decode::Jp2BufferPool,
+    workers: usize,
+) -> SynthesisPrefix {
     debug_assert!(levels >= 1 && split.width > 0 && split.height > 0);
     let sn = split.width.div_ceil(2);
     let sv = split.height.div_ceil(2);
-    let ll1 = if levels > 1 {
-        inverse_97_2d_even_with_pool(split.coarse, sn, sv, levels - 1, kernel, timing, pool)
-    } else {
-        split.coarse
+    let ll1 = match split.coarse {
+        SubbandBuf::Zero { len } => SubbandBuf::Zero { len },
+        SubbandBuf::Plane(coarse) => {
+            let ll1 = if levels > 1 {
+                inverse_97_2d_even_with_pool_workers(
+                    coarse,
+                    sn,
+                    sv,
+                    levels - 1,
+                    kernel,
+                    timing,
+                    pool,
+                    workers,
+                )
+            } else {
+                coarse
+            };
+            SubbandBuf::Plane(ll1)
+        }
     };
     SynthesisPrefix {
         width: split.width,
@@ -326,7 +436,121 @@ pub(crate) fn inverse_97_2d_even_but_last_split_with_pool(
     }
 }
 
+pub(crate) fn inverse_97_2d_even_but_last_windowed_with_pool(
+    mut windowed: WindowedSplitSubbands<f32>,
+    levels: u8,
+    kernel: Kernel,
+    mut timing: Option<&mut InverseDwtTiming>,
+    pool: &crate::decode::Jp2BufferPool,
+) -> SynthesisPrefix {
+    debug_assert!(levels >= 1 && windowed.region_width > 0 && windowed.region_height > 0);
+    let levels_usize = usize::from(levels);
+    debug_assert_eq!(windowed.levels.len(), levels_usize);
+    let mut ll = std::mem::replace(&mut windowed.bands[0].buf, SubbandBuf::Zero { len: 0 });
+    for level_idx in 0..levels_usize - 1 {
+        let geom = windowed.levels[level_idx];
+        let base = 1 + level_idx * 3;
+        let hl = std::mem::replace(&mut windowed.bands[base].buf, SubbandBuf::Zero { len: 0 });
+        let lh = std::mem::replace(&mut windowed.bands[base + 1].buf, SubbandBuf::Zero { len: 0 });
+        let hh = std::mem::replace(&mut windowed.bands[base + 2].buf, SubbandBuf::Zero { len: 0 });
+        ll = synthesize_windowed_level_97(
+            ll,
+            hl,
+            lh,
+            hh,
+            geom,
+            kernel,
+            timing.as_deref_mut(),
+            pool,
+        );
+    }
+    let last_idx = levels_usize - 1;
+    let geom = windowed.levels[last_idx];
+    let base = 1 + last_idx * 3;
+    let hl = std::mem::replace(&mut windowed.bands[base].buf, SubbandBuf::Zero { len: 0 });
+    let lh = std::mem::replace(&mut windowed.bands[base + 1].buf, SubbandBuf::Zero { len: 0 });
+    let hh = std::mem::replace(&mut windowed.bands[base + 2].buf, SubbandBuf::Zero { len: 0 });
+    SynthesisPrefix {
+        width: windowed.region_width,
+        height: windowed.region_height,
+        bands: PrefixBands::Windowed {
+            ll,
+            hl,
+            lh,
+            hh,
+            geom,
+        },
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn synthesize_windowed_level_97(
+    ll: SubbandBuf<f32>,
+    hl: SubbandBuf<f32>,
+    lh: SubbandBuf<f32>,
+    hh: SubbandBuf<f32>,
+    geom: WindowedLevelGeom,
+    kernel: Kernel,
+    timing: Option<&mut InverseDwtTiming>,
+    pool: &crate::decode::Jp2BufferPool,
+) -> SubbandBuf<f32> {
+    let out_w = geom.out_x1 - geom.out_x0;
+    let out_h = geom.out_y1 - geom.out_y0;
+    if ll.is_zero() && hl.is_zero() && lh.is_zero() && hh.is_zero() {
+        return SubbandBuf::Zero { len: out_w * out_h };
+    }
+    let local_w = geom.low_w + geom.hi_w;
+    let local_h = geom.low_h + geom.hi_h;
+    let local_ox0 = geom.out_x0 - 2 * geom.wx0;
+    let local_oy0 = geom.out_y0 - 2 * geom.wy0;
+    let level_start = timing.as_ref().map(|_| std::time::Instant::now());
+    let mut out = pool.take_for_overwrite_f32(out_w * out_h);
+    let mut scratch = LevelSynthScratch::new();
+    let mut horizontal_ns = 0u64;
+    synthesize_window_strips_97(
+        LlSource::from_buf(&ll, geom.low_w),
+        LlSource::from_buf(&hl, geom.hi_w),
+        LlSource::from_buf(&lh, geom.low_w),
+        LlSource::from_buf(&hh, geom.hi_w),
+        local_w,
+        local_h,
+        kernel,
+        local_ox0,
+        out_w,
+        local_oy0,
+        out_h,
+        &mut out,
+        out_w,
+        &mut scratch,
+        timing.is_some(),
+        &mut horizontal_ns,
+    );
+    ll.park(pool);
+    hl.park(pool);
+    lh.park(pool);
+    hh.park(pool);
+    if let (Some(timing), Some(start)) = (timing, level_start) {
+        record_level(timing, start, horizontal_ns);
+    }
+    SubbandBuf::Plane(out)
+}
+
 impl SynthesisPrefix {
+    /// Build a synthesis prefix from split subbands, parallelizing coarse
+    /// synthesis levels across up to `workers` threads when `workers > 1`.
+    pub(crate) fn from_split_with_pool_workers(
+        split: SplitSubbands<f32>,
+        levels: u8,
+        kernel: Kernel,
+        timing: Option<&mut InverseDwtTiming>,
+        pool: &crate::decode::Jp2BufferPool,
+        workers: usize,
+    ) -> Self {
+        inverse_97_2d_even_but_last_split_with_pool_workers(
+            split, levels, kernel, timing, pool, workers,
+        )
+    }
+
     /// Return all owned subband planes to `pool` once synthesis has finished.
     pub(crate) fn recycle(self, pool: &crate::decode::Jp2BufferPool) {
         match self.bands {
@@ -337,24 +561,36 @@ impl SynthesisPrefix {
                 pool.park_f32(data);
             }
             PrefixBands::Split { ll1, hl1, lh_hh1 } => {
-                pool.park_f32(ll1);
-                pool.park_f32(hl1);
-                pool.park_f32(lh_hh1);
+                ll1.park(pool);
+                hl1.park(pool);
+                lh_hh1.park(pool);
+            }
+            PrefixBands::Windowed {
+                ll, hl, lh, hh, ..
+            } => {
+                ll.park(pool);
+                hl.park(pool);
+                lh.park(pool);
+                hh.park(pool);
             }
         }
     }
+
     /// A producer for the finest level's rows, starting at output row
     /// `first_row`.
     pub(crate) fn final_level(&self, kernel: Kernel, first_row: usize) -> LevelSynth<'_> {
-        let (ll, hl, lh_hh) = self.final_slices();
-        LevelSynth::new_split(
-            ll,
-            hl,
-            lh_hh,
-            self.width,
-            self.height,
+        let slices = self.final_slices();
+        LevelSynth::new_with_crop(
+            slices.ll,
+            slices.hl,
+            slices.lh,
+            slices.hh,
+            slices.rw,
+            slices.rh,
             kernel,
-            first_row,
+            slices.out_y0 + first_row,
+            slices.out_x0,
+            slices.out_w,
             false,
         )
     }
@@ -367,63 +603,185 @@ impl SynthesisPrefix {
         first_row: usize,
         scratch: &'a mut LevelSynthScratch,
     ) -> LevelSynthBorrowed<'a> {
-        let (ll, hl, lh_hh) = self.final_slices();
+        let slices = self.final_slices();
         LevelSynthBorrowed::new(
-            ll,
-            hl,
-            lh_hh,
-            self.width,
-            self.height,
+            slices.ll,
+            slices.hl,
+            slices.lh,
+            slices.hh,
+            slices.rw,
+            slices.rh,
             kernel,
-            first_row,
+            slices.out_y0 + first_row,
+            slices.out_x0,
+            slices.out_w,
             scratch,
         )
     }
 
-    fn final_slices(&self) -> (LlSource<'_>, LlSource<'_>, LlSource<'_>) {
+    fn synthesize_final_to_plane(
+        &self,
+        kernel: Kernel,
+        out: &mut [f32],
+        out_stride: usize,
+        workers: usize,
+        timed: bool,
+    ) -> u64 {
+        use rayon::prelude::*;
+        let slices = self.final_slices();
+        if workers > 1 && self.width * self.height >= 256 * 1024 && !timed {
+            let rows_per_band = self.height.div_ceil(workers * 2).max(16);
+            out.par_chunks_mut(rows_per_band * out_stride)
+                .enumerate()
+                .for_each(|(band, chunk)| {
+                    let y_start = band * rows_per_band;
+                    let band_rows = chunk.len() / out_stride;
+                    let mut scratch = LevelSynthScratch::new();
+                    let mut hns = 0u64;
+                    synthesize_window_strips_97(
+                        slices.ll,
+                        slices.hl,
+                        slices.lh,
+                        slices.hh,
+                        slices.rw,
+                        slices.rh,
+                        kernel,
+                        slices.out_x0,
+                        slices.out_w,
+                        slices.out_y0 + y_start,
+                        band_rows,
+                        chunk,
+                        out_stride,
+                        &mut scratch,
+                        false,
+                        &mut hns,
+                    );
+                });
+            return 0;
+        }
+        let mut scratch = LevelSynthScratch::new();
+        let mut hns = 0u64;
+        synthesize_window_strips_97(
+            slices.ll,
+            slices.hl,
+            slices.lh,
+            slices.hh,
+            slices.rw,
+            slices.rh,
+            kernel,
+            slices.out_x0,
+            slices.out_w,
+            slices.out_y0,
+            self.height,
+            out,
+            out_stride,
+            &mut scratch,
+            timed,
+            &mut hns,
+        );
+        hns
+    }
+
+    fn final_slices(&self) -> FinalSlices97<'_> {
         let sn = self.width.div_ceil(2);
         let dn = self.width - sn;
         let sv = self.height.div_ceil(2);
         match &self.bands {
             PrefixBands::Monolithic { data, ll, ll_width } => {
                 let source = match ll {
-                    None => LlSource {
+                    None => LlSource::Slice {
                         rows: data,
                         stride: self.width,
                     },
-                    Some(ll) => LlSource {
+                    Some(ll) => LlSource::Slice {
                         rows: ll,
                         stride: *ll_width,
                     },
                 };
-                let hl = LlSource {
-                    rows: if dn > 0 { &data[sn..] } else { &[] },
-                    stride: self.width,
+                let hl = if dn > 0 {
+                    LlSource::Slice {
+                        rows: &data[sn..],
+                        stride: self.width,
+                    }
+                } else {
+                    LlSource::Zero
                 };
-                let lh_hh = LlSource {
-                    rows: if sv < self.height {
-                        &data[sv * self.width..]
-                    } else {
-                        &[]
-                    },
-                    stride: self.width,
+                let lh = if sv < self.height {
+                    LlSource::Slice {
+                        rows: &data[sv * self.width..],
+                        stride: self.width,
+                    }
+                } else {
+                    LlSource::Zero
                 };
-                (source, hl, lh_hh)
+                let hh = if sv < self.height && dn > 0 {
+                    LlSource::Slice {
+                        rows: &data[sv * self.width + sn..],
+                        stride: self.width,
+                    }
+                } else {
+                    LlSource::Zero
+                };
+                FinalSlices97 {
+                    ll: source,
+                    hl,
+                    lh,
+                    hh,
+                    rw: self.width,
+                    rh: self.height,
+                    out_x0: 0,
+                    out_y0: 0,
+                    out_w: self.width,
+                }
             }
-            PrefixBands::Split { ll1, hl1, lh_hh1 } => (
-                LlSource {
-                    rows: ll1,
-                    stride: sn,
-                },
-                LlSource {
-                    rows: hl1,
-                    stride: dn,
-                },
-                LlSource {
-                    rows: lh_hh1,
-                    stride: self.width,
-                },
-            ),
+            PrefixBands::Split { ll1, hl1, lh_hh1 } => {
+                let (lh, hh) = match lh_hh1 {
+                    SubbandBuf::Zero { .. } => (LlSource::Zero, LlSource::Zero),
+                    SubbandBuf::Plane(buf) if buf.is_empty() => (LlSource::Zero, LlSource::Zero),
+                    SubbandBuf::Plane(buf) => (
+                        LlSource::Slice {
+                            rows: buf,
+                            stride: self.width,
+                        },
+                        if dn > 0 {
+                            LlSource::Slice {
+                                rows: &buf[sn..],
+                                stride: self.width,
+                            }
+                        } else {
+                            LlSource::Zero
+                        },
+                    ),
+                };
+                FinalSlices97 {
+                    ll: LlSource::from_buf(ll1, sn),
+                    hl: LlSource::from_buf(hl1, dn),
+                    lh,
+                    hh,
+                    rw: self.width,
+                    rh: self.height,
+                    out_x0: 0,
+                    out_y0: 0,
+                    out_w: self.width,
+                }
+            }
+            PrefixBands::Windowed {
+                ll,
+                hl,
+                lh,
+                hh,
+                geom,
+            } => FinalSlices97 {
+                ll: LlSource::from_buf(ll, geom.low_w),
+                hl: LlSource::from_buf(hl, geom.hi_w),
+                lh: LlSource::from_buf(lh, geom.low_w),
+                hh: LlSource::from_buf(hh, geom.hi_w),
+                rw: geom.low_w + geom.hi_w,
+                rh: geom.low_h + geom.hi_h,
+                out_x0: geom.out_x0 - 2 * geom.wx0,
+                out_y0: geom.out_y0 - 2 * geom.wy0,
+                out_w: self.width,
+            },
         }
     }
 
@@ -438,11 +796,41 @@ impl SynthesisPrefix {
     }
 }
 
+struct FinalSlices97<'a> {
+    ll: LlSource<'a>,
+    hl: LlSource<'a>,
+    lh: LlSource<'a>,
+    hh: LlSource<'a>,
+    rw: usize,
+    rh: usize,
+    out_x0: usize,
+    out_y0: usize,
+    out_w: usize,
+}
+
 /// Where a level's subband rows come from.
 #[derive(Clone, Copy)]
-struct LlSource<'a> {
-    rows: &'a [f32],
-    stride: usize,
+enum LlSource<'a> {
+    Zero,
+    Slice { rows: &'a [f32], stride: usize },
+}
+
+impl<'a> LlSource<'a> {
+    fn from_buf(buf: &'a SubbandBuf<f32>, stride: usize) -> Self {
+        match buf {
+            SubbandBuf::Zero { .. } => Self::Zero,
+            SubbandBuf::Plane(rows) if stride == 0 || rows.is_empty() => Self::Zero,
+            SubbandBuf::Plane(rows) => Self::Slice { rows, stride },
+        }
+    }
+
+    #[inline]
+    fn row(self, index: usize, len: usize, zero_row: &'a [f32]) -> (&'a [f32], bool) {
+        match self {
+            Self::Zero => (&zero_row[..len], true),
+            Self::Slice { rows, stride } => (&rows[index * stride..index * stride + len], false),
+        }
+    }
 }
 
 /// Reusable scratch buffers for [`LevelSynthBorrowed`].
@@ -451,6 +839,8 @@ pub(crate) struct LevelSynthScratch {
     lo: Vec<f32>,
     hi: Vec<f32>,
     ring: Vec<f32>,
+    zero_row: Vec<f32>,
+    batch_out: Vec<f32>,
 }
 
 impl LevelSynthScratch {
@@ -470,7 +860,261 @@ impl LevelSynthScratch {
         if self.ring.len() < rw * RING {
             self.ring.resize(rw * RING, 0.0);
         }
+        if self.zero_row.len() < rw {
+            self.zero_row.resize(rw, 0.0);
+        }
     }
+
+    fn prepare_batch(&mut self, out_w: usize, rows: usize) {
+        let need = out_w * rows;
+        if self.batch_out.len() < need {
+            self.batch_out.resize(need, 0.0);
+        }
+    }
+}
+
+fn monolithic_detail_sources<'a>(
+    bands: &'a [f32],
+    band_stride: usize,
+    rw: usize,
+    rh: usize,
+) -> (LlSource<'a>, LlSource<'a>, LlSource<'a>) {
+    let sn = rw.div_ceil(2);
+    let dn = rw - sn;
+    let sv = rh.div_ceil(2);
+    let hl = if dn > 0 {
+        LlSource::Slice {
+            rows: &bands[sn..],
+            stride: band_stride,
+        }
+    } else {
+        LlSource::Zero
+    };
+    let lh = if sv < rh {
+        LlSource::Slice {
+            rows: &bands[sv * band_stride..],
+            stride: band_stride,
+        }
+    } else {
+        LlSource::Zero
+    };
+    let hh = if sv < rh && dn > 0 {
+        LlSource::Slice {
+            rows: &bands[sv * band_stride + sn..],
+            stride: band_stride,
+        }
+    } else {
+        LlSource::Zero
+    };
+    (hl, lh, hh)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn synthesize_window_strips_97(
+    source: LlSource<'_>,
+    hl: LlSource<'_>,
+    lh: LlSource<'_>,
+    hh: LlSource<'_>,
+    rw: usize,
+    rh: usize,
+    kernel: Kernel,
+    out_x0: usize,
+    out_w: usize,
+    y_start: usize,
+    y_count: usize,
+    out: &mut [f32],
+    out_stride: usize,
+    scratch: &mut LevelSynthScratch,
+    timed: bool,
+    horizontal_ns: &mut u64,
+) {
+    if out_w == 0 || y_count == 0 {
+        return;
+    }
+    let sn = rw.div_ceil(2);
+    let dn = rw - sn;
+    let max_strip_rw = (STRIP_W + 2 * STRIP_OVERLAP + 2).min(rw);
+    scratch.prepare(max_strip_rw);
+    if scratch.zero_row.len() < rw {
+        scratch.zero_row.resize(rw, 0.0);
+    }
+
+    let mut col_start = out_x0;
+    let col_limit = out_x0 + out_w;
+    while col_start < col_limit {
+        let col_end = (col_start + STRIP_W).min(col_limit);
+        let col_w = col_end - col_start;
+        let pad_x0 = col_start.saturating_sub(STRIP_OVERLAP) & !1;
+        let pad_x1 = if col_end + STRIP_OVERLAP >= rw {
+            rw
+        } else {
+            ((col_end + STRIP_OVERLAP + 1) & !1).min(rw)
+        };
+        let local_rw = pad_x1 - pad_x0;
+        let lo_start = pad_x0 / 2;
+        let local_sn = pad_x1.div_ceil(2) - lo_start;
+        let local_dn = (pad_x1 / 2).min(dn) - lo_start;
+        let copy_x0 = col_start - pad_x0;
+        let dst_x0 = col_start - out_x0;
+        synthesize_single_strip_97(
+            source,
+            hl,
+            lh,
+            hh,
+            sn,
+            dn,
+            rh,
+            lo_start,
+            local_sn,
+            local_dn,
+            local_rw,
+            copy_x0,
+            col_w,
+            dst_x0,
+            y_start,
+            y_count,
+            out,
+            out_stride,
+            kernel,
+            scratch,
+            timed,
+            horizontal_ns,
+        );
+        col_start = col_end;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn synthesize_single_strip_97(
+    source: LlSource<'_>,
+    hl: LlSource<'_>,
+    lh: LlSource<'_>,
+    hh: LlSource<'_>,
+    sn: usize,
+    dn: usize,
+    rh: usize,
+    lo_start: usize,
+    local_sn: usize,
+    local_dn: usize,
+    local_rw: usize,
+    copy_x0: usize,
+    col_w: usize,
+    dst_x0: usize,
+    y_start: usize,
+    y_count: usize,
+    out: &mut [f32],
+    out_stride: usize,
+    kernel: Kernel,
+    scratch: &mut LevelSynthScratch,
+    timed: bool,
+    horizontal_ns: &mut u64,
+) {
+    if rh < 2 {
+        let (lo_row, hi_row, all_zero) =
+            input_row_slices_97(source, hl, lh, hh, sn + dn, sn, 0, &scratch.zero_row);
+        let row_start = timed.then(std::time::Instant::now);
+        if all_zero {
+            out[dst_x0..dst_x0 + col_w].fill(0.0);
+        } else {
+            let lo_s = &lo_row[lo_start..lo_start + local_sn];
+            let hi_s = &hi_row[lo_start..lo_start + local_dn];
+            synth_row(
+                lo_s,
+                hi_s,
+                &mut scratch.ring[..local_rw],
+                1.0,
+                &mut scratch.lo,
+                &mut scratch.hi,
+                kernel,
+            );
+            out[dst_x0..dst_x0 + col_w]
+                .copy_from_slice(&scratch.ring[copy_x0..copy_x0 + col_w]);
+        }
+        if let Some(start) = row_start {
+            *horizontal_ns = horizontal_ns
+                .saturating_add(u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX));
+        }
+        return;
+    }
+
+    let mut step = y_start.saturating_sub(LAG);
+    for row_idx in 0..y_count {
+        let y = y_start + row_idx;
+        while step <= y + LAG {
+            let r = step;
+            step += 1;
+            advance_strip_step_97(
+                source,
+                hl,
+                lh,
+                hh,
+                sn,
+                dn,
+                rh,
+                lo_start,
+                local_sn,
+                local_dn,
+                local_rw,
+                r,
+                kernel,
+                scratch,
+                timed,
+                horizontal_ns,
+            );
+        }
+        let slot = (y % RING) * local_rw;
+        let dst_off = row_idx * out_stride + dst_x0;
+        out[dst_off..dst_off + col_w]
+            .copy_from_slice(&scratch.ring[slot + copy_x0..slot + copy_x0 + col_w]);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn advance_strip_step_97(
+    source: LlSource<'_>,
+    hl: LlSource<'_>,
+    lh: LlSource<'_>,
+    hh: LlSource<'_>,
+    sn: usize,
+    dn: usize,
+    rh: usize,
+    lo_start: usize,
+    local_sn: usize,
+    local_dn: usize,
+    local_rw: usize,
+    r: usize,
+    kernel: Kernel,
+    scratch: &mut LevelSynthScratch,
+    timed: bool,
+    horizontal_ns: &mut u64,
+) {
+    if r < rh {
+        let (lo_row, hi_row, all_zero) =
+            input_row_slices_97(source, hl, lh, hh, sn + dn, sn, r, &scratch.zero_row);
+        let row_scale = if r.is_multiple_of(2) { K } else { INV_K };
+        let row_start = timed.then(std::time::Instant::now);
+        let slot = (r % RING) * local_rw;
+        if all_zero {
+            scratch.ring[slot..slot + local_rw].fill(0.0);
+        } else {
+            let lo_s = &lo_row[lo_start..lo_start + local_sn];
+            let hi_s = &hi_row[lo_start..lo_start + local_dn];
+            synth_row(
+                lo_s,
+                hi_s,
+                &mut scratch.ring[slot..slot + local_rw],
+                row_scale,
+                &mut scratch.lo,
+                &mut scratch.hi,
+                kernel,
+            );
+        }
+        if let Some(start) = row_start {
+            *horizontal_ns = horizontal_ns
+                .saturating_add(u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX));
+        }
+    }
+    lift_vertical_97(&mut scratch.ring, local_rw, rh, r, kernel);
 }
 
 /// One synthesis level as a row producer: `next_row` returns the output rows
@@ -478,17 +1122,23 @@ impl LevelSynthScratch {
 pub(crate) struct LevelSynth<'a> {
     source: LlSource<'a>,
     hl: LlSource<'a>,
-    lh_hh: LlSource<'a>,
+    lh: LlSource<'a>,
+    hh: LlSource<'a>,
     rw: usize,
     rh: usize,
     /// Low-pass sample count horizontally.
     sn: usize,
+    out_x0: usize,
+    out_w: usize,
     kernel: Kernel,
     scratch: LevelSynthScratch,
     /// Next pipeline step (the input row it loads).
     step: usize,
     /// Next output row `next_row` returns.
     next: usize,
+    /// Batch row cursor when strip-blocked (`rw > STRIP_W`).
+    batch_pos: usize,
+    batch_len: usize,
     /// Time spent in the horizontal synthesis, when timing was requested.
     timed: bool,
     horizontal_ns: u64,
@@ -496,82 +1146,116 @@ pub(crate) struct LevelSynth<'a> {
 
 impl<'a> LevelSynth<'a> {
     #[allow(clippy::too_many_arguments)]
-    fn new_monolithic(
+    #[allow(dead_code)]
+    fn new_split_4(
         source: LlSource<'a>,
-        bands: &'a [f32],
-        band_stride: usize,
+        hl: LlSource<'a>,
+        lh: LlSource<'a>,
+        hh: LlSource<'a>,
         rw: usize,
         rh: usize,
         kernel: Kernel,
         first_row: usize,
         timed: bool,
     ) -> Self {
-        let sn = rw.div_ceil(2);
-        let dn = rw - sn;
-        let sv = rh.div_ceil(2);
-        let hl = LlSource {
-            rows: if dn > 0 { &bands[sn..] } else { &[] },
-            stride: band_stride,
-        };
-        let lh_hh = LlSource {
-            rows: if sv < rh {
-                &bands[sv * band_stride..]
-            } else {
-                &[]
-            },
-            stride: band_stride,
-        };
-        Self::new_split(source, hl, lh_hh, rw, rh, kernel, first_row, timed)
+        Self::new_with_crop(
+            source, hl, lh, hh, rw, rh, kernel, first_row, 0, rw, timed,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn new_split(
+    fn new_with_crop(
         source: LlSource<'a>,
         hl: LlSource<'a>,
-        lh_hh: LlSource<'a>,
+        lh: LlSource<'a>,
+        hh: LlSource<'a>,
         rw: usize,
         rh: usize,
         kernel: Kernel,
         first_row: usize,
+        out_x0: usize,
+        out_w: usize,
         timed: bool,
     ) -> Self {
         debug_assert!(rw > 0 && rh > 0 && first_row < rh);
         let sn = rw.div_ceil(2);
         let mut scratch = LevelSynthScratch::new();
-        scratch.prepare(rw);
+        if rw <= STRIP_W {
+            scratch.prepare(rw);
+        } else {
+            scratch.prepare_batch(out_w, STRIP_BATCH_ROWS);
+        }
         Self {
             source,
             hl,
-            lh_hh,
+            lh,
+            hh,
             rw,
             rh,
             sn,
+            out_x0,
+            out_w,
             kernel,
             scratch,
             step: first_row.saturating_sub(LAG),
             next: first_row,
+            batch_pos: 0,
+            batch_len: 0,
             timed,
             horizontal_ns: 0,
         }
     }
 
-    /// The next output row, as a slice into the ring (valid until the next
-    /// call).
+    /// The next output row, as a slice into the ring or batch buffer (valid until the next call).
     pub(crate) fn next_row(&mut self) -> &[f32] {
-        step_next_row_97(
-            self.source,
-            self.hl,
-            self.lh_hh,
-            self.rw,
-            self.rh,
-            self.sn,
-            self.kernel,
-            &mut self.scratch,
-            &mut self.step,
-            &mut self.next,
-            self.timed,
-            &mut self.horizontal_ns,
-        )
+        if self.rw <= STRIP_W {
+            let row = step_next_row_97(
+                self.source,
+                self.hl,
+                self.lh,
+                self.hh,
+                self.rw,
+                self.rh,
+                self.sn,
+                self.kernel,
+                &mut self.scratch,
+                &mut self.step,
+                &mut self.next,
+                self.timed,
+                &mut self.horizontal_ns,
+            );
+            return &row[self.out_x0..self.out_x0 + self.out_w];
+        }
+        if self.batch_pos == self.batch_len {
+            let rows = STRIP_BATCH_ROWS.min(self.rh - self.next);
+            self.scratch.prepare_batch(self.out_w, rows);
+            let mut out = std::mem::take(&mut self.scratch.batch_out);
+            synthesize_window_strips_97(
+                self.source,
+                self.hl,
+                self.lh,
+                self.hh,
+                self.rw,
+                self.rh,
+                self.kernel,
+                self.out_x0,
+                self.out_w,
+                self.next,
+                rows,
+                &mut out,
+                self.out_w,
+                &mut self.scratch,
+                self.timed,
+                &mut self.horizontal_ns,
+            );
+            self.scratch.batch_out = out;
+            self.next += rows;
+            self.batch_pos = 0;
+            self.batch_len = rows;
+        }
+        let off = self.batch_pos * self.out_w;
+        self.batch_pos += 1;
+        &self.scratch.batch_out[off..off + self.out_w]
     }
 }
 
@@ -579,14 +1263,19 @@ impl<'a> LevelSynth<'a> {
 pub(crate) struct LevelSynthBorrowed<'a> {
     source: LlSource<'a>,
     hl: LlSource<'a>,
-    lh_hh: LlSource<'a>,
+    lh: LlSource<'a>,
+    hh: LlSource<'a>,
     rw: usize,
     rh: usize,
     sn: usize,
+    out_x0: usize,
+    out_w: usize,
     kernel: Kernel,
     scratch: &'a mut LevelSynthScratch,
     step: usize,
     next: usize,
+    batch_pos: usize,
+    batch_len: usize,
     horizontal_ns: u64,
 }
 
@@ -595,45 +1284,176 @@ impl<'a> LevelSynthBorrowed<'a> {
     fn new(
         source: LlSource<'a>,
         hl: LlSource<'a>,
-        lh_hh: LlSource<'a>,
+        lh: LlSource<'a>,
+        hh: LlSource<'a>,
         rw: usize,
         rh: usize,
         kernel: Kernel,
         first_row: usize,
+        out_x0: usize,
+        out_w: usize,
         scratch: &'a mut LevelSynthScratch,
     ) -> Self {
         debug_assert!(rw > 0 && rh > 0 && first_row < rh);
-        scratch.prepare(rw);
+        if rw <= STRIP_W {
+            scratch.prepare(rw);
+        } else {
+            scratch.prepare_batch(out_w, STRIP_BATCH_ROWS);
+        }
         Self {
             source,
             hl,
-            lh_hh,
+            lh,
+            hh,
             rw,
             rh,
             sn: rw.div_ceil(2),
+            out_x0,
+            out_w,
             kernel,
             scratch,
             step: first_row.saturating_sub(LAG),
             next: first_row,
+            batch_pos: 0,
+            batch_len: 0,
             horizontal_ns: 0,
         }
     }
 
     pub(crate) fn next_row(&mut self) -> &[f32] {
-        step_next_row_97(
-            self.source,
-            self.hl,
-            self.lh_hh,
-            self.rw,
-            self.rh,
-            self.sn,
-            self.kernel,
-            self.scratch,
-            &mut self.step,
-            &mut self.next,
-            false,
-            &mut self.horizontal_ns,
-        )
+        if self.rw <= STRIP_W {
+            let row = step_next_row_97(
+                self.source,
+                self.hl,
+                self.lh,
+                self.hh,
+                self.rw,
+                self.rh,
+                self.sn,
+                self.kernel,
+                self.scratch,
+                &mut self.step,
+                &mut self.next,
+                false,
+                &mut self.horizontal_ns,
+            );
+            return &row[self.out_x0..self.out_x0 + self.out_w];
+        }
+        if self.batch_pos == self.batch_len {
+            let rows = STRIP_BATCH_ROWS.min(self.rh - self.next);
+            self.scratch.prepare_batch(self.out_w, rows);
+            let mut out = std::mem::take(&mut self.scratch.batch_out);
+            synthesize_window_strips_97(
+                self.source,
+                self.hl,
+                self.lh,
+                self.hh,
+                self.rw,
+                self.rh,
+                self.kernel,
+                self.out_x0,
+                self.out_w,
+                self.next,
+                rows,
+                &mut out,
+                self.out_w,
+                self.scratch,
+                false,
+                &mut self.horizontal_ns,
+            );
+            self.scratch.batch_out = out;
+            self.next += rows;
+            self.batch_pos = 0;
+            self.batch_len = rows;
+        }
+        let off = self.batch_pos * self.out_w;
+        self.batch_pos += 1;
+        &self.scratch.batch_out[off..off + self.out_w]
+    }
+}
+
+/// Pull-driven single-level 9/7 synthesis ring for [`crate::decode::Jp2StripDecoder`].
+pub(crate) struct RollingSynth97 {
+    rw: usize,
+    rh: usize,
+    kernel: Kernel,
+    scratch: LevelSynthScratch,
+    step: usize,
+    next: usize,
+}
+
+impl RollingSynth97 {
+    pub(crate) fn new(rw: usize, rh: usize, kernel: Kernel) -> Self {
+        let mut scratch = LevelSynthScratch::new();
+        scratch.prepare(rw);
+        Self {
+            rw,
+            rh,
+            kernel,
+            scratch,
+            step: 0,
+            next: 0,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn next_needed_input_row(&self) -> Option<usize> {
+        if self.rh < 2 {
+            return (self.step == 0).then_some(0);
+        }
+        if self.step <= self.next + LAG {
+            Some(self.step)
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn push_step(&mut self, lo_hi: Option<(&[f32], &[f32])>) {
+        if self.rh < 2 {
+            if let Some((lo_row, hi_row)) = lo_hi {
+                synth_row(
+                    lo_row,
+                    hi_row,
+                    &mut self.scratch.ring[..self.rw],
+                    1.0,
+                    &mut self.scratch.lo,
+                    &mut self.scratch.hi,
+                    self.kernel,
+                );
+            }
+            self.step += 1;
+            return;
+        }
+        let r = self.step;
+        self.step += 1;
+        if let Some((lo_row, hi_row)) = lo_hi {
+            debug_assert!(r < self.rh);
+            let row_scale = if r.is_multiple_of(2) { K } else { INV_K };
+            let slot = (r % RING) * self.rw;
+            synth_row(
+                lo_row,
+                hi_row,
+                &mut self.scratch.ring[slot..slot + self.rw],
+                row_scale,
+                &mut self.scratch.lo,
+                &mut self.scratch.hi,
+                self.kernel,
+            );
+        }
+        lift_vertical_97(&mut self.scratch.ring, self.rw, self.rh, r, self.kernel);
+    }
+
+    #[inline]
+    pub(crate) fn take_row(&mut self) -> &[f32] {
+        debug_assert!(self.next < self.rh);
+        let y = self.next;
+        self.next += 1;
+        if self.rh < 2 {
+            &self.scratch.ring[..self.rw]
+        } else {
+            let slot = (y % RING) * self.rw;
+            &self.scratch.ring[slot..slot + self.rw]
+        }
     }
 }
 
@@ -642,7 +1462,8 @@ impl<'a> LevelSynthBorrowed<'a> {
 fn step_next_row_97<'s>(
     source: LlSource<'_>,
     hl: LlSource<'_>,
-    lh_hh: LlSource<'_>,
+    lh: LlSource<'_>,
+    hh: LlSource<'_>,
     rw: usize,
     rh: usize,
     sn: usize,
@@ -659,17 +1480,22 @@ fn step_next_row_97<'s>(
     if rh < 2 {
         // A one-row resolution is an identity vertically (no scaling
         // either, see `irrev97::inverse_97_vertical_in_place`).
-        let (lo_row, hi_row) = input_row_slices_97(source, hl, lh_hh, rw, sn, 0);
+        let (lo_row, hi_row, all_zero) =
+            input_row_slices_97(source, hl, lh, hh, rw, sn, 0, &scratch.zero_row);
         let row_start = timed.then(std::time::Instant::now);
-        synth_row(
-            lo_row,
-            hi_row,
-            &mut scratch.ring[..rw],
-            1.0,
-            &mut scratch.lo,
-            &mut scratch.hi,
-            kernel,
-        );
+        if all_zero {
+            scratch.ring[..rw].fill(0.0);
+        } else {
+            synth_row(
+                lo_row,
+                hi_row,
+                &mut scratch.ring[..rw],
+                1.0,
+                &mut scratch.lo,
+                &mut scratch.hi,
+                kernel,
+            );
+        }
         if let Some(start) = row_start {
             *horizontal_ns = horizontal_ns
                 .saturating_add(u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX));
@@ -681,7 +1507,8 @@ fn step_next_row_97<'s>(
         advance_step_97(
             source,
             hl,
-            lh_hh,
+            lh,
+            hh,
             rw,
             rh,
             sn,
@@ -697,31 +1524,36 @@ fn step_next_row_97<'s>(
 }
 
 #[inline]
+#[allow(clippy::too_many_arguments)]
 fn input_row_slices_97<'a>(
     source: LlSource<'a>,
     hl: LlSource<'a>,
-    lh_hh: LlSource<'a>,
+    lh: LlSource<'a>,
+    hh: LlSource<'a>,
     rw: usize,
     sn: usize,
     r: usize,
-) -> (&'a [f32], &'a [f32]) {
+    zero_row: &'a [f32],
+) -> (&'a [f32], &'a [f32], bool) {
     let dn = rw - sn;
     if r.is_multiple_of(2) {
         let i = r / 2;
-        let lo = &source.rows[i * source.stride..i * source.stride + sn];
-        let hi = if dn > 0 {
-            &hl.rows[i * hl.stride..i * hl.stride + dn]
+        let (lo, lo_z) = source.row(i, sn, zero_row);
+        let (hi, hi_z) = if dn > 0 {
+            hl.row(i, dn, zero_row)
         } else {
-            &[]
+            (&[] as &[f32], true)
         };
-        (lo, hi)
+        (lo, hi, lo_z && hi_z)
     } else {
         let j = (r - 1) / 2;
-        let base = j * lh_hh.stride;
-        (
-            &lh_hh.rows[base..base + sn],
-            &lh_hh.rows[base + sn..base + rw],
-        )
+        let (lo, lo_z) = lh.row(j, sn, zero_row);
+        let (hi, hi_z) = if dn > 0 {
+            hh.row(j, dn, zero_row)
+        } else {
+            (&[] as &[f32], true)
+        };
+        (lo, hi, lo_z && hi_z)
     }
 }
 
@@ -729,7 +1561,8 @@ fn input_row_slices_97<'a>(
 fn advance_step_97(
     source: LlSource<'_>,
     hl: LlSource<'_>,
-    lh_hh: LlSource<'_>,
+    lh: LlSource<'_>,
+    hh: LlSource<'_>,
     rw: usize,
     rh: usize,
     sn: usize,
@@ -742,24 +1575,34 @@ fn advance_step_97(
     let r = *step;
     *step += 1;
     if r < rh {
-        let (lo_row, hi_row) = input_row_slices_97(source, hl, lh_hh, rw, sn, r);
+        let (lo_row, hi_row, all_zero) =
+            input_row_slices_97(source, hl, lh, hh, rw, sn, r, &scratch.zero_row);
         let row_scale = if r.is_multiple_of(2) { K } else { INV_K };
         let row_start = timed.then(std::time::Instant::now);
         let slot = (r % RING) * rw;
-        synth_row(
-            lo_row,
-            hi_row,
-            &mut scratch.ring[slot..slot + rw],
-            row_scale,
-            &mut scratch.lo,
-            &mut scratch.hi,
-            kernel,
-        );
+        if all_zero {
+            scratch.ring[slot..slot + rw].fill(0.0);
+        } else {
+            synth_row(
+                lo_row,
+                hi_row,
+                &mut scratch.ring[slot..slot + rw],
+                row_scale,
+                &mut scratch.lo,
+                &mut scratch.hi,
+                kernel,
+            );
+        }
         if let Some(start) = row_start {
             *horizontal_ns = horizontal_ns
                 .saturating_add(u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX));
         }
     }
+    lift_vertical_97(&mut scratch.ring, rw, rh, r, kernel);
+}
+
+#[inline]
+fn lift_vertical_97(ring: &mut [f32], rw: usize, rh: usize, r: usize, kernel: Kernel) {
     let mirror = |x: isize| -> usize {
         if x < 0 {
             (-x) as usize
@@ -783,7 +1626,7 @@ fn advance_step_97(
         let target = (x as usize % RING) * rw;
         let above = (mirror(x - 1) % RING) * rw;
         let below = (mirror(x + 1) % RING) * rw;
-        lift_ring_row(&mut scratch.ring, rw, target, above, below, coeff, kernel);
+        lift_ring_row(ring, rw, target, above, below, coeff, kernel);
     }
 }
 
@@ -899,6 +1742,7 @@ fn lift_row(target: &mut [f32], left: &[f32], right: &[f32], coeff: f32, kernel:
         Kernel::Scalar => super::irrev97::lift_row(target, left, right, coeff, false),
         Kernel::Wide => super::irrev97::lift_row(target, left, right, coeff, true),
         Kernel::Avx2 => avx2::lift_row(target, left, right, coeff),
+        Kernel::Neon => neon::lift_row(target, left, right, coeff),
     }
 }
 
@@ -907,6 +1751,10 @@ fn scale_into(out: &mut [f32], input: &[f32], scale: f32, kernel: Kernel) {
     debug_assert_eq!(out.len(), input.len());
     if kernel == Kernel::Avx2 {
         avx2::scale_into(out, input, scale);
+        return;
+    }
+    if kernel == Kernel::Neon {
+        neon::scale_into(out, input, scale);
         return;
     }
     let mut i = 0usize;
@@ -935,6 +1783,10 @@ fn interleave_scaled(lo: &[f32], hi: &[f32], out: &mut [f32], scale: f32, kernel
         avx2::interleave_scaled(lo, hi, out, scale);
         return;
     }
+    if kernel == Kernel::Neon {
+        neon::interleave_scaled(lo, hi, out, scale);
+        return;
+    }
     let mut i = 0usize;
     #[cfg(feature = "simd")]
     if kernel == Kernel::Wide {
@@ -961,40 +1813,83 @@ fn interleave_scaled(lo: &[f32], hi: &[f32], out: &mut [f32], scale: f32, kernel
     }
 }
 
-/// The row kernels compiled with AVX2 enabled: plain loops that LLVM
-/// vectorises to 256-bit lanes, with the same per-sample operation order as
-/// the scalar and `wide` paths (no fused multiply-add: only `avx2` is
-/// enabled), so the results are bit-identical.
+/// Explicit non-FMA AVX2 row kernels (`_mm256_mul_ps` + `_mm256_add_ps`, no
+/// `fma` target feature) so results are bit-identical to scalar and `wide`.
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 mod avx2 {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+
     #[target_feature(enable = "avx2")]
     unsafe fn lift_row_impl(target: &mut [f32], left: &[f32], right: &[f32], coeff: f32) {
         let n = target.len().min(left.len()).min(right.len());
-        let (target, left, right) = (&mut target[..n], &left[..n], &right[..n]);
-        for x in 0..n {
+        let coeff_v = _mm256_set1_ps(coeff);
+        let mut x = 0usize;
+        while x + 8 <= n {
+            // SAFETY: `x + 8 <= n` for all three slices.
+            unsafe {
+                let t = _mm256_loadu_ps(target.as_ptr().add(x));
+                let l = _mm256_loadu_ps(left.as_ptr().add(x));
+                let r = _mm256_loadu_ps(right.as_ptr().add(x));
+                let res = _mm256_add_ps(t, _mm256_mul_ps(coeff_v, _mm256_add_ps(l, r)));
+                _mm256_storeu_ps(target.as_mut_ptr().add(x), res);
+            }
+            x += 8;
+        }
+        while x < n {
             target[x] += coeff * (left[x] + right[x]);
+            x += 1;
         }
     }
 
     #[target_feature(enable = "avx2")]
     unsafe fn scale_into_impl(out: &mut [f32], input: &[f32], scale: f32) {
         let n = out.len().min(input.len());
-        let (out, input) = (&mut out[..n], &input[..n]);
-        for x in 0..n {
+        let scale_v = _mm256_set1_ps(scale);
+        let mut x = 0usize;
+        while x + 8 <= n {
+            // SAFETY: `x + 8 <= n` for both slices.
+            unsafe {
+                let v = _mm256_loadu_ps(input.as_ptr().add(x));
+                _mm256_storeu_ps(out.as_mut_ptr().add(x), _mm256_mul_ps(v, scale_v));
+            }
+            x += 8;
+        }
+        while x < n {
             out[x] = input[x] * scale;
+            x += 1;
         }
     }
 
     #[target_feature(enable = "avx2")]
     unsafe fn interleave_scaled_impl(lo: &[f32], hi: &[f32], out: &mut [f32], scale: f32) {
         let dn = hi.len().min(lo.len());
-        let (pairs, tail) = out.split_at_mut((2 * dn).min(out.len()));
-        for (i, pair) in pairs.chunks_exact_mut(2).enumerate() {
-            pair[0] = lo[i] * scale;
-            pair[1] = hi[i] * scale;
+        let scale_v = _mm256_set1_ps(scale);
+        let mut i = 0usize;
+        while i + 8 <= dn && 2 * i + 16 <= out.len() {
+            // SAFETY: `i + 8 <= dn` and `2 * i + 16 <= out.len()`.
+            unsafe {
+                let l = _mm256_mul_ps(_mm256_loadu_ps(lo.as_ptr().add(i)), scale_v);
+                let h = _mm256_mul_ps(_mm256_loadu_ps(hi.as_ptr().add(i)), scale_v);
+                let u0 = _mm256_unpacklo_ps(l, h);
+                let u1 = _mm256_unpackhi_ps(l, h);
+                let out0 = _mm256_permute2f128_ps(u0, u1, 0x20);
+                let out1 = _mm256_permute2f128_ps(u0, u1, 0x31);
+                let dst = out.as_mut_ptr().add(2 * i);
+                _mm256_storeu_ps(dst, out0);
+                _mm256_storeu_ps(dst.add(8), out1);
+            }
+            i += 8;
         }
-        if let (Some(last), Some(&value)) = (tail.first_mut(), lo.get(dn)) {
-            *last = value * scale;
+        while i < dn && 2 * i + 1 < out.len() {
+            out[2 * i] = lo[i] * scale;
+            out[2 * i + 1] = hi[i] * scale;
+            i += 1;
+        }
+        if lo.len() > dn && 2 * dn < out.len() {
+            out[2 * dn] = lo[dn] * scale;
         }
     }
 
@@ -1020,6 +1915,39 @@ mod avx2 {
 /// match arms stay total.
 #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
 mod avx2 {
+    pub(super) fn lift_row(target: &mut [f32], left: &[f32], right: &[f32], coeff: f32) {
+        super::super::irrev97::lift_row(target, left, right, coeff, false)
+    }
+
+    pub(super) fn scale_into(out: &mut [f32], input: &[f32], scale: f32) {
+        super::scale_into(out, input, scale, crate::simd::Kernel::Scalar)
+    }
+
+    pub(super) fn interleave_scaled(lo: &[f32], hi: &[f32], out: &mut [f32], scale: f32) {
+        super::interleave_scaled(lo, hi, out, scale, crate::simd::Kernel::Scalar)
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+mod neon {
+    #[inline]
+    pub(super) fn lift_row(target: &mut [f32], left: &[f32], right: &[f32], coeff: f32) {
+        crate::simd::neon::dwt97_lift_row(target, left, right, coeff)
+    }
+
+    #[inline]
+    pub(super) fn scale_into(out: &mut [f32], input: &[f32], scale: f32) {
+        crate::simd::neon::dwt97_scale_into(out, input, scale)
+    }
+
+    #[inline]
+    pub(super) fn interleave_scaled(lo: &[f32], hi: &[f32], out: &mut [f32], scale: f32) {
+        crate::simd::neon::dwt97_interleave_scaled(lo, hi, out, scale)
+    }
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+mod neon {
     pub(super) fn lift_row(target: &mut [f32], left: &[f32], right: &[f32], coeff: f32) {
         super::super::irrev97::lift_row(target, left, right, coeff, false)
     }
@@ -1109,9 +2037,9 @@ mod tests {
             let split = crate::dwt::SplitSubbands {
                 width,
                 height,
-                coarse,
-                hl1,
-                lh_hh1,
+                coarse: crate::dwt::SubbandBuf::Plane(coarse),
+                hl1: crate::dwt::SubbandBuf::Plane(hl1),
+                lh_hh1: crate::dwt::SubbandBuf::Plane(lh_hh1),
             };
             let split_out = super::inverse_97_2d_even_split(split, levels, kernel, None);
             assert_bits(
@@ -1201,5 +2129,75 @@ mod tests {
         let out = inverse_97_2d_even(data, 64, 48, 3, Kernel::Scalar, Some(&mut timing));
         assert_eq!(out.len(), 64 * 48);
         assert_eq!(timing.level_ns.len(), 3);
+    }
+
+    #[test]
+    fn strip_blocked_97_bit_identical_around_strip_w_boundaries() {
+        let kernels = Kernel::available();
+        let widths = [
+            255usize, 256, 257, 258, 259, 260, 261, 262, 263, 264, 265, 511, 512, 513, 514, 515,
+            600, 1025,
+        ];
+        for &width in &widths {
+            for &(height, levels) in &[(1usize, 1u8), (2, 1), (13, 3), (37, 5)] {
+                let seed = (width * 97 + height * 13 + usize::from(levels)) as u32;
+                let (original, reference) = reference(width, height, levels, seed);
+                for &kernel in &kernels {
+                    check_strip_97_kernel(&original, &reference, width, height, levels, kernel);
+                }
+            }
+        }
+    }
+
+    fn check_strip_97_kernel(
+        original: &[f32],
+        reference: &[f32],
+        width: usize,
+        height: usize,
+        levels: u8,
+        kernel: Kernel,
+    ) {
+        let mono = inverse_97_2d_even(original.to_vec(), width, height, levels, kernel, None);
+        assert_eq!(mono, reference, "strip mono {width}x{height} L={levels} {kernel:?}");
+        let sn = width.div_ceil(2);
+        let dn = width - sn;
+        let sv = height.div_ceil(2);
+        let dv = height - sv;
+        let mut coarse = vec![0.0f32; sn * sv];
+        let mut hl1 = vec![0.0f32; dn * sv];
+        let mut lh_hh1 = vec![0.0f32; width * dv];
+        for y in 0..sv {
+            coarse[y * sn..(y + 1) * sn].copy_from_slice(&original[y * width..y * width + sn]);
+            if dn > 0 {
+                hl1[y * dn..(y + 1) * dn]
+                    .copy_from_slice(&original[y * width + sn..(y + 1) * width]);
+            }
+        }
+        if dv > 0 {
+            lh_hh1.copy_from_slice(&original[sv * width..]);
+        }
+        let split = crate::dwt::SplitSubbands {
+            width,
+            height,
+            coarse: crate::dwt::SubbandBuf::Plane(coarse),
+            hl1: crate::dwt::SubbandBuf::Plane(hl1),
+            lh_hh1: crate::dwt::SubbandBuf::Plane(lh_hh1),
+        };
+        let split_out = super::inverse_97_2d_even_split(split, levels, kernel, None);
+        assert_eq!(split_out, reference, "strip split {width}x{height} L={levels} {kernel:?}");
+        if height >= 10 {
+            let first_row = height / 3;
+            let prefix =
+                super::inverse_97_2d_even_but_last(original.to_vec(), width, height, levels, kernel, None);
+            let mut scratch = super::LevelSynthScratch::new();
+            let mut synth = prefix.final_level_with_scratch(kernel, first_row, &mut scratch);
+            for y in first_row..height {
+                assert_eq!(
+                    synth.next_row(),
+                    &reference[y * width..(y + 1) * width],
+                    "strip band {width}x{height} row={y} {kernel:?}"
+                );
+            }
+        }
     }
 }

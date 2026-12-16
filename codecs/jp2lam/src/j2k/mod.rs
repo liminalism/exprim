@@ -27,11 +27,26 @@ pub(crate) const MARKER_PPT: u16 = 0xff61;
 pub(crate) const MARKER_CRG: u16 = 0xff63;
 
 pub(crate) fn build_main_header_segments(plan: &EncodingPlan) -> Result<Vec<Vec<u8>>> {
-    Ok(vec![
+    let mut segments = vec![
         markers::encode_siz(plan)?,
         markers::encode_cod(plan),
         markers::encode_qcd(plan)?,
-    ])
+    ];
+    let base_quant = plan.component_quants.first();
+    for component in 1..usize::from(plan.component_count) {
+        let comp_transform = plan.component_transform(component);
+        if comp_transform != plan.transform {
+            segments.push(markers::encode_coc(plan, component, comp_transform)?);
+        }
+        if let (Some(base), Some(quant)) = (base_quant, plan.component_quants.get(component))
+            && (quant.style != base.style
+                || quant.guard_bits != base.guard_bits
+                || quant.subband_quants != base.subband_quants)
+        {
+            segments.push(markers::encode_qcc(plan, component, quant)?);
+        }
+    }
+    Ok(segments)
 }
 
 #[cfg(test)]

@@ -6,6 +6,9 @@ rust-version = "1.97"
 license = "MIT OR Apache-2.0"
 description = "Audited C ABI for exprim print inspection, preflight, proofing, and plate rendering"
 repository = "https://github.com/liminalism/exprim"
+readme = "../../README.md"
+keywords = ["pdf", "ffi", "c-api", "prepress", "print"]
+categories = ["api-bindings", "graphics", "rendering"]
 
 # This crate is the single audited C ABI boundary in the workspace and
 # therefore defines its own lint table rather than inheriting `unsafe_code`.

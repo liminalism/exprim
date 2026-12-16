@@ -450,11 +450,11 @@ impl<'a> Predictor<'a> {
         if image.smask_in_data == 2 {
             return Err("premultiplied JPEG 2000 colour samples".into());
         }
-        if image.bits_per_component != 8 {
-            return Err("codec cannot preserve authored sample precision".into());
-        }
         let channels =
             numeric_components(page.document, space, ctx).ok_or("unknown source channel count")?;
+        if image.bits_per_component != 8 && !(image.bits_per_component == 16 && channels == 1) {
+            return Err("codec cannot preserve authored sample precision".into());
+        }
         let family = match space.family.as_ref() {
             b"DeviceGray" => ColorSpaceFamily::DeviceGray,
             b"DeviceRGB" => ColorSpaceFamily::DeviceRgb,
@@ -503,10 +503,14 @@ impl<'a> Predictor<'a> {
             )
             .map_err(display)?;
         decoded.validate(&limits).map_err(display)?;
-        let agrees = matches!(
-            (decoded.format, channels),
-            (DecodedFormat::Gray8, 1) | (DecodedFormat::Rgb8, 3) | (DecodedFormat::Cmyk8, 4)
-        );
+        let agrees = match image.bits_per_component {
+            8 => matches!(
+                (decoded.format, channels),
+                (DecodedFormat::Gray8, 1) | (DecodedFormat::Rgb8, 3) | (DecodedFormat::Cmyk8, 4)
+            ),
+            16 => decoded.format == DecodedFormat::Gray16 && channels == 1,
+            _ => false,
+        };
         if !agrees || (decoded.width, decoded.height) != (width, height) {
             return Err(
                 "codec output differs from authored image geometry or channel count".into(),

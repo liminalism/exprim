@@ -252,6 +252,28 @@ pub fn build_contrast_mask_map_from_luma_u8(
     height: usize,
     params: ContrastMaskParams,
 ) -> ContrastMaskMap {
+    build_contrast_mask_map_with_polarity(luma, width, height, params, false)
+}
+
+/// Build contrast mask map from subtractive ink density (`0` = paper white,
+/// `255` = full ink), adapting the paper-white truncation ceiling to low-ink
+/// blocks (`255 - mean_ink > 210.0`) rather than high-code shadow blocks.
+pub fn build_contrast_mask_map_from_subtractive_ink_u8(
+    ink: &[u8],
+    width: usize,
+    height: usize,
+    params: ContrastMaskParams,
+) -> ContrastMaskMap {
+    build_contrast_mask_map_with_polarity(ink, width, height, params, true)
+}
+
+fn build_contrast_mask_map_with_polarity(
+    samples: &[u8],
+    width: usize,
+    height: usize,
+    params: ContrastMaskParams,
+    subtractive: bool,
+) -> ContrastMaskMap {
     let blocks_x = width.div_ceil(8);
     let blocks_y = height.div_ceil(8);
 
@@ -260,14 +282,19 @@ pub fn build_contrast_mask_map_from_luma_u8(
 
     for by in 0..blocks_y {
         for bx in 0..blocks_x {
-            let block = gather_luma_block8x8_edge_replicate(luma, width, height, bx * 8, by * 8);
-            let mean_luma = block.iter().sum::<f64>() / 64.0;
+            let block = gather_luma_block8x8_edge_replicate(samples, width, height, bx * 8, by * 8);
+            let mean_sample = block.iter().sum::<f64>() / 64.0;
+            let mean_reflectance = if subtractive {
+                255.0 - mean_sample
+            } else {
+                mean_sample
+            };
             let coeffs = dct8x8_luma(&block);
             let ew = weighted_dct_energy(&coeffs);
             let delta = quadrant_variance_delta(&block, params.variance_epsilon);
             let masking_energy = ew * delta / params.masking_divisor;
 
-            raw_blocks.push((ew, delta, masking_energy, mean_luma));
+            raw_blocks.push((ew, delta, masking_energy, mean_reflectance));
             energies.push(masking_energy);
         }
     }
@@ -276,20 +303,21 @@ pub fn build_contrast_mask_map_from_luma_u8(
 
     let masks = raw_blocks
         .into_iter()
-        .map(|(ew, delta, masking_energy, mean_luma)| {
+        .map(|(ew, delta, masking_energy, mean_reflectance)| {
             let normalized = masking_energy / (masking_energy + normalizer);
             let raw_visibility = 1.0 / (1.0 + params.strength * normalized * 4.0);
             let mut visibility_weight =
                 raw_visibility.clamp(params.min_visibility_weight, params.max_visibility_weight);
 
-            // Near-white override: PCRD should truncate white-region blocks to zero
+            // Near-white override: PCRD should truncate paper-white blocks to zero
             // passes so they decode as pure white rather than retaining wavelet ringing
-            // from adjacent content edges. Luma 210→250 fades the ceiling down to
-            // white_min_visibility.
+            // from adjacent content edges. Reflectance 210→250 fades the ceiling down
+            // to white_min_visibility.
             const WHITE_START: f64 = 210.0;
             const WHITE_END: f64 = 250.0;
-            if mean_luma > WHITE_START {
-                let fade = ((mean_luma - WHITE_START) / (WHITE_END - WHITE_START)).clamp(0.0, 1.0);
+            if mean_reflectance > WHITE_START {
+                let fade = ((mean_reflectance - WHITE_START) / (WHITE_END - WHITE_START))
+                    .clamp(0.0, 1.0);
                 let white_ceil = params.min_visibility_weight * (1.0 - fade)
                     + params.white_min_visibility * fade;
                 visibility_weight = visibility_weight.min(white_ceil);
@@ -428,5 +456,19 @@ mod tests {
         // A perfect vertical split has high whole-block variance but low
         // within-quadrant variance, so delta should be low.
         assert!(delta < 0.2);
+    }
+
+    #[test]
+    fn b5_subtractive_ink_mask_discounts_paper_white_and_preserves_dark_shadow() {
+        let params = ContrastMaskParams::default();
+        let paper_white = [0u8; 64]; // C=M=Y=K=0 -> 0 ink
+        let dark_shadow = [240u8; 64]; // heavy ink
+        let m_white = build_contrast_mask_map_from_subtractive_ink_u8(&paper_white, 8, 8, params);
+        let m_dark = build_contrast_mask_map_from_subtractive_ink_u8(&dark_shadow, 8, 8, params);
+        assert!(
+            (m_white.get(0, 0).unwrap().visibility_weight - params.white_min_visibility).abs()
+                < 1e-9
+        );
+        assert!(m_dark.get(0, 0).unwrap().visibility_weight >= params.min_visibility_weight);
     }
 }

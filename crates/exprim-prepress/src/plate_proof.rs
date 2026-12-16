@@ -1788,26 +1788,7 @@ fn render_process_tac_buffer(
                 y_plane[pixel],
                 k_plane[pixel],
             ]));
-            if tac_units > limit_units {
-                writer.push_rgb16([240 * 257, 24 * 257, 96 * 257]);
-            } else {
-                match format {
-                    ProofFormat::Rgb8 => {
-                        let drop = (tac_units * 207 + limit_units / 2)
-                            .checked_div(limit_units)
-                            .map_or(0, |value| value.min(207) as u8);
-                        let gray = 255 - drop;
-                        writer.push_rgb8([gray, gray, gray]);
-                    }
-                    ProofFormat::Rgb16 | ProofFormat::RgbF16 => {
-                        let drop = (u64::from(tac_units) * 53_199 + u64::from(limit_units) / 2)
-                            .checked_div(u64::from(limit_units))
-                            .map_or(0, |value| value.min(53_199) as u16);
-                        let gray = u16::MAX - drop;
-                        writer.push_rgb16([gray, gray, gray]);
-                    }
-                }
-            }
+            push_tac_pixel(&mut writer, format, tac_units, limit_units);
         }
         offset = end;
     }
@@ -1838,6 +1819,34 @@ fn render_process_tac_buffer(
             ),
         },
     })
+}
+
+fn push_tac_pixel(
+    writer: &mut ProofPixelWriter,
+    format: ProofFormat,
+    tac_units: u32,
+    limit_units: u32,
+) {
+    if tac_units > limit_units {
+        writer.push_rgb16([240 * 257, 24 * 257, 96 * 257]);
+        return;
+    }
+    match format {
+        ProofFormat::Rgb8 => {
+            let drop = (tac_units * 207 + limit_units / 2)
+                .checked_div(limit_units)
+                .map_or(0, |value| value.min(207) as u8);
+            let gray = 255 - drop;
+            writer.push_rgb8([gray, gray, gray]);
+        }
+        ProofFormat::Rgb16 | ProofFormat::RgbF16 => {
+            let drop = (u64::from(tac_units) * 53_199 + u64::from(limit_units) / 2)
+                .checked_div(u64::from(limit_units))
+                .map_or(0, |value| value.min(53_199) as u16);
+            let gray = u16::MAX - drop;
+            writer.push_rgb16([gray, gray, gray]);
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2330,10 +2339,12 @@ fn draw_inventory_plates(draw: &crate::DrawInventory) -> Vec<String> {
         if family == "DeviceCMYK"
             && let [c, m, y, k] = paint.components.as_slice()
         {
-            for (&val, name) in [c, m, y, k].into_iter().zip(PROCESS_PLATES) {
-                if val > 0.0 {
-                    push_unique(name);
-                }
+            for name in [c, m, y, k]
+                .into_iter()
+                .zip(PROCESS_PLATES)
+                .filter_map(|(&val, name)| (val > 0.0).then_some(name))
+            {
+                push_unique(name);
             }
         } else if family == "DeviceGray"
             && let [gray] = paint.components.as_slice()

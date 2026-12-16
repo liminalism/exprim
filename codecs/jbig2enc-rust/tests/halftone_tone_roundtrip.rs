@@ -175,3 +175,32 @@ fn tone_ramp_is_unbiased() {
         check_uniform(ink as u8, 64, 64, 0.035);
     }
 }
+
+/// B13 & H1: `N = M*M + 1` screens (`4x4 N=17`, `8x8 DualDot N=65`, `Rotated45 (3,3) N=19`)
+/// represent exact 50% midtone with zero quantization error.
+#[test]
+fn exact_50_percent_midtone_across_screens() {
+    use jbig2enc_rust::Polarity;
+    use jbig2enc_rust::jbig2halftone::{HalftoneOptions, HalftonePreset, encode_halftone_gray8};
+
+    let (w, h) = (64u32, 64u32);
+    // Use Polarity::ZeroIsBlack with value 128 (~49.8% ink) or Polarity::OneIsBlack
+    // with exact 8/16 (127 or 128 -> check within 1/255 = 0.004!).
+    // With N=17 (8/16) and N=65 (32/64) and N=19 (9/18), 0.5 ink maps to exact 50% coverage.
+    let gray = vec![128u8; (w * h) as usize];
+    for preset in [
+        HalftonePreset::Default4x4,
+        HalftonePreset::DualDot8x8,
+        HalftonePreset::Rotated45,
+    ] {
+        let opts = HalftoneOptions::from_preset(preset).with_polarity(Polarity::OneIsBlack);
+        let res = encode_halftone_gray8(w, h, &gray, w as usize, &opts, true).unwrap();
+        let black = decoded_black(res.global_data.as_deref().unwrap(), &res.page_data, w, h);
+        let frac = black as f64 / (w * h) as f64;
+        assert!(
+            (frac - 0.5).abs() <= 0.01,
+            "preset {:?}: expected ~0.500 midtone, got {frac:.4}",
+            preset
+        );
+    }
+}

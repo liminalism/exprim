@@ -10,7 +10,11 @@ use crate::encode::context::EncodeContext;
 use crate::encode::profile_enter;
 use crate::error::{Jp2LamError, Result};
 use crate::j2k::{CodestreamParts, TilePart, TilePartHeader, build_main_header_segments};
-use crate::model::{OutputFormat, SamplePrecision};
+use crate::model::{
+    ColorEncoding, ColorSpace, ExtendedColorEncoding, ExtendedIccComponentModel, OutputFormat,
+    SamplePrecision,
+};
+use crate::perceptual::contrast_mask::build_contrast_mask_map_from_subtractive_ink_u8;
 use crate::perceptual::{
     ContrastMaskMap, ContrastMaskParams, build_contrast_mask_map_from_luma_u8,
 };
@@ -242,7 +246,7 @@ impl NativeBackend {
             dwt.height,
             dwt.levels,
             precision,
-            &context.plan.subband_quants,
+            context.plan.component_subband_quants(dwt.component_index),
             dwt.x0,
             dwt.y0,
         )?;
@@ -261,8 +265,12 @@ impl NativeBackend {
             context.plan.lane,
             EncodeLane::GrayLossless
                 | EncodeLane::RgbLossless
+                | EncodeLane::CmykLossless
+                | EncodeLane::MultiComponentLossless
                 | EncodeLane::GrayLossy
                 | EncodeLane::RgbLossy
+                | EncodeLane::CmykLossy
+                | EncodeLane::MultiComponentLossy
         )
     }
 
@@ -311,7 +319,10 @@ impl NativeBackend {
             ));
         }
 
-        if matches!(context.plan.transform, WaveletTransform::Irreversible97) {
+        if matches!(
+            context.plan.component_transform(component_index),
+            WaveletTransform::Irreversible97
+        ) {
             return self.prepare_component_coefficients_97_rect(
                 context,
                 component_index,
@@ -415,21 +426,28 @@ impl NativeBackend {
             .get(component_index)
             .map(|c| c.precision)
             .unwrap_or(8);
-        let guard_bits = context.plan.guard_bits;
-        let effective_precision = if native_use_mct(&context.plan) && component_index > 0 {
-            if matches!(context.plan.transform, WaveletTransform::Reversible53) {
-                precision + 1
-            } else {
-                precision
-            }
+        let guard_bits = context
+            .plan
+            .component_quants
+            .get(component_index)
+            .map(|q| q.guard_bits)
+            .unwrap_or(context.plan.guard_bits);
+        let comp_transform = context.plan.component_transform(component_index);
+        let effective_precision = if native_use_mct(&context.plan)
+            && matches!(component_index, 1 | 2)
+            && matches!(comp_transform, WaveletTransform::Reversible53)
+        {
+            precision + 1
         } else {
             precision
         };
 
-        let encoded = match context.plan.quantization_style {
+        let quant_style = context.plan.component_quant_style(component_index);
+        let subband_quants = context.plan.component_subband_quants(component_index);
+        let encoded = match quant_style {
             QuantizationStyle::NoQuantization => {
                 t1::encode_component_coefficients_for_tile_with_max_bitplanes(
-                    &coefficients,
+                    coefficients,
                     tile_index,
                     component_index as u16,
                     context.plan.code_block_size,
@@ -439,15 +457,13 @@ impl NativeBackend {
             }
             QuantizationStyle::ScalarExpounded => {
                 t1::encode_component_coefficients_for_tile_with_max_bitplanes(
-                    &coefficients,
+                    coefficients,
                     tile_index,
                     component_index as u16,
                     context.plan.code_block_size,
                     context.plan.code_block_style,
                     |resolution, band| {
-                        context
-                            .plan
-                            .subband_quants
+                        subband_quants
                             .iter()
                             .find(|quant| quant.resolution == resolution && quant.band == band)
                             .map(|quant| {
@@ -576,7 +592,9 @@ impl NativeBackend {
 
         let component_count = context.plan.component_count as usize;
 
-        if native_use_mct(&context.plan) {
+        if native_use_mct(&context.plan)
+            && matches!(context.plan.transform, WaveletTransform::Irreversible97)
+        {
             return self.prepare_tier1_encoded_mct_components_rect(
                 context,
                 0,
@@ -667,7 +685,9 @@ impl NativeBackend {
             ));
         }
 
-        let mut encoded = if native_use_mct(&context.plan) {
+        let mut encoded = if native_use_mct(&context.plan)
+            && matches!(context.plan.transform, WaveletTransform::Irreversible97)
+        {
             self.prepare_tier1_encoded_mct_components_rect(
                 context,
                 tile.tile_index,
@@ -737,7 +757,9 @@ impl NativeBackend {
         // G); any component after them - an alpha channel - is coded on its
         // own like a gray plane.
         let mut stored = Vec::with_capacity(context.plan.component_count as usize);
-        let first_plain = if native_use_mct(&context.plan) {
+        let first_plain = if native_use_mct(&context.plan)
+            && matches!(context.plan.transform, WaveletTransform::Irreversible97)
+        {
             self.visit_tier1_encoded_mct_components_rect(
                 context,
                 tile.tile_index,
@@ -794,7 +816,7 @@ impl NativeBackend {
         if native_use_mct(&context.plan) {
             let inputs =
                 IctTileInputs::load(context, tile.x0, tile.y0, tile.width(), tile.height())?;
-            let mut components = Vec::with_capacity(3);
+            let mut components = Vec::with_capacity(context.plan.components.len());
             for component_index in 0..3 {
                 let data = inputs.output_component(component_index)?;
                 components.push(self.forward_dwt_97_from_input(
@@ -804,6 +826,27 @@ impl NativeBackend {
                     tile.y0,
                     tile.width(),
                     tile.height(),
+                    data,
+                )?);
+            }
+            for (component_index, component) in context.plan.components.iter().enumerate().skip(3)
+            {
+                let tc = tile_component_rect(&tile, component_index as u16, component);
+                let data = irreversible_input_component_rect(
+                    context,
+                    component_index,
+                    tc.x0,
+                    tc.y0,
+                    tc.width(),
+                    tc.height(),
+                )?;
+                components.push(self.forward_dwt_97_from_input(
+                    context,
+                    component_index,
+                    tc.x0,
+                    tc.y0,
+                    tc.width(),
+                    tc.height(),
                     data,
                 )?);
             }
@@ -873,7 +916,13 @@ impl NativeBackend {
         context: &EncodeContext<'_>,
         tile_rects: &[TileRect],
     ) -> Result<Option<Vec<UnquantizedTileDwt>>> {
-        if !matches!(context.plan.transform, WaveletTransform::Irreversible97) {
+        let all_97 = (0..usize::from(context.plan.component_count)).all(|c| {
+            matches!(
+                context.plan.component_transform(c),
+                WaveletTransform::Irreversible97
+            )
+        });
+        if !all_97 {
             return Ok(None);
         }
         if !unquantized_dwt_cache_fits(&context.plan, tile_rects) {
@@ -955,25 +1004,40 @@ impl NativeBackend {
         })
     }
 
+    #[allow(dead_code)]
     pub(crate) fn prepare_codestream_bytes(&self, context: &EncodeContext<'_>) -> Result<Vec<u8>> {
         let _p = crate::encode::profile_enter("prepare_codestream_bytes");
-        if context.plan.perceptual.is_some() {
-            return self.encode_perceptual_bytes(context);
-        }
-        let parts = self.prepare_codestream_parts(context)?;
-        parts.encode(&native_emit_plan(&context.plan))
+        let (parts, emit_plan) = self.prepare_codestream_parts_and_plan(context)?;
+        parts.encode(&emit_plan)
     }
 
+    pub(crate) fn prepare_codestream_parts_and_plan(
+        &self,
+        context: &EncodeContext<'_>,
+    ) -> Result<(CodestreamParts, EncodingPlan)> {
+        let _p = crate::encode::profile_enter("prepare_codestream_parts_and_plan");
+        if context.plan.perceptual.is_some() {
+            let grid = tile_grid(&context.plan);
+            let tile_rects = grid.tile_rects();
+            let (tile_parts, winner_plan) =
+                self.search_perceptual_tile_parts(context, &tile_rects)?;
+            let emit_plan = native_emit_plan(&winner_plan);
+            let main_header_segments = build_main_header_segments(&emit_plan)?;
+            return Ok((
+                CodestreamParts {
+                    main_header_segments,
+                    tile_parts,
+                },
+                emit_plan,
+            ));
+        }
+        let parts = self.prepare_codestream_parts(context)?;
+        Ok((parts, native_emit_plan(&context.plan)))
+    }
+
+    #[allow(dead_code)]
     fn encode_perceptual_bytes(&self, context: &EncodeContext<'_>) -> Result<Vec<u8>> {
-        let grid = tile_grid(&context.plan);
-        let tile_rects = grid.tile_rects();
-        let (tile_parts, winner_plan) = self.search_perceptual_tile_parts(context, &tile_rects)?;
-        let emit_plan = native_emit_plan(&winner_plan);
-        let main_header_segments = build_main_header_segments(&emit_plan)?;
-        let parts = CodestreamParts {
-            main_header_segments,
-            tile_parts,
-        };
+        let (parts, emit_plan) = self.prepare_codestream_parts_and_plan(context)?;
         parts.encode(&emit_plan)
     }
 
@@ -1004,7 +1068,13 @@ impl NativeBackend {
         tile_rects: &[TileRect],
         dwt_cache: Option<&[UnquantizedTileDwt]>,
     ) -> Result<Option<crate::encode::ssim::SourceBands>> {
-        if !matches!(context.plan.transform, WaveletTransform::Irreversible97) {
+        let all_97 = (0..usize::from(context.plan.component_count)).all(|c| {
+            matches!(
+                context.plan.component_transform(c),
+                WaveletTransform::Irreversible97
+            )
+        });
+        if !all_97 {
             return Ok(None);
         }
         let mut near = 0u64;
@@ -1097,7 +1167,12 @@ impl NativeBackend {
         })?;
         // A display-resampled encode plans the downscaled image but owes its floor
         // to the original: score against that, conditioned into the same box.
-        let mut evaluator = StreamEvaluator::for_target(context.metric_source(), &target)?;
+        let mut evaluator = StreamEvaluator::for_target_with_encoding(
+            context.metric_source(),
+            &target,
+            &context.plan.extended_color_encoding,
+            context.linear_transform,
+        )?;
         let budget = QualityBudget::for_target(&target).max_evaluations();
         // The per-source term of the first-probe predictor, once per encode. The DWT
         // cache is a memory optimisation and must not change the winner, so the uncached
@@ -1117,6 +1192,12 @@ impl NativeBackend {
             plan.quality = quality;
             plan.subband_quants = plan.base_subband_quants.clone();
             apply_perceptual_quant_scale(&mut plan.subband_quants, scale);
+            for cq in &mut plan.component_quants {
+                if matches!(cq.style, QuantizationStyle::ScalarExpounded) {
+                    cq.subband_quants = cq.base_subband_quants.clone();
+                    apply_perceptual_quant_scale(&mut cq.subband_quants, scale);
+                }
+            }
             let rung_emit = native_emit_plan(&plan);
             let rung_headers = build_main_header_segments(&rung_emit)?;
             let rung_context = context.with_plan(plan.clone());
@@ -1137,11 +1218,8 @@ impl NativeBackend {
                 &mut finest_score,
             ) {
                 Ok((parts, score)) => {
-                    let encoded = CodestreamParts {
-                        main_header_segments: rung_headers,
-                        tile_parts: parts.clone(),
-                    };
-                    let bytes = complete_output_len(&rung_context, &rung_emit, &encoded)?;
+                    let bytes =
+                        complete_output_len_slices(&rung_context, &rung_emit, &rung_headers, &parts)?;
                     if best
                         .as_ref()
                         .is_none_or(|(best_bytes, _, _)| bytes < *best_bytes)
@@ -1717,7 +1795,7 @@ pub(crate) fn select_stored_tile_passes(
                 layout,
                 curves.len(),
                 context.plan.num_resolutions,
-                &context.plan.subband_quants,
+                context.plan.component_subband_quants(component_index),
                 precision,
                 pcrd_component_weight(context, component_index),
                 context.plan.quality,
@@ -1732,7 +1810,7 @@ pub(crate) fn select_stored_tile_passes(
                     layout,
                     baseline_curves.len(),
                     context.plan.num_resolutions,
-                    &context.plan.subband_quants,
+                    context.plan.component_subband_quants(component_index),
                     precision,
                     pcrd_component_weight(context, component_index),
                     context.plan.quality,
@@ -1937,7 +2015,7 @@ fn layer_stored_selections(
                 layout,
                 curves.len(),
                 context.plan.num_resolutions,
-                &context.plan.subband_quants,
+                context.plan.component_subband_quants(component_index),
                 precision,
                 pcrd_component_weight(context, component_index),
                 context.plan.quality,
@@ -2053,82 +2131,27 @@ fn select_perceptual_tile_parts(
     })?;
     let max_body = max_stored_body_bytes(stored_tiles).max(1);
 
-    struct Observation {
-        body: u32,
-        score: f64,
-        output_bytes: u64,
-        tile_parts: Vec<TilePart>,
-    }
-
-    /// A probe's (body, score).
-    type BodyScore = (u32, f64);
-
-    /// The smallest probe that meets `target_score` and the largest that
-    /// misses it.
-    fn bracket(
-        probed: &[Observation],
-        target_score: f64,
-    ) -> (Option<BodyScore>, Option<BodyScore>) {
-        let mut best_feasible: Option<(u32, f64)> = None;
-        let mut worst_infeasible: Option<(u32, f64)> = None;
-        for obs in probed {
-            if obs.score >= target_score {
-                if best_feasible.is_none_or(|(body, _)| obs.body < body) {
-                    best_feasible = Some((obs.body, obs.score));
-                }
-            } else if worst_infeasible.is_none_or(|(body, _)| obs.body > body) {
-                worst_infeasible = Some((obs.body, obs.score));
-            }
-        }
-        (best_feasible, worst_infeasible)
-    }
-
-    let mut probed: Vec<Observation> = Vec::new();
-
-    let probe = |body: u32,
-                 probed: &mut Vec<Observation>,
-                 evaluator: &mut crate::encode::ssim::StreamEvaluator|
-     -> Result<usize> {
-        let body = body.clamp(1, max_body);
-        if let Some(index) = probed.iter().position(|obs| obs.body == body) {
-            return Ok(index);
-        }
-        crate::encode::ssim::PERCEPTUAL_PROBES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-
-        let selections = select_stored_tile_passes(stored_tiles, context, Some(body))?;
-        let reconstruct_started = std::time::Instant::now();
-        let reconstructed = crate::encode::ssim_recon::reconstruct_stored_selection(
-            &context.plan,
-            context.image.colorspace,
-            stored_tiles,
-            &selections,
-            shared_store.as_ref(),
-        )?;
-        let reconstruct_millis =
-            u64::try_from(reconstruct_started.elapsed().as_millis()).unwrap_or(u64::MAX);
-        let observation = evaluator.score_image(&reconstructed, Some(reconstruct_millis))?;
-        let tile_parts =
-            build_stored_tile_parts(stored_tiles, selections, shared_store.clone(), context)?;
-        let parts = CodestreamParts {
-            main_header_segments: main_header_segments.to_vec(),
-            tile_parts: tile_parts.clone(),
-        };
-        let output_bytes = complete_output_len(context, emit_plan, &parts)?;
-        probed.push(Observation {
-            body,
-            score: observation.score,
-            output_bytes,
-            tile_parts,
-        });
-        Ok(probed.len() - 1)
-    };
+    let mut probed: Vec<PerceptualObservation> = Vec::new();
+    let mut best_winner: Option<(u64, f64, Vec<TilePart>)> = None;
 
     let ceiling_score = match safe_ceiling_for_rung(context.plan.quality) {
         // Target far enough below this rung's all-pass score: skip the ceiling probe and
         // aim from the corpus estimate. A miss still surfaces as UnderTargetWorkCap.
         Some(safe) if target.score <= safe => safe,
         _ => {
-            let ceiling = probe(max_body, &mut probed, evaluator)?;
+            let ceiling = probe_perceptual_body(
+                max_body,
+                max_body,
+                target.score,
+                stored_tiles,
+                context,
+                emit_plan,
+                main_header_segments,
+                &shared_store,
+                &mut probed,
+                &mut best_winner,
+                evaluator,
+            )?;
             *finest_score = finest_score.max(probed[ceiling].score);
             if probed[ceiling].score < target.score {
                 return Err(Jp2LamError::PerceptualTargetMissed {
@@ -2170,13 +2193,25 @@ fn select_perceptual_tile_parts(
         {
             break;
         }
-        let index = probe(next_body, &mut probed, evaluator)?;
+        let index = probe_perceptual_body(
+            next_body,
+            max_body,
+            target.score,
+            stored_tiles,
+            context,
+            emit_plan,
+            main_header_segments,
+            &shared_store,
+            &mut probed,
+            &mut best_winner,
+            evaluator,
+        )?;
         consecutive_infeasible = if probed[index].score >= target.score {
             0
         } else {
             consecutive_infeasible + 1
         };
-        let (best_feasible, worst_infeasible) = bracket(&probed, target.score);
+        let (best_feasible, worst_infeasible) = perceptual_bracket(&probed, target.score);
         if best_feasible.is_some_and(|(_, score)| score - target.score <= band) {
             break;
         }
@@ -2223,17 +2258,27 @@ fn select_perceptual_tile_parts(
     if !probed.iter().any(|obs| obs.score >= target.score)
         && !probed.iter().any(|obs| obs.body == max_body)
     {
-        let rescue = probe(max_body, &mut probed, evaluator)?;
+        let rescue = probe_perceptual_body(
+            max_body,
+            max_body,
+            target.score,
+            stored_tiles,
+            context,
+            emit_plan,
+            main_header_segments,
+            &shared_store,
+            &mut probed,
+            &mut best_winner,
+            evaluator,
+        )?;
         *finest_score = finest_score.max(probed[rescue].score);
     }
 
     let saturated = probed
         .iter()
         .any(|obs| obs.body == max_body && obs.score < target.score);
-    let winner = probed
-        .iter()
-        .filter(|obs| obs.score >= target.score)
-        .min_by_key(|obs| obs.output_bytes)
+    best_winner
+        .map(|(_, score, parts)| (parts, score))
         .ok_or_else(|| Jp2LamError::PerceptualTargetMissed {
             achieved: probed
                 .iter()
@@ -2245,8 +2290,88 @@ fn select_perceptual_tile_parts(
             } else {
                 "UnderTargetWorkCap"
             },
+        })
+}
+
+struct PerceptualObservation {
+    body: u32,
+    score: f64,
+    #[allow(dead_code)]
+    output_bytes: u64,
+}
+
+type BodyScore = (u32, f64);
+
+fn perceptual_bracket(
+    probed: &[PerceptualObservation],
+    target_score: f64,
+) -> (Option<BodyScore>, Option<BodyScore>) {
+    let mut best_feasible: Option<(u32, f64)> = None;
+    let mut worst_infeasible: Option<(u32, f64)> = None;
+    for obs in probed {
+        if obs.score >= target_score {
+            if best_feasible.is_none_or(|(body, _)| obs.body < body) {
+                best_feasible = Some((obs.body, obs.score));
+            }
+        } else if worst_infeasible.is_none_or(|(body, _)| obs.body > body) {
+            worst_infeasible = Some((obs.body, obs.score));
+        }
+    }
+    (best_feasible, worst_infeasible)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn probe_perceptual_body(
+    body: u32,
+    max_body: u32,
+    target_score: f64,
+    stored_tiles: &[(TileRect, Vec<StoredTier1Layout>)],
+    context: &EncodeContext<'_>,
+    emit_plan: &EncodingPlan,
+    main_header_segments: &[Vec<u8>],
+    shared_store: &SharedEncodedBlockStore,
+    probed: &mut Vec<PerceptualObservation>,
+    best_winner: &mut Option<(u64, f64, Vec<TilePart>)>,
+    evaluator: &mut crate::encode::ssim::StreamEvaluator,
+) -> Result<usize> {
+    let body = body.clamp(1, max_body);
+    if let Some(index) = probed.iter().position(|obs| obs.body == body) {
+        return Ok(index);
+    }
+    crate::encode::ssim::PERCEPTUAL_PROBES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+
+    let selections = select_stored_tile_passes(stored_tiles, context, Some(body))?;
+    let observation =
+        evaluator.score_with_linear_writer(context.plan.width, context.plan.height, |linear| {
+            let reconstruct_started = std::time::Instant::now();
+            crate::encode::ssim_recon::reconstruct_stored_selection_into_linear(
+                &context.plan,
+                context.linear_transform,
+                stored_tiles,
+                &selections,
+                shared_store.as_ref(),
+                linear,
+            )?;
+            Ok(u64::try_from(reconstruct_started.elapsed().as_millis()).unwrap_or(u64::MAX))
         })?;
-    Ok((winner.tile_parts.clone(), winner.score))
+    let tile_parts =
+        build_stored_tile_parts(stored_tiles, selections, shared_store.clone(), context)?;
+    let output_bytes =
+        complete_output_len_slices(context, emit_plan, main_header_segments, &tile_parts)?;
+    let score = observation.score;
+    probed.push(PerceptualObservation {
+        body,
+        score,
+        output_bytes,
+    });
+    if score >= target_score
+        && best_winner
+            .as_ref()
+            .is_none_or(|(best_bytes, _, _)| output_bytes < *best_bytes)
+    {
+        *best_winner = Some((output_bytes, score, tile_parts));
+    }
+    Ok(probed.len() - 1)
 }
 
 fn select_exact_rate_tile_parts(
@@ -2264,7 +2389,7 @@ fn select_exact_rate_tile_parts(
         .flat_map(|band| &band.blocks)
         .filter_map(|block| block.passes.last())
         .fold(0u64, |total, pass| {
-            total.saturating_add(pass.cumulative_length as u64)
+            total.saturating_add(pass.cumulative_length as u64 + 2)
         })
         .min(u64::from(u32::MAX)) as u32;
 
@@ -2277,11 +2402,8 @@ fn select_exact_rate_tile_parts(
         let selections = select_stored_tile_passes(stored_tiles, context, Some(body_target))?;
         let tile_parts =
             build_stored_tile_parts(stored_tiles, selections, shared_store.clone(), context)?;
-        let candidate = CodestreamParts {
-            main_header_segments: main_header_segments.to_vec(),
-            tile_parts: tile_parts.clone(),
-        };
-        let output_bytes = complete_output_len(context, emit_plan, &candidate)?;
+        let output_bytes =
+            complete_output_len_slices(context, emit_plan, main_header_segments, &tile_parts)?;
 
         if output_bytes <= target_output_bytes {
             if best
@@ -2314,17 +2436,58 @@ pub(crate) fn complete_output_len(
     parts: &CodestreamParts,
 ) -> Result<u64> {
     let codestream_len = parts.byte_len(emit_plan)?;
+    complete_output_len_for_codestream(context, codestream_len)
+}
+
+fn complete_output_len_slices(
+    context: &EncodeContext<'_>,
+    emit_plan: &EncodingPlan,
+    main_header_segments: &[Vec<u8>],
+    tile_parts: &[TilePart],
+) -> Result<u64> {
+    if emit_plan.component_count == 0 {
+        return Err(Jp2LamError::EncodeFailed(
+            "cannot emit codestream with zero components".to_string(),
+        ));
+    }
+    let mut codestream_len = 2usize;
+    for segment in main_header_segments {
+        codestream_len = codestream_len
+            .checked_add(segment.len())
+            .ok_or_else(|| Jp2LamError::EncodeFailed("codestream header overflow".into()))?;
+    }
+    for tp in tile_parts {
+        let segs_len: usize = tp.header_segments.iter().map(Vec::len).sum();
+        let tp_len = 12usize
+            .checked_add(segs_len)
+            .and_then(|n| n.checked_add(2))
+            .and_then(|n| n.checked_add(tp.payload.byte_len()))
+            .ok_or_else(|| Jp2LamError::EncodeFailed("codestream tile-part overflow".into()))?;
+        codestream_len = codestream_len
+            .checked_add(tp_len)
+            .ok_or_else(|| Jp2LamError::EncodeFailed("codestream length overflow".into()))?;
+    }
+    codestream_len = codestream_len
+        .checked_add(2)
+        .ok_or_else(|| Jp2LamError::EncodeFailed("codestream length overflow".into()))?;
+    complete_output_len_for_codestream(context, codestream_len)
+}
+
+fn complete_output_len_for_codestream(
+    context: &EncodeContext<'_>,
+    codestream_len: usize,
+) -> Result<u64> {
     match context.plan.output_format {
         OutputFormat::J2k => Ok(codestream_len as u64),
         OutputFormat::Jp2 => {
-            let mut header = Vec::new();
-            crate::jp2::write_jp2_header_for_view(
+            let roles = context.plan.channel_roles.as_deref();
+            let header_len = crate::jp2::jp2_header_len_extended(
                 &context.image,
-                &context.plan.color_encoding,
+                &context.plan.extended_color_encoding,
+                roles,
                 codestream_len,
-                &mut header,
             )?;
-            Ok(header.len() as u64 + codestream_len as u64)
+            Ok(header_len as u64 + codestream_len as u64)
         }
     }
 }
@@ -2418,14 +2581,18 @@ fn sanitized_selected_passes(block: &t1::NativeEncodedTier1CodeBlock, desired: u
 }
 
 fn pcrd_component_weight(context: &EncodeContext<'_>, component_index: usize) -> f64 {
-    use crate::model::ColorSpace;
-
+    if matches!(
+        context.plan.extended_color_encoding,
+        ExtendedColorEncoding::Sycc
+    ) {
+        return crate::dwt::norms::sycc_component_weight(component_index);
+    }
     if !context.plan.use_mct
-        || !matches!(context.image.colorspace.encoding_domain(), ColorSpace::Srgb)
         || !matches!(
-            context.plan.color_encoding,
-            crate::model::ColorEncoding::Srgb
+            context.plan.extended_color_encoding,
+            ExtendedColorEncoding::Srgb
         )
+        || !matches!(context.plan.color_encoding, ColorEncoding::Srgb)
     {
         return 1.0;
     }
@@ -2445,19 +2612,14 @@ fn pcrd_component_weight(context: &EncodeContext<'_>, component_index: usize) ->
     }
 }
 
-/// Build contrast mask map from the luma component.
-///
-/// For grayscale images, uses the first component directly.
-/// For RGB images, computes luma as Y = 0.299*R + 0.587*G + 0.114*B.
+/// Build contrast mask map from the luma component (or subtractive ink density for CMYK).
 fn build_luma_contrast_mask(context: &EncodeContext<'_>) -> Option<ContrastMaskMap> {
-    use crate::model::ColorSpace;
-
     let width = context.image.width as usize;
     let height = context.image.height as usize;
     if matches!(
-        context.plan.color_encoding,
-        crate::model::ColorEncoding::IccProfile {
-            component_model: crate::model::IccComponentModel::Rgb,
+        context.plan.extended_color_encoding,
+        ExtendedColorEncoding::IccProfile {
+            component_model: ExtendedIccComponentModel::Rgb,
             ..
         }
     ) {
@@ -2466,46 +2628,80 @@ fn build_luma_contrast_mask(context: &EncodeContext<'_>) -> Option<ContrastMaskM
     let precision = context.plan.components.first()?.precision;
     let sample_max = ((1u32 << precision) - 1) as f64;
     let to_mask_u8 = |sample: f64| (sample * 255.0 / sample_max).clamp(0.0, 255.0) as u8;
+    let params = ContrastMaskParams::default();
 
-    // Extract luma component
-    let luma = match context.image.colorspace {
-        ColorSpace::Gray => {
-            // Grayscale: use first component directly
-            context
+    match context.image.colorspace {
+        ColorSpace::Gray | ColorSpace::YCbCr | ColorSpace::Yuv => {
+            let luma: Vec<u8> = context
                 .load_component_i32(0)
                 .ok()?
                 .into_iter()
                 .map(|value| to_mask_u8(f64::from(value)))
-                .collect::<Vec<u8>>()
+                .collect();
+            if luma.len() != width * height {
+                return None;
+            }
+            Some(build_contrast_mask_map_from_luma_u8(
+                &luma, width, height, params,
+            ))
         }
         ColorSpace::Srgb => {
-            // RGB: compute luma as Y = 0.299*R + 0.587*G + 0.114*B
             if context.image.components.len() < 3 {
                 return None;
             }
             let r = context.load_component_i32(0).ok()?;
             let g = context.load_component_i32(1).ok()?;
             let b = context.load_component_i32(2).ok()?;
-
-            r.iter()
+            let luma: Vec<u8> = r
+                .iter()
                 .zip(g.iter())
                 .zip(b.iter())
-                .map(|((&r, &g), &b)| {
-                    let y = 0.299 * r as f64 + 0.587 * g as f64 + 0.114 * b as f64;
-                    to_mask_u8(y)
-                })
-                .collect::<Vec<u8>>()
+                .map(|((&r, &g), &b)| to_mask_u8(0.299 * r as f64 + 0.587 * g as f64 + 0.114 * b as f64))
+                .collect();
+            if luma.len() != width * height {
+                return None;
+            }
+            Some(build_contrast_mask_map_from_luma_u8(
+                &luma, width, height, params,
+            ))
         }
-        _ => return None, // Unsupported colorspace
-    };
+        ColorSpace::Cmyk => build_cmyk_contrast_mask(context, width, height, sample_max, params),
+        _ => None,
+    }
+}
 
-    if luma.len() != width * height {
+fn build_cmyk_contrast_mask(
+    context: &EncodeContext<'_>,
+    width: usize,
+    height: usize,
+    sample_max: f64,
+    params: ContrastMaskParams,
+) -> Option<ContrastMaskMap> {
+    if context.image.components.len() < 4 || sample_max <= 0.0 {
         return None;
     }
-
-    let params = ContrastMaskParams::default();
-    Some(build_contrast_mask_map_from_luma_u8(
-        &luma, width, height, params,
+    let c = context.load_component_i32(0).ok()?;
+    let m = context.load_component_i32(1).ok()?;
+    let y = context.load_component_i32(2).ok()?;
+    let k = context.load_component_i32(3).ok()?;
+    let to_u8 = |sample: f64| (sample * 255.0 / sample_max).clamp(0.0, 255.0) as u8;
+    let ink: Vec<u8> = c
+        .iter()
+        .zip(m.iter())
+        .zip(y.iter())
+        .zip(k.iter())
+        .map(|(((&c, &m), &y), &k)| {
+            let k_frac = (k as f64 / sample_max).clamp(0.0, 1.0);
+            let cmy_luma = 0.299 * c as f64 + 0.587 * m as f64 + 0.114 * y as f64;
+            let density = cmy_luma * (1.0 - k_frac) + k as f64;
+            to_u8(density)
+        })
+        .collect();
+    if ink.len() != width * height {
+        return None;
+    }
+    Some(build_contrast_mask_map_from_subtractive_ink_u8(
+        &ink, width, height, params,
     ))
 }
 
@@ -2534,14 +2730,7 @@ fn native_emit_plan(plan: &EncodingPlan) -> EncodingPlan {
 }
 
 fn native_use_mct(plan: &EncodingPlan) -> bool {
-    // The current marker path emits a single QCD shared by all components and the
-    // decoder intentionally rejects QCC. Reversible RCT can expand RGB component
-    // dynamic ranges differently (notably chroma components), so enabling it for
-    // lossless RGB before per-component quantization signaling is available can
-    // produce codestreams whose code-block pass counts are inconsistent with the
-    // advertised bit-plane counts. Keep lossless RGB independent for the Phase 0
-    // correctness baseline; re-enable RCT with QCC/range-aware signaling.
-    plan.use_mct && matches!(plan.transform, WaveletTransform::Irreversible97)
+    plan.use_mct
 }
 
 /// Bytes retained for a full-image unquantized 9/7 cache, plus the largest
@@ -2555,28 +2744,32 @@ pub(crate) fn unquantized_dwt_retention_bytes(
     let mut max_source_peak = 0usize;
     let mct = native_use_mct(plan);
     for tile in tile_rects {
-        if mct {
+        let mut tile_cache = 0usize;
+        let mut tile_source = 0usize;
+        let trailing_start = if mct {
             let pixels = usize::try_from(tile.width())
                 .ok()?
                 .checked_mul(usize::try_from(tile.height()).ok()?)?;
             let plane = pixels.checked_mul(sample)?;
-            cache_bytes = cache_bytes.checked_add(plane.checked_mul(3)?)?;
-            max_source_peak = max_source_peak.max(plane.checked_mul(3)?);
+            tile_cache = plane.checked_mul(3)?;
+            tile_source = plane.checked_mul(3)?;
+            3usize
         } else {
-            let mut tile_cache = 0usize;
-            let mut tile_source = 0usize;
-            for (component_index, component) in plan.components.iter().enumerate() {
-                let tc = tile_component_rect(tile, component_index as u16, component);
-                let pixels = usize::try_from(tc.width())
-                    .ok()?
-                    .checked_mul(usize::try_from(tc.height()).ok()?)?;
-                let plane = pixels.checked_mul(sample)?;
-                tile_cache = tile_cache.checked_add(plane)?;
-                tile_source = tile_source.max(plane);
-            }
-            cache_bytes = cache_bytes.checked_add(tile_cache)?;
-            max_source_peak = max_source_peak.max(tile_source);
+            0usize
+        };
+        for (component_index, component) in
+            plan.components.iter().enumerate().skip(trailing_start)
+        {
+            let tc = tile_component_rect(tile, component_index as u16, component);
+            let pixels = usize::try_from(tc.width())
+                .ok()?
+                .checked_mul(usize::try_from(tc.height()).ok()?)?;
+            let plane = pixels.checked_mul(sample)?;
+            tile_cache = tile_cache.checked_add(plane)?;
+            tile_source = tile_source.max(plane);
         }
+        cache_bytes = cache_bytes.checked_add(tile_cache)?;
+        max_source_peak = max_source_peak.max(tile_source);
     }
     cache_bytes.checked_add(max_source_peak)
 }
@@ -3213,5 +3406,23 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn b4_rgba_mct_retention_bytes_accounts_for_fourth_component() {
+        let (w, h) = (16u32, 16u32);
+        let rgba = Image::from_rgba_bytes(w, h, &vec![128u8; (w * h * 4) as usize]).expect("rgba");
+        let opts = EncodeOptions {
+            rate_control: Some(crate::model::RateControl::ApproxQuality(75)),
+            ..Default::default()
+        };
+        let plan = crate::plan::EncodingPlan::build(&rgba, &opts).expect("plan");
+        assert!(plan.use_mct);
+        let tiles = crate::tiling::tile_grid(&plan).tile_rects();
+        let bytes =
+            crate::encode::backend::native::unquantized_dwt_retention_bytes(&plan, &tiles)
+                .expect("bytes");
+        // 4 cached f32 planes + max 3-plane ICT source peak = 7 * 16 * 16 * 4 bytes
+        assert_eq!(bytes, 7 * (w as usize) * (h as usize) * std::mem::size_of::<f32>());
     }
 }

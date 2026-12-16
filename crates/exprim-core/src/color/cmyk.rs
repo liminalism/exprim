@@ -14,7 +14,7 @@
 //! cannot be derived, only copied.
 //!
 //! # The table is verbatim
-//! [`ADOBE_CMYK`] below is PDFium's `kCMYK` **byte for byte**, still in C++
+//! `ADOBE_CMYK` below is PDFium's `kCMYK` **byte for byte**, still in C++
 //! brace-initialiser syntax. `cmyk_table!` re-templates it into a Rust
 //! array at compile time, so 6561 hand-transcribed entries are impossible to
 //! get subtly wrong and re-syncing with upstream is a copy-paste and a diff.

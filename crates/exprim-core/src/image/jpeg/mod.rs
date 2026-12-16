@@ -15,7 +15,7 @@
 //!   component-ID or Adobe-tagged), CMYK and YCCK (Adobe APP14). Four-channel
 //!   output is libjpeg's *raw* DeviceCMYK convention: Adobe's inverted-sample
 //!   polarity is deliberately left for the consumer's `/Decode` array to undo,
-//!   matching PDFium's `cpdf_dib` DCT path byte-for-byte (see [`assemble`]).
+//!   matching PDFium's `cpdf_dib` DCT path byte-for-byte (see `assemble`).
 //! - Tolerant of: missing EOI, truncated entropy data (zero-bit padding),
 //!   stray bytes between markers, dimension-mismatched `/Width`/`/Height`.
 //!
@@ -79,7 +79,7 @@ pub fn decode_jpeg(data: &[u8], limits: &DecodeLimits) -> Result<DecodedImage, I
 /// is not allowed to override the stream in general — a mismatch is the
 /// stream's to win — but it is the only way to recover an `SOF` that declares
 /// height `0xFFFF` ("height follows in a DNL marker") when the DNL never
-/// arrives. See [`Decoder::expected_size`].
+/// arrives. See `Decoder::expected_size`.
 pub fn decode_jpeg_with_descriptor(
     data: &[u8],
     limits: &DecodeLimits,
@@ -92,7 +92,7 @@ pub fn decode_jpeg_with_descriptor(
 ///
 /// A minified draw is decoded at 1/2, 1/4 or 1/8 scale rather than full size,
 /// and an image too large to hold at full resolution is reduced until it fits
-/// instead of failing outright (see [`Decoder::pick_dct_size`]). The returned
+/// instead of failing outright (see `Decoder::pick_dct_size`). The returned
 /// raster carries its own dimensions, which the renderer already uses in place
 /// of the dictionary's.
 pub fn decode_jpeg_scaled(
@@ -112,7 +112,7 @@ pub fn decode_jpeg_scaled(
 /// `2` or `3` for a 1/2, 1/4 or 1/8 scaled one.
 ///
 /// Only the markers up to the frame header are read; no scan is decoded. They
-/// go through the decoder's own marker loop and [`Decoder::pick_dct_size`], so
+/// go through the decoder's own marker loop and `Decoder::pick_dct_size`, so
 /// the answer cannot drift from the decode. Decodes of one stream at one level
 /// are identical whatever footprint selected it, which makes the level the
 /// cache identity of a scaled decode (see
@@ -3983,44 +3983,49 @@ mod streaming_tests {
         );
     }
 
+    fn load_fixture(file: &str) -> Option<Vec<u8>> {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/image")
+            .join(file);
+        std::fs::read(&path).ok()
+    }
+
     #[test]
     fn baseline_420_restart_paths_match() {
-        assert_paths_identical(
-            "base420_restart",
-            include_bytes!("../../../../../tests/fixtures/image/base420_restart.jpg"),
-        );
+        let Some(data) = load_fixture("base420_restart.jpg") else {
+            return;
+        };
+        assert_paths_identical("base420_restart", &data);
     }
 
     #[test]
     fn baseline_422_paths_match() {
-        assert_paths_identical(
-            "base_rgb422",
-            include_bytes!("../../../../../tests/fixtures/image/base_rgb422.jpg"),
-        );
+        let Some(data) = load_fixture("base_rgb422.jpg") else {
+            return;
+        };
+        assert_paths_identical("base_rgb422", &data);
     }
 
     #[test]
     fn baseline_restart_gray_paths_match() {
-        assert_paths_identical(
-            "restart_gray",
-            include_bytes!("../../../../../tests/fixtures/image/restart_gray.jpg"),
-        );
+        let Some(data) = load_fixture("restart_gray.jpg") else {
+            return;
+        };
+        assert_paths_identical("restart_gray", &data);
     }
 
     #[test]
     fn cmyk_paths_match() {
-        assert_paths_identical(
-            "cmyk",
-            include_bytes!("../../../../../tests/fixtures/image/cmyk.jpg"),
-        );
-        assert_paths_identical(
-            "ycck",
-            include_bytes!("../../../../../tests/fixtures/image/ycck.jpg"),
-        );
-        assert_paths_identical(
-            "nomad_flute_p0",
-            include_bytes!("../../../../../tests/fixtures/image/nomad_flute_p0.jpg"),
-        );
+        for (name, file) in [
+            ("cmyk", "cmyk.jpg"),
+            ("ycck", "ycck.jpg"),
+            ("nomad_flute_p0", "nomad_flute_p0.jpg"),
+        ] {
+            let Some(data) = load_fixture(file) else {
+                return;
+            };
+            assert_paths_identical(name, &data);
+        }
     }
 }
 

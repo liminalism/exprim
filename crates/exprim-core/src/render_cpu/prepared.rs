@@ -160,7 +160,7 @@ fn lock_unpoisoned<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 /// A document/render-session-scoped, thread-safe cache of parsed font programs,
 /// shared by every render worker of one backend.
 ///
-/// The worker-local [`FontProgramCache`] only survives repeated renders of the
+/// The worker-local `FontProgramCache` only survives repeated renders of the
 /// *same* compiled page; different pages of a document that share a font each
 /// re-parse it. Type 1 and bare-CFF programs are expensive to parse (a Type 1
 /// parse decrypts the whole program and every charstring), so those — and
@@ -169,7 +169,7 @@ fn lock_unpoisoned<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 /// page.
 ///
 /// **Identity** is a 128-bit content hash of the program bytes plus length and
-/// face index ([`FontProgramKey`]): the scheduler compiles each page
+/// face index (`FontProgramKey`): the scheduler compiles each page
 /// independently, so the same embedded font reaches different pages through
 /// different stream objects — pointer identity measured zero cross-page hits,
 /// content identity shares fully. **Bound**: LRU by retained parsed
@@ -3541,6 +3541,13 @@ fn lower_image(
     // decode below and used as this image's soft mask.
     let mut in_data_smask: Option<std::sync::Arc<crate::page_ir::ImageSMask>> = None;
     let cache_raw = pending_codec_promo.is_none();
+    let strip_region_ctx = (out.rows != (0, u32::MAX)
+        && ir.codec == Some(crate::page_ir::ImageCodecKind::Jpx)
+        && !ir.is_stencil
+        && ir.smask.is_none()
+        && ir.mask.is_none())
+    .then_some(StripRegionContext { bounds, inv });
+    let mut region_applied: Option<AppliedStripRegion> = None;
     let (samples, img_w, img_h, bpc, color_space) = match ir.samples.clone() {
         Some(s) => (
             s,
@@ -3562,7 +3569,9 @@ fn lower_image(
                 return None;
             };
             // A codec-decode failure is already recorded inside `decode_codec_image`.
-            let mut d = decode_codec_image(out, ir, target_size, cache_raw)?;
+            let (mut d, applied) =
+                decode_codec_image(out, ir, target_size, cache_raw, strip_region_ctx)?;
+            region_applied = applied;
             let declared_space = codec_color_space(out, ir, &d)?;
             in_data_smask = in_data_alpha_smask(out, ir, &mut d)?;
             let cs = declared_space.unwrap_or(d.color_space);
@@ -3576,6 +3585,26 @@ fn lower_image(
     if img_w == 0 || img_h == 0 {
         return None;
     }
+    let (inv, footprint) = match region_applied {
+        Some(applied) => {
+            // A cropped region decode must never pollute the un-regioned
+            // promotion cache under `promo_key`.
+            pending_codec_promo = None;
+            let cropped_inv = cropped_region_inv(&inv, applied.full_w, applied.full_h, applied.src_rect);
+            let full_footprint = [
+                (inv.a.abs() + inv.c.abs()) * f64::from(applied.full_w),
+                (inv.b.abs() + inv.d.abs()) * f64::from(applied.full_h),
+            ];
+            (cropped_inv, full_footprint)
+        }
+        None => (
+            inv,
+            [
+                (inv.a.abs() + inv.c.abs()) * img_w as f64,
+                (inv.b.abs() + inv.d.abs()) * img_h as f64,
+            ],
+        ),
+    };
     let sample_lut = crate::render_cpu::image::build_sample_lut(
         bpc,
         &color_space,
@@ -3602,20 +3631,18 @@ fn lower_image(
         // the unit square, so a device pixel's edges become (a, b) and (c, d)
         // there; scaling by the image size gives texels. Summing the absolute
         // components takes the bounding box of the rotated case.
-        footprint: [
-            (inv.a.abs() + inv.c.abs()) * img_w as f64,
-            (inv.b.abs() + inv.d.abs()) * img_h as f64,
-        ],
+        footprint,
         is_stencil: ir.is_stencil,
         stencil_rgb,
         alpha: alpha_u8,
         blend,
     });
-    let prepared = match pending_codec_promo {
-        Some((promo_key, flight)) => {
+    let prepared = match (pending_codec_promo, region_applied) {
+        (Some((promo_key, flight)), None) => {
             finish_codec_promotion(out, prepared, ring_ok, promo_key, flight)
         }
-        None => promote_through_cache(out, prepared, ring_ok),
+        (_, Some(_)) => promote_region_without_cache(prepared, ring_ok),
+        (None, None) => promote_through_cache(out, prepared, ring_ok),
     };
     Some((prepared, bounds))
 }
@@ -4177,7 +4204,7 @@ fn resolve_smask(
     }
     // A soft mask shares its base draw's device footprint (same placement CTM),
     // so it takes the same reduced-decode hint.
-    let decoded = decode_codec_samples(
+    let (decoded, _) = decode_codec_samples(
         out,
         smask.codec?,
         smask.codec_data.as_deref()?,
@@ -4191,6 +4218,7 @@ fn resolve_smask(
         target_size,
         // A soft mask is grayscale by construction; it has no PDF colour space
         // to override the container's.
+        None,
         None,
     )?;
     Some(std::sync::Arc::new(crate::page_ir::ImageSMask {
@@ -4292,6 +4320,124 @@ fn unpremultiply_in_data_alpha(
     Some(straight)
 }
 
+#[derive(Debug, Clone, Copy)]
+struct StripRegionContext {
+    bounds: DeviceRect,
+    inv: Matrix,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct AppliedStripRegion {
+    full_w: u32,
+    full_h: u32,
+    src_rect: (u32, u32, u32, u32),
+}
+
+fn cropped_region_inv(inv: &Matrix, full_w: u32, full_h: u32, src_rect: (u32, u32, u32, u32)) -> Matrix {
+    let (sx, sy, sw, sh) = src_rect;
+    let fw = f64::from(full_w);
+    let fh = f64::from(full_h);
+    let scale_x = fw / f64::from(sw);
+    let scale_y = fh / f64::from(sh);
+    Matrix {
+        a: inv.a * scale_x,
+        b: inv.b * scale_y,
+        c: inv.c * scale_x,
+        d: inv.d * scale_y,
+        e: (inv.e * fw - f64::from(sx)) / f64::from(sw),
+        f: 1.0 - ((1.0 - inv.f) * fh - f64::from(sy)) / f64::from(sh),
+    }
+}
+
+fn compute_jpx_strip_region(
+    codec: &dyn crate::image::ImageCodec,
+    data: &[u8],
+    descriptor: &crate::image::ImageDescriptor,
+    params: &crate::image::DecodeParameters,
+    limits: &crate::image::DecodeLimits,
+    ctx: &StripRegionContext,
+) -> Option<AppliedStripRegion> {
+    if descriptor.width == 0 || descriptor.height == 0 {
+        return None;
+    }
+    let level = codec.reduction_level(data, descriptor, params, limits)?;
+    if level >= 31 {
+        return None;
+    }
+    let full_w = (0..level).fold(descriptor.width, |v, _| v.div_ceil(2));
+    let full_h = (0..level).fold(descriptor.height, |v, _| v.div_ceil(2));
+    if full_w == 0 || full_h == 0 {
+        return None;
+    }
+    let x0 = f64::from(ctx.bounds.x);
+    let y0 = f64::from(ctx.bounds.y);
+    let x1 = x0 + f64::from(ctx.bounds.width);
+    let y1 = y0 + f64::from(ctx.bounds.height);
+    let mut min_tx = f64::INFINITY;
+    let mut max_tx = f64::NEG_INFINITY;
+    let mut min_ty = f64::INFINITY;
+    let mut max_ty = f64::NEG_INFINITY;
+    for (dx, dy) in [(x0, y0), (x1, y0), (x1, y1), (x0, y1)] {
+        let p = ctx.inv.apply(Point { x: dx, y: dy });
+        let tx = p.x * f64::from(full_w);
+        let ty = (1.0 - p.y) * f64::from(full_h);
+        if !tx.is_finite() || !ty.is_finite() {
+            return None;
+        }
+        min_tx = min_tx.min(tx);
+        max_tx = max_tx.max(tx);
+        min_ty = min_ty.min(ty);
+        max_ty = max_ty.max(ty);
+    }
+    let fp_x = (ctx.inv.a.abs() + ctx.inv.c.abs()) * f64::from(full_w);
+    let fp_y = (ctx.inv.b.abs() + ctx.inv.d.abs()) * f64::from(full_h);
+    let margin_x = (fp_x * 0.5).ceil().max(1.0);
+    let margin_y = (fp_y * 0.5).ceil().max(1.0);
+    let sx = (min_tx.floor() - margin_x).max(0.0) as u32;
+    let sy = (min_ty.floor() - margin_y).max(0.0) as u32;
+    let ex = (max_tx.ceil() + margin_x).min(f64::from(full_w)) as u32;
+    let ey = (max_ty.ceil() + margin_y).min(f64::from(full_h)) as u32;
+    if ex <= sx || ey <= sy {
+        return None;
+    }
+    let sw = ex - sx;
+    let sh = ey - sy;
+    let crop_area = u128::from(sw) * u128::from(sh);
+    let full_area = u128::from(full_w) * u128::from(full_h);
+    if crop_area.saturating_mul(4) >= full_area.saturating_mul(3) {
+        return None;
+    }
+    Some(AppliedStripRegion {
+        full_w,
+        full_h,
+        src_rect: (sx, sy, sw, sh),
+    })
+}
+
+fn promote_region_without_cache(
+    prepared: Box<crate::render_cpu::image::PreparedImage>,
+    ring_ok: bool,
+) -> Box<crate::render_cpu::image::PreparedImage> {
+    let indexed = prepared.indexed_promotion_eligible();
+    if !indexed && !prepared.generic_promotion_eligible() {
+        return prepared;
+    }
+    let unmasked_opaque =
+        prepared.smask.is_none() && prepared.mask.is_none() && prepared.alpha == 255;
+    if prepared.is_sixteen_bit_device_family() && unmasked_opaque && !ring_ok {
+        return prepared;
+    }
+    let samples = if indexed {
+        prepared.indexed_source_as_rgb8()
+    } else {
+        prepared.generic_source_as_rgb8()
+    };
+    match samples {
+        Some(samples) => Box::new(prepared.with_rgb8_samples(samples)),
+        None => prepared,
+    }
+}
+
 /// Decode a codec-encoded image through the page's registry. The *decoded*
 /// geometry wins over the dictionary's on mismatch, and the decoded format's
 /// color space over the declared one — the codec knows what it produced.
@@ -4300,7 +4446,8 @@ fn decode_codec_image(
     ir: &crate::page_ir::ImageIr,
     target_size: Option<(u32, u32)>,
     cache_raw: bool,
-) -> Option<CodecSamples> {
+    strip_region: Option<StripRegionContext>,
+) -> Option<(CodecSamples, Option<AppliedStripRegion>)> {
     decode_codec_samples(
         out,
         ir.codec?,
@@ -4314,6 +4461,7 @@ fn decode_codec_image(
         ir.codec_parms.clone(),
         target_size,
         Some(&ir.color_space),
+        strip_region,
     )
 }
 
@@ -4340,6 +4488,32 @@ fn declared_space_family(
     }
 }
 
+fn try_decode_strip_region(
+    codec: &dyn crate::image::ImageCodec,
+    data: &[u8],
+    descriptor: &crate::image::ImageDescriptor,
+    params: &crate::image::DecodeParameters,
+    limits: &crate::image::DecodeLimits,
+    region_plan: &mut Option<AppliedStripRegion>,
+) -> Result<Option<crate::image::DecodedImage>, ()> {
+    let Some(applied) = *region_plan else {
+        return Ok(None);
+    };
+    match codec.decode_region(data, descriptor, params, applied.src_rect, limits) {
+        Ok(img) if (img.width, img.height) == (applied.src_rect.2, applied.src_rect.3) => {
+            Ok(Some(img))
+        }
+        Err(crate::image::ImageError::Cancelled) => Err(()),
+        Ok(_) | Err(_) => {
+            // Descriptor dimensions differed from codestream `siz` (or the
+            // codec returned an uncropped raster): fall back to full decode
+            // without applying the region UV crop.
+            *region_plan = None;
+            Ok(None)
+        }
+    }
+}
+
 /// The shared codec-decode path for base images and soft masks.
 #[allow(clippy::too_many_arguments)]
 fn decode_codec_samples(
@@ -4355,7 +4529,8 @@ fn decode_codec_samples(
     parms: Option<crate::page_ir::CodecParms>,
     target_size: Option<(u32, u32)>,
     declared_space: Option<&crate::page_ir::ImageColorSpace>,
-) -> Option<CodecSamples> {
+    strip_region: Option<StripRegionContext>,
+) -> Option<(CodecSamples, Option<AppliedStripRegion>)> {
     use crate::image::{DecodeParameters, DecodedFormat, ImageDescriptor, StreamFilter};
     if out.decode_limits.is_cancelled() {
         return None;
@@ -4377,12 +4552,14 @@ fn decode_codec_samples(
         target: target_size,
     };
     #[cfg(feature = "profiling")]
-    if let Some(cache) = &out.decode_cache {
+    if strip_region.is_none()
+        && let Some(cache) = &out.decode_cache
+    {
         if let Some(cached) = lock_unpoisoned(&cache.entries).get(&cache_key).cloned() {
             let mut profile = out.profile.borrow_mut();
             profile.increment("codec.decode_cache.hits", 1);
             profile.increment("codec.decode_cache.hit_bytes", cached.samples.len() as u64);
-            return Some(cached);
+            return Some((cached, None));
         }
         out.profile
             .borrow_mut()
@@ -4470,33 +4647,62 @@ fn decode_codec_samples(
     if let (Some(held), Some(key)) = (&out.strip_decodes, &image_key)
         && let Some(decoded) = held.get(key)
     {
-        return Some(decoded);
+        return Some((decoded, None));
     }
-    let image_decode_flight = match out.image_cache.as_ref().zip(image_key) {
-        Some((cache, key)) => match cache.probe(key) {
-            ImageCacheProbe::Hit(cached) => {
-                hold_for_later_strips(out, key, &cached);
-                return Some(cached);
-            }
-            ImageCacheProbe::Leader(flight) => Some(flight),
-        },
-        None => None,
-    };
+    let mut region_plan = strip_region.and_then(|ctx| {
+        compute_jpx_strip_region(codec, data, &descriptor, &params, &out.decode_limits, &ctx)
+    });
+    if region_plan.is_some()
+        && let Some((cache, key)) = out.image_cache.as_ref().zip(image_key)
+        && let Some(cached) = cache.get(&key)
+    {
+        hold_for_later_strips(out, key, &cached);
+        return Some((cached, None));
+    }
     #[cfg(feature = "profiling")]
     let decode_start = std::time::Instant::now();
-    let img = match codec.decode(data, &descriptor, &params, &out.decode_limits) {
-        Ok(img) => img,
-        Err(crate::image::ImageError::Cancelled) => return None,
-        Err(e) => {
-            // The decode failed: this draw is silently dropped (blank). Record
-            // it so a page left blank by an undecodable image is never mistaken
-            // for a clean render (Workstream B3 / DEFERRED.md corpus item 1).
-            out.diagnostics.note_degraded(format!(
-                "{filter:?} {} image decode failed, draw skipped: {e}",
-                if is_mask { "mask" } else { "base" }
-            ));
-            return None;
-        }
+    let Ok(region_img) = try_decode_strip_region(
+        codec,
+        data,
+        &descriptor,
+        &params,
+        &out.decode_limits,
+        &mut region_plan,
+    ) else {
+        return None;
+    };
+    let (image_key, image_decode_flight) = if region_img.is_some() {
+        // Cropped region decodes must never be stored in SharedImageCache or StripDecodes.
+        (None, None)
+    } else {
+        let flight = match out.image_cache.as_ref().zip(image_key) {
+            Some((cache, key)) => match cache.probe(key) {
+                ImageCacheProbe::Hit(cached) => {
+                    hold_for_later_strips(out, key, &cached);
+                    return Some((cached, None));
+                }
+                ImageCacheProbe::Leader(flight) => Some(flight),
+            },
+            None => None,
+        };
+        (image_key, flight)
+    };
+    let img = match region_img {
+        Some(img) => img,
+        None => match codec.decode(data, &descriptor, &params, &out.decode_limits) {
+            Ok(img) => img,
+            Err(crate::image::ImageError::Cancelled) => return None,
+            Err(e) => {
+                // The decode failed: this draw is silently dropped (blank). Record
+                // it so a page left blank by an undecodable image is never mistaken
+                // for a clean render (Workstream B3 / DEFERRED.md corpus item 1).
+                out.diagnostics.note_degraded(format!(
+                    "{filter:?} {} image decode failed, draw skipped: {e}",
+                    if is_mask { "mask" } else { "base" }
+                ));
+                return None;
+            }
+        },
     };
     if let Err(e) = img.validate(&out.decode_limits) {
         if !matches!(e, crate::image::ImageError::Cancelled) {
@@ -4669,10 +4875,12 @@ fn decode_codec_samples(
         hold_for_later_strips(out, key, &decoded);
     }
     #[cfg(feature = "profiling")]
-    if let Some(cache) = &out.decode_cache {
+    if region_plan.is_none()
+        && let Some(cache) = &out.decode_cache
+    {
         lock_unpoisoned(&cache.entries).insert(cache_key, decoded.clone());
     }
-    Some(decoded)
+    Some((decoded, region_plan))
 }
 
 /// Open group / soft-mask-content scope being lowered.
@@ -9797,5 +10005,348 @@ mod image_cache_tests {
         assert_eq!(cache.retained_bytes(), expected_single_entry);
         assert_eq!(render_pixels(&first), render_pixels(&uncached));
         assert_eq!(render_pixels(&second), render_pixels(&uncached));
+    }
+
+    fn shade_prepared_image_rows(
+        prepared: &CpuPreparedPage,
+        surface: &mut crate::render_cpu::surface::Surface,
+        y0: u32,
+        y1: u32,
+        dev_dim: u32,
+        expected_size: Option<(u32, u32)>,
+        max_expected_height: Option<u32>,
+    ) {
+        for op in &prepared.ops {
+            let PreparedOp::Image(image) = op else {
+                continue;
+            };
+            if let Some(expected) = expected_size {
+                assert_eq!((image.width, image.height), expected);
+            }
+            if let Some(limit) = max_expected_height {
+                assert!(
+                    image.height < limit,
+                    "expected cropped decode height < {limit}, got {}",
+                    image.height
+                );
+            }
+            shade_one_image_rows(image, surface, y0, y1, dev_dim);
+        }
+    }
+
+    fn shade_one_image_rows(
+        image: &crate::render_cpu::image::PreparedImage,
+        surface: &mut crate::render_cpu::surface::Surface,
+        y0: u32,
+        y1: u32,
+        dev_dim: u32,
+    ) {
+        for y in y0..y1 {
+            let row = surface.row_mut(y as usize);
+            for x in 0..dev_dim {
+                if let Some(rgba) = image.shade(f64::from(x) + 0.5, f64::from(y) + 0.5) {
+                    let off = x as usize * 4;
+                    row[off..off + 4].copy_from_slice(&rgba);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn striped_jpx_sub75_region_bypasses_caches_and_matches_full_decode_pixels() {
+        use crate::render_api::Background;
+        use crate::render_cpu::surface::Surface;
+
+        let size = 64u32;
+        let mut rgb = Vec::with_capacity((size * size * 3) as usize);
+        for y in 0..size {
+            for x in 0..size {
+                rgb.push(((x * 4 + y) & 0xff) as u8);
+                rgb.push(((y * 4 + x * 2) & 0xff) as u8);
+                rgb.push((((x ^ y) * 3) & 0xff) as u8);
+            }
+        }
+        let img = jp2lam::Image::from_rgb_bytes(size, size, &rgb).expect("rgb");
+        let encoded = jp2lam::encode(
+            &img,
+            &jp2lam::EncodeOptions {
+                rate_control: Some(jp2lam::RateControl::Lossless),
+                ..Default::default()
+            },
+        )
+        .expect("encode jpx");
+
+        let mut page = dct_page_sized(encoded, size);
+        let mut jpx = page.images[0].clone();
+        jpx.codec = Some(crate::page_ir::ImageCodecKind::Jpx);
+        jpx.color_space = ImageColorSpace::Rgb;
+        page.images = Arc::from([jpx]);
+
+        let codecs = crate::image::CodecRegistry::new([
+            Arc::new(crate::image::JpxCodec::default()) as Arc<dyn crate::image::ImageCodec>
+        ]);
+
+        // Test 1:1 (64x64) and magnified bilinear (96x96) and minified (32x32)
+        for dev_dim in [64u32, 96u32, 32u32] {
+            let scale = f64::from(dev_dim) / f64::from(size);
+            let full_prepared = lower_impl(
+                &page,
+                Matrix {
+                    a: scale,
+                    b: 0.0,
+                    c: 0.0,
+                    d: scale,
+                    e: 0.0,
+                    f: 0.0,
+                },
+                DeviceSize {
+                    width: dev_dim,
+                    height: dev_dim,
+                },
+                &codecs,
+                &crate::image::DecodeLimits::default(),
+                crate::font::HintingPolicy::None,
+                crate::render_api::RenderColorPolicy::Original,
+                None,
+                None,
+                None,
+                None,
+                None,
+                false,
+                None,
+                #[cfg(feature = "profiling")]
+                None,
+                #[cfg(feature = "profiling")]
+                false,
+            );
+            let mut full_surface = Surface::new(dev_dim as usize, dev_dim as usize, Background::White);
+            shade_prepared_image_rows(
+                &full_prepared,
+                &mut full_surface,
+                0,
+                dev_dim,
+                dev_dim,
+                None,
+                None,
+            );
+
+            // Render in 16-row strips (< 75% per strip) with SharedImageCache + StripDecodes
+            let cache = Arc::new(SharedImageCache::default());
+            let decodes = Arc::new(StripDecodes::default());
+            let mut extents = OpExtents::default();
+            let strip_h = 16u32;
+            let mut first = 0u32;
+            let mut strip_surface =
+                Surface::new(dev_dim as usize, dev_dim as usize, Background::White);
+            while first < dev_dim {
+                let end = (first + strip_h).min(dev_dim);
+                let mut flush = |_: &CpuPreparedPage, _: &[u32]| true;
+                let mut sink = LowerSink {
+                    chunk_bytes: usize::MAX,
+                    image_chunk_bytes: usize::MAX,
+                    rows: (first, end),
+                    extents: Some(&mut extents),
+                    decodes: Some(Arc::clone(&decodes)),
+                    flush: &mut flush,
+                };
+                let strip_prepared = lower_impl(
+                    &page,
+                    Matrix {
+                        a: scale,
+                        b: 0.0,
+                        c: 0.0,
+                        d: scale,
+                        e: 0.0,
+                        f: 0.0,
+                    },
+                    DeviceSize {
+                        width: dev_dim,
+                        height: dev_dim,
+                    },
+                    &codecs,
+                    &crate::image::DecodeLimits::default(),
+                    crate::font::HintingPolicy::None,
+                    crate::render_api::RenderColorPolicy::Original,
+                    None,
+                    None,
+                    None,
+                    Some(&cache),
+                    None,
+                    false,
+                    Some(&mut sink),
+                    #[cfg(feature = "profiling")]
+                    None,
+                    #[cfg(feature = "profiling")]
+                    false,
+                );
+                assert_eq!(
+                    cache.len(),
+                    0,
+                    "cropped strip decode must NEVER populate SharedImageCache (dev_dim={dev_dim})"
+                );
+                assert_eq!(
+                    decodes.len(),
+                    0,
+                    "cropped strip decode must NEVER populate StripDecodes (dev_dim={dev_dim})"
+                );
+                shade_prepared_image_rows(
+                    &strip_prepared,
+                    &mut strip_surface,
+                    first,
+                    end,
+                    dev_dim,
+                    None,
+                    Some(size),
+                );
+                first = end;
+            }
+            for y in 0..dev_dim as usize {
+                assert_eq!(
+                    strip_surface.local_row(y),
+                    full_surface.local_row(y),
+                    "strip row {y} differs from full decode (dev_dim={dev_dim})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn striped_jpx_descriptor_dimension_mismatch_falls_back_to_full_decode() {
+        use crate::render_api::Background;
+        use crate::render_cpu::surface::Surface;
+
+        let real_size = 64u32;
+        let declared_size = 128u32;
+        let mut rgb = Vec::with_capacity((real_size * real_size * 3) as usize);
+        for y in 0..real_size {
+            for x in 0..real_size {
+                rgb.push(((x * 4 + y) & 0xff) as u8);
+                rgb.push(((y * 4 + x * 2) & 0xff) as u8);
+                rgb.push((((x ^ y) * 3) & 0xff) as u8);
+            }
+        }
+        let img = jp2lam::Image::from_rgb_bytes(real_size, real_size, &rgb).expect("rgb");
+        let encoded = jp2lam::encode(
+            &img,
+            &jp2lam::EncodeOptions {
+                rate_control: Some(jp2lam::RateControl::Lossless),
+                ..Default::default()
+            },
+        )
+        .expect("encode jpx");
+
+        // Malformed PDF declares 128x128 while codestream SIZ is 64x64.
+        let mut page = dct_page_sized(encoded, declared_size);
+        let mut jpx = page.images[0].clone();
+        jpx.codec = Some(crate::page_ir::ImageCodecKind::Jpx);
+        jpx.color_space = ImageColorSpace::Rgb;
+        page.images = Arc::from([jpx]);
+
+        let codecs = crate::image::CodecRegistry::new([
+            Arc::new(crate::image::JpxCodec::default()) as Arc<dyn crate::image::ImageCodec>
+        ]);
+        let dev_dim = 64u32;
+        let scale = f64::from(dev_dim) / f64::from(declared_size);
+
+        let full_prepared = lower_impl(
+            &page,
+            Matrix {
+                a: scale,
+                b: 0.0,
+                c: 0.0,
+                d: scale,
+                e: 0.0,
+                f: 0.0,
+            },
+            DeviceSize {
+                width: dev_dim,
+                height: dev_dim,
+            },
+            &codecs,
+            &crate::image::DecodeLimits::default(),
+            crate::font::HintingPolicy::None,
+            crate::render_api::RenderColorPolicy::Original,
+            None,
+            None,
+            None,
+            None,
+            None,
+            false,
+            None,
+            #[cfg(feature = "profiling")]
+            None,
+            #[cfg(feature = "profiling")]
+            false,
+        );
+        let mut full_surface = Surface::new(dev_dim as usize, dev_dim as usize, Background::White);
+        shade_prepared_image_rows(
+            &full_prepared,
+            &mut full_surface,
+            0,
+            dev_dim,
+            dev_dim,
+            Some((real_size, real_size)),
+            None,
+        );
+
+        let decodes = Arc::new(StripDecodes::default());
+        let mut extents = OpExtents::default();
+        let mut strip_surface = Surface::new(dev_dim as usize, dev_dim as usize, Background::White);
+        let mut first = 0u32;
+        while first < dev_dim {
+            let end = (first + 16).min(dev_dim);
+            let mut flush = |_: &CpuPreparedPage, _: &[u32]| true;
+            let mut sink = LowerSink {
+                chunk_bytes: usize::MAX,
+                image_chunk_bytes: usize::MAX,
+                rows: (first, end),
+                extents: Some(&mut extents),
+                decodes: Some(Arc::clone(&decodes)),
+                flush: &mut flush,
+            };
+            let strip_prepared = lower_impl(
+                &page,
+                Matrix {
+                    a: scale,
+                    b: 0.0,
+                    c: 0.0,
+                    d: scale,
+                    e: 0.0,
+                    f: 0.0,
+                },
+                DeviceSize {
+                    width: dev_dim,
+                    height: dev_dim,
+                },
+                &codecs,
+                &crate::image::DecodeLimits::default(),
+                crate::font::HintingPolicy::None,
+                crate::render_api::RenderColorPolicy::Original,
+                None,
+                None,
+                None,
+                None,
+                None,
+                false,
+                Some(&mut sink),
+                #[cfg(feature = "profiling")]
+                None,
+                #[cfg(feature = "profiling")]
+                false,
+            );
+            shade_prepared_image_rows(
+                &strip_prepared,
+                &mut strip_surface,
+                first,
+                end,
+                dev_dim,
+                Some((real_size, real_size)),
+                None,
+            );
+            first = end;
+        }
+        for y in 0..dev_dim as usize {
+            assert_eq!(strip_surface.local_row(y), full_surface.local_row(y));
+        }
     }
 }

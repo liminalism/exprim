@@ -724,7 +724,7 @@ pub struct KernelSet {
     pub fill_opaque: fn(&mut [u8], [u8; 4]),
     pub blend_const: fn(&mut [u8], [u8; 3], u8),
     pub blend_mask: fn(&mut [u8], &[u8], [u8; 3], u8),
-    /// [`blend_mask_rect`]: a whole coverage rectangle (one glyph) per call,
+    /// `blend_mask_rect`: a whole coverage rectangle (one glyph) per call,
     /// returning its non-zero coverage count.
     #[allow(clippy::type_complexity)]
     pub blend_mask_rect: fn(&mut [u8], usize, &[u8], usize, usize, usize, [u8; 3], u8) -> u64,

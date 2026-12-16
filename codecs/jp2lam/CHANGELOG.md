@@ -1,6 +1,109 @@
 # Changelog
 
-## Unreleased
+## 0.4.2 — 2026-12-15
+
+SemVer-compatible `0.4.x` release adding non-standard color space and
+unrestricted ICC support, per-component `QCC`/`COC` markers, streaming and
+windowed low-memory decoding, native `aarch64` NEON and expanded AVX2 kernels,
+Tier-1/Tier-2 speedups, and six latent bug fixes (`B1`–`B6`).
+
+### Bug fixes (`B1`–`B6`)
+
+- **CMYK planning & decode scope (`B1`):** Mapped `(None, ColorSpace::Cmyk)` to
+  `ColorEncoding::Cmyk`, separated CMYK/multi-component encoding lanes from RGB
+  MCT misclassification, and lifted the decoder component count ceiling to
+  accept 5-component CMYK+Alpha and `DeviceN` streams.
+- **Perceptual linearizer dispatch (`B2`):** `RateControl::Quality` now honors
+  `options.color_encoding` and `EncodeRequest`, routing matrix-shaper ICC
+  profiles through a D50→D65 Bradford linearizer or delegating to
+  `LinearSrgbTransform` rather than silently scoring wide-gamut inputs through
+  the 8-bit sRGB LUT.
+- **Mixed-precision validation & `QCC` (`B3`):** Removed the 3-component-only
+  restriction on mixed-precision handling and added per-component `QCC`
+  markers so mixed bit-depths (e.g., 16-bit Gray + 8-bit Alpha) roundtrip
+  accurately.
+- **4-component RGBA `MCT = 1` (`B4`):** Retained and encoded trailing alpha in
+  `prepare_unquantized_dwt_for_tile_rect` and `unquantized_dwt_retention_bytes`,
+  applied `inverse_ict` to `&mut planes[..3]` when `planes.len() >= 3`, and
+  restricted `precision + 1` RCT range expansion to chroma components `1..=2`.
+- **`YCbCr` domain & CMYK contrast masking (`B5`):** Preserved `YCbCr` in
+  `ColorSpace::encoding_domain()` separately from `is_mct_rgb_domain()` so
+  `YCbCr` encodes emit `MCT = 0`, and adapted paper-white contrast masking for
+  subtractive CMYK ink values.
+- **Multi-`colr` `PREC` & ICC retention (`B6`):** Parsed all `colr` boxes in
+  `jp2h`, selecting the highest-`PREC` supported entry and retaining raw ICC
+  bytes across both `METH = 2` and `METH = 3` for Gray, RGB, CMYK, Lab, and
+  multi-channel profiles with `XYZ ` or `Lab ` PCS.
+
+### Memory & `Jp2BufferPool` (JP2-A: `M1`–`M6`)
+
+- **Windowed ROI & streaming strip decoder (`M1`):** Added
+  `WindowedSplitSubbands` for region-clipped (`DecodeRegion`) decodes and
+  additive `Jp2StripDecoder` (`new`, `with_buffer_pool`, `next_strip_into`,
+  `decoded_dimensions`, `remaining_rows`) for bounded-memory top-to-bottom
+  striped decoding.
+- **Zero-subband elision & parallel gap zeroing (`M2`):** Added
+  `SubbandBuf::Zero` to avoid allocating all-zero subbands, unscrubbed pool
+  checkouts (`take_unscrubbed_f32` / `take_unscrubbed_i32`), and parallel
+  worker zeroing of zero-pass code-block gaps.
+- **`Jp2BufferPool` unification (`M3`):** Unified `f32`/`i32` parked planes onto
+  `Vec<u32>` storage with geometric ~12.5% size-class buckets, raised
+  `DEFAULT_DECODE_BUFFER_POOL_BYTES` to `192 MiB`, and parked `coarse` DWT
+  buffers early during 9/7 synthesis.
+- **Alpha-first RGBA & streaming non-fast paths (`M4`):** Reconstructed 4-comp
+  RGBA `MCT = 1` alpha before RGB Tier-1 planes and streamed `>8-bit`, `sYCC`,
+  and palette (`pclr`/`cmap`) outputs without full-frame planar `i32`
+  intermediates.
+- **Zero-clone preparation & flat arenas (`M5`):** Stored `ParsedJp2Core` in
+  `Arc` inside `PreparedJp2`, moved Tier-2 segment/tag-tree allocations into
+  reusable flat arenas on `DecodeScratch`, and cached `LevelSynthScratch` /
+  `LevelSynth53Scratch`.
+- **Encoder peak memory (`M6`):** Streamed tile `f32` reconstructions directly
+  into `StreamEvaluator::linear`, dropped `Observation::tile_parts` cloning
+  during rate probing, and avoided redundant codestream re-parsing during JP2
+  wrapping.
+
+### Decoding CPU efficiency, SIMD & concurrency (JP2-B: `P1`–`P5`)
+
+- **Tier-1 (`P1`):** Extracted `MqLocal` with `#[cold] fill_slow`, added
+  const-unrolled 4-row stripe decoders, fused `LUT_CTXNO_SC`/`LUT_SPB` into a
+  256-byte table, skipped `scratch.reset` on zero-pass code-blocks, and reduced
+  per-worker `max_abs` once after the parallel loop.
+- **Native `aarch64` NEON (`P2`):** Added `std::arch::aarch64` NEON kernels
+  (active under `--no-default-features`) for 4×4 transpose/dequantization, 5/3
+  and non-FMA 9/7 lifting + interleave, `inverse_ict`/`inverse_rct`, and
+  RGB/RGBA/Gray packing.
+- **Tier-2 (`P3`):** Added progression early-exit for `RLCP`/`RPCL`/single-layer
+  `LRCP`, `PLT`/`TLM` marker parsing and fast-skipping, and a 64-bit buffered
+  `PacketBioReader`.
+- **DWT & packers (`P4`):** Added L1D strip-blocked (`STRIP_W = 256`) 9/7 and
+  5/3 synthesis, explicit non-FMA AVX2 `stream97` kernels, AVX2 `inverse_ict` /
+  `finalize_gray_row_*` / `sycc_to_rgb`, and parallel packing for non-tight
+  target strides and ROIs.
+- **Scheduling (`P5`):** Weighted Tier-1 work by compressed bytes, cache-line
+  aligned the worker cursor, parallelized Gray8 `build_prefix`, and enabled
+  multi-tile parallel dispatch when `tile_count >= 2 && workers > 1`.
+
+### Non-standard color spaces, unrestricted ICC & `QCC`/`COC` (JP2-C)
+
+- **Additive `0.4.2` API:** Added `ContainerConformance`, `ExtendedColorSpace`,
+  `ExtendedIccComponentModel`, `ChannelRole`, `ExtendedColorEncoding`,
+  `ComponentWaveletOverride`, `LinearSrgbTransform`, `EncodeRequest`,
+  `encode_with_request`, `encode_view_with_request`,
+  `encode_view_to_writer_with_request`, `ExtendedDecodeMetadata`,
+  `inspect_jp2_extended_with_limits`, `PreparedJp2::{icc_profile_bytes,
+  extended_colorspace, channel_roles}`, and `Image`/`ImageView` CMYK,
+  CMYK+Alpha, and `sYCC` constructors while keeping all `0.4.1` enums and
+  all-`pub` structs unchanged.
+- **Container & codestream:** Defaulted Part-2 ICC (`METH = 3`), `CIELab`
+  (`EnumCS = 14`), and `DeviceN` to ISO 15444-2 (`ftyp = "jpx "` + `rreq`),
+  with opt-in `ContainerConformance::LegacyJp2Icc` (`ftyp = "jp2 "` +
+  `METH = 2`); enabled `sYCC` (`EnumCS = 18`) with BT.601 PCRD weights, rich
+  `cdef` role encoding/decoding, per-component `QCC`/`COC` (hybrid 9/7 + 5/3
+  CMYK and lossless RGB `RCT`), and upgraded `box_downscale_view` and built-in
+  linearizers.
+
+## 0.4.1 — 2026-12-14
 
 ### Decoding performance and memory
 

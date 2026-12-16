@@ -62,14 +62,18 @@ fn pure_k_gcr_dramatically_improves_dark_cmy_accuracy_and_locks_pure_k() -> Resu
     // Feasible recipes stay exact identity; violating recipes obey cap and monotonic K.
     for c in [0_u16, 15_000, 40_000, 65_535] {
         for m in [0_u16, 25_000, 65_535] {
-            for y in [0_u16, 35_000, 65_535] {
-                for k in [0_u16, 20_000, 65_535] {
-                    assert_gcr_sample(&gcr, [c, m, y, k], cap);
-                }
-            }
+            assert_gcr_yk_grid(&gcr, c, m, cap);
         }
     }
     Ok(())
+}
+
+fn assert_gcr_yk_grid(table: &InkTable, c: u16, m: u16, cap: u32) {
+    for y in [0_u16, 35_000, 65_535] {
+        for k in [0_u16, 20_000, 65_535] {
+            assert_gcr_sample(table, [c, m, y, k], cap);
+        }
+    }
 }
 
 fn assert_gcr_sample(table: &InkTable, src: [u16; 4], cap: u32) {

@@ -22,22 +22,31 @@
 use std::cell::RefCell;
 use std::sync::{Arc, Mutex};
 
+use jbig2enc_rust::MonoBitmap;
 use jbig2enc_rust::decode::{
     DecodeError, DecodeOptions, DecodeStrictness, DecodedGlobals, DecoderContext,
-    decode_embedded_with_globals, decode_globals,
+    decode_embedded_with_globals_into, decode_globals,
 };
 use jbig2enc_rust::shared::limits::DecodeLimits as Jbig2Limits;
 
 use crate::image::codec::{DecodeLimits, DecodedFormat, DecodedImage, ImageCodec};
 use crate::image::{DecodeParameters, ImageDescriptor, ImageError, StreamFilter};
 
+struct Jbig2Scratch {
+    ctx: DecoderContext,
+    bitmap: MonoBitmap,
+}
+
 // Decoder scratch is internal implementation state, not a process-global
 // document cache.
 thread_local! {
     /// Decoder scratch belongs to one render worker and is reused across page
     /// streams. This mirrors the JPX adapter's worker-local session and avoids
-    /// reallocating arithmetic contexts and region buffers for every page.
-    static JBIG2_CONTEXT: RefCell<DecoderContext> = RefCell::new(DecoderContext::new());
+    /// reallocating arithmetic contexts and region/page buffers for every page.
+    static JBIG2_SCRATCH: RefCell<Jbig2Scratch> = RefCell::new(Jbig2Scratch {
+        ctx: DecoderContext::new(),
+        bitmap: MonoBitmap::default(),
+    });
 }
 
 const MAX_CACHED_GLOBALS_BYTES: usize = 32 * 1024 * 1024;
@@ -89,15 +98,6 @@ impl ImageCodec for Jbig2Codec {
             .as_ref()
             .filter(|globals| !globals.is_empty());
 
-        // PDF streams use the embedded JBIG2 organization. A standalone T.88
-        // file header is invalid here; allowing the decoder to auto-detect it
-        // would paint content that PDFium declines and leaves blank.
-        if jbig2enc_rust::decode::file::has_file_magic(data) {
-            return Err(ImageError::Decode(
-                "JBIG2: standalone file header in embedded stream".into(),
-            ));
-        }
-
         let input_bytes = data
             .len()
             .checked_add(globals.map_or(0, |g| g.len()))
@@ -120,66 +120,21 @@ impl ImageCodec for Jbig2Codec {
         let decoded_globals = globals
             .map(|bytes| self.decode_globals_cached(bytes, &options))
             .transpose()?;
-        let bitmap = JBIG2_CONTEXT
-            .with(|ctx| {
-                decode_embedded_with_globals(
-                    decoded_globals.as_deref(),
-                    data,
-                    &options,
-                    &mut ctx.borrow_mut(),
-                )
-            })
+        JBIG2_SCRATCH.with(|scratch| {
+            let mut scratch = scratch.borrow_mut();
+            let Jbig2Scratch { ctx, bitmap } = &mut *scratch;
+            decode_embedded_with_globals_into(
+                bitmap,
+                decoded_globals.as_deref(),
+                data,
+                &options,
+                ctx,
+            )
             .map_err(map_err)?;
-        if limits.is_cancelled() {
-            return Err(ImageError::Cancelled);
-        }
-
-        let (width, height) = (bitmap.width(), bitmap.height());
-        if width == 0 || height == 0 {
-            return Err(ImageError::Decode("JBIG2: zero dimension".into()));
-        }
-        if u64::from(width) * u64::from(height) > px_budget {
-            return Err(ImageError::TooLarge { width, height });
-        }
-
-        // The decoder's rows are MSB-first `u32` words, so their big-endian
-        // bytes are exactly the packed Mono1 layout the engine wants:
-        // `ceil(width / 8)` bytes per row, MSB = leftmost pixel. Its
-        // `set bit = black` polarity is the opposite of PDF's, so every byte
-        // is inverted (black -> sample 0, white -> sample 1). Both happen in
-        // one pass straight into the shared output allocation.
-        let stride = (width as usize).div_ceil(8);
-        let bytes = stride
-            .checked_mul(height as usize)
-            .ok_or_else(|| ImageError::Decode("JBIG2: size overflow".into()))?;
-        if bytes as u64 > limits.max_output_bytes {
-            return Err(ImageError::TooLarge { width, height });
-        }
-
-        let mut data = zeroed_arc(bytes);
-        let Some(out) = Arc::get_mut(&mut data) else {
-            return Err(ImageError::Decode(
-                "JBIG2: output allocation unexpectedly became shared".into(),
-            ));
-        };
-        for (y, dst) in out.chunks_exact_mut(stride).enumerate() {
-            if y % 256 == 0 && limits.is_cancelled() {
+            if limits.is_cancelled() {
                 return Err(ImageError::Cancelled);
             }
-            // A row holds `ceil(width / 32)` words; the last byte chunk may
-            // be shorter than a word.
-            for (d, &w) in dst.chunks_mut(4).zip(bitmap.row(y as u32)) {
-                let inverted = (!w).to_be_bytes();
-                d.copy_from_slice(&inverted[..d.len()]);
-            }
-        }
-
-        Ok(DecodedImage {
-            width,
-            height,
-            format: DecodedFormat::Mono1,
-            stride,
-            data,
+            copy_inverted_bitmap(bitmap, limits, px_budget)
         })
     }
 
@@ -200,8 +155,10 @@ impl ImageCodec for Jbig2Codec {
     }
 
     fn release_idle_memory(&self) {
-        JBIG2_CONTEXT.with(|ctx| {
-            *ctx.borrow_mut() = DecoderContext::new();
+        JBIG2_SCRATCH.with(|scratch| {
+            let mut scratch = scratch.borrow_mut();
+            scratch.ctx.trim_idle_memory();
+            scratch.bitmap = MonoBitmap::default();
         });
     }
 }
@@ -231,10 +188,7 @@ impl Jbig2Codec {
         // Decode outside the lock. Concurrent first-page misses may duplicate
         // this work once, but page decodes never serialize behind the cache.
         let decoded = Arc::new(decode_globals(encoded, options).map_err(map_err)?);
-        let retained = decoded
-            .retained_bytes()
-            .checked_add(encoded.len())
-            .unwrap_or(usize::MAX);
+        let retained = decoded.retained_bytes().saturating_add(encoded.len());
         let caller_budget = options.limits.max_retained_bytes;
         if retained <= caller_budget.min(MAX_CACHED_GLOBALS_BYTES) {
             *lock_unpoisoned(&self.globals_cache) = Some(CachedGlobals {
@@ -244,6 +198,69 @@ impl Jbig2Codec {
             });
         }
         Ok(decoded)
+    }
+}
+
+fn copy_inverted_bitmap(
+    bitmap: &MonoBitmap,
+    limits: &DecodeLimits,
+    px_budget: u64,
+) -> Result<DecodedImage, ImageError> {
+    let (width, height) = (bitmap.width(), bitmap.height());
+    if width == 0 || height == 0 {
+        return Err(ImageError::Decode("JBIG2: zero dimension".into()));
+    }
+    if u64::from(width) * u64::from(height) > px_budget {
+        return Err(ImageError::TooLarge { width, height });
+    }
+
+    // The decoder's rows are MSB-first `u32` words, so their big-endian
+    // bytes are exactly the packed Mono1 layout the engine wants:
+    // `ceil(width / 8)` bytes per row, MSB = leftmost pixel. Its
+    // `set bit = black` polarity is the opposite of PDF's, so every word
+    // is inverted (black -> sample 0, white -> sample 1). Both happen in
+    // one pass straight into the shared output allocation.
+    let stride = (width as usize).div_ceil(8);
+    let bytes = stride
+        .checked_mul(height as usize)
+        .ok_or_else(|| ImageError::Decode("JBIG2: size overflow".into()))?;
+    if bytes as u64 > limits.max_output_bytes {
+        return Err(ImageError::TooLarge { width, height });
+    }
+
+    let mut data = zeroed_arc(bytes);
+    let Some(out) = Arc::get_mut(&mut data) else {
+        return Err(ImageError::Decode(
+            "JBIG2: output allocation unexpectedly became shared".into(),
+        ));
+    };
+    for (y, dst) in out.chunks_exact_mut(stride).enumerate() {
+        if y % 256 == 0 && limits.is_cancelled() {
+            return Err(ImageError::Cancelled);
+        }
+        write_inverted_row(dst, bitmap.row(y as u32));
+    }
+
+    Ok(DecodedImage {
+        width,
+        height,
+        format: DecodedFormat::Mono1,
+        stride,
+        data,
+    })
+}
+
+#[inline]
+fn write_inverted_row(dst: &mut [u8], src: &[u32]) {
+    let (chunks, tail) = dst.as_chunks_mut::<4>();
+    for (chunk, &w) in chunks.iter_mut().zip(src) {
+        *chunk = (!w).to_be_bytes();
+    }
+    if !tail.is_empty()
+        && let Some(&last_word) = src.get(chunks.len())
+    {
+        let bytes = (!last_word).to_be_bytes();
+        tail.copy_from_slice(&bytes[..tail.len()]);
     }
 }
 
@@ -456,5 +473,57 @@ mod tests {
             loose.max_retained_bytes,
             Jbig2Limits::default().max_retained_bytes
         );
+    }
+
+    fn patterned_bitmap(width: u32, height: u32) -> MonoBitmap {
+        let mut bm = MonoBitmap::new(width, height, false, &Jbig2Limits::default()).unwrap();
+        for y in 0..height {
+            for x in 0..width {
+                bm.set(x, y, (x * 3 + y * 5) % 7 < 3);
+            }
+        }
+        bm
+    }
+
+    #[test]
+    fn word_wise_row_invert_matches_byte_reference_for_all_width_mod_32_and_offsets() {
+        for width in [1u32, 7, 8, 9, 12, 16, 24, 25, 31, 32, 33, 40, 63, 64, 65, 97] {
+            let bm = patterned_bitmap(width, 3);
+            let img = copy_inverted_bitmap(&bm, &DecodeLimits::default(), u64::MAX).unwrap();
+            assert_eq!(img.stride, (width as usize).div_ceil(8));
+
+            for (y, row_bytes) in img.data.chunks_exact(img.stride).enumerate() {
+                let mut expected = vec![0u8; img.stride];
+                for (d, &w) in expected.chunks_mut(4).zip(bm.row(y as u32)) {
+                    let inverted = (!w).to_be_bytes();
+                    d.copy_from_slice(&inverted[..d.len()]);
+                }
+                assert_eq!(row_bytes, expected.as_slice(), "width={width}, y={y}");
+            }
+        }
+    }
+
+    #[test]
+    fn release_idle_memory_trims_and_remains_reusable() {
+        let codec = Jbig2Codec::new();
+        let first = codec
+            .decode(
+                JBIG2_L_12X5,
+                &descriptor(),
+                &DecodeParameters::default(),
+                &DecodeLimits::default(),
+            )
+            .expect("first decode");
+        codec.release_idle_memory();
+        let second = codec
+            .decode(
+                JBIG2_L_12X5,
+                &descriptor(),
+                &DecodeParameters::default(),
+                &DecodeLimits::default(),
+            )
+            .expect("decode after release_idle_memory");
+        assert_eq!(&*first.data, EXPECT_L);
+        assert_eq!(second.data, first.data);
     }
 }

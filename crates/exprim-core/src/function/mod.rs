@@ -502,7 +502,7 @@ enum Sym {
 /// Parse the raw bytes of a Type 4 stream (the `{ … }` program text) into an
 /// opaque [`PsProgram`]. Returns `None` for malformed text — unbalanced
 /// braces, an unknown token, a missing outer brace group, or nesting beyond
-/// [`PS_MAX_DEPTH`] — so the caller can fall back to [`Function::Identity`].
+/// `PS_MAX_DEPTH` — so the caller can fall back to [`Function::Identity`].
 ///
 /// Accepts PostScript whitespace and `%` end-of-line comments. Numbers parse
 /// as integers where possible, otherwise as finite reals; `true`/`false` are

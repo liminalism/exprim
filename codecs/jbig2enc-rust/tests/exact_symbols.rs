@@ -207,17 +207,16 @@ fn exact_symbols_preserve_sparse_odd_widths_blank_and_solid_pages() {
 
 #[test]
 fn conflicting_exact_fidelity_settings_fail_before_ingest() {
-    for conflict in 0..9 {
+    for conflict in 0..8 {
         let mut cfg = Jbig2Config::text_lossless();
         match conflict {
             0 => cfg.lossy_symbol_mode = LossySymbolMode::SymbolUnify,
             1 => cfg.text_comb_op = 1,
             2 => cfg.generic.comb_operator = 4,
             3 => cfg.default_pixel = true,
-            4 => cfg.text_transposed = true,
-            5 => cfg.text_ref_corner = 0,
-            6 => cfg.text_refine_template = 1,
-            7 => cfg.text_log_strips = 4,
+            4 => cfg.text_ref_corner = 4,
+            5 => cfg.text_refine_template = 2,
+            6 => cfg.text_log_strips = 4,
             _ => cfg.text_ds_offset = 16,
         }
         assert!(Jbig2Encoder::try_new(&cfg).is_err());
@@ -225,6 +224,15 @@ fn conflicting_exact_fidelity_settings_fail_before_ingest() {
         assert!(encoder.add_page(&array(&fixture(0))).is_err());
         assert_eq!(encoder.get_page_count(), 0);
         assert!(encoder.flush_pdf_split().is_err());
+    }
+
+    // S2 prep: text_ref_corner 0..=3, text_transposed, and text_refine_template 0..=1 are valid.
+    for corner in 0..=3 {
+        let mut cfg = Jbig2Config::text_lossless();
+        cfg.text_ref_corner = corner;
+        cfg.text_transposed = true;
+        cfg.text_refine_template = 1;
+        assert!(Jbig2Encoder::try_new(&cfg).is_ok());
     }
 }
 

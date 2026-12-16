@@ -27,7 +27,7 @@ fn reference_data_dir() -> PathBuf {
     for candidate in [
         manifest.join("../../reference-data"),
         manifest.join("../reference-data"),
-        PathBuf::from(r"D:\projects\color-print-project\reference-data"),
+        manifest.join("../../../color-print-project/reference-data"),
     ] {
         if candidate.is_dir() {
             return candidate;

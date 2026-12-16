@@ -796,33 +796,42 @@ q 24 0 0 24 62 12 cm /Im Do Q
         }
 
         // Concurrent 8-thread strip emission sharing immutable &PageCoveragePlan.
-        let mut handles = Vec::new();
-        for tid in 0..8u32 {
-            let plan_clone = Arc::clone(&plan);
-            let limits_clone = limits.clone();
-            handles.push(thread::spawn(move || {
-                let mut rows_out = Vec::new();
-                let mut y = tid;
-                while y < height {
-                    let draws = collect_draws(&plan_clone, y..y + 1, &limits_clone)
-                        .expect("emit 1-row strip");
-                    rows_out.push((y, row_records_for_y(&draws, y)));
-                    y += 8;
-                }
-                rows_out
-            }));
-        }
-        let mut parallel: BTreeMap<u32, Vec<RowRecord>> = BTreeMap::new();
-        for h in handles {
-            for (y, rec) in h.join().expect("worker thread") {
-                parallel.insert(y, rec);
-            }
-        }
+        let parallel = collect_rows_parallel(&plan, height, &limits);
         assert_eq!(
             parallel, full,
             "8-thread strip emission diverged from single-thread full-page at {precision:?}"
         );
     }
+}
+
+fn collect_rows_parallel(
+    plan: &Arc<PageCoveragePlan>,
+    height: u32,
+    limits: &CoverageLimits,
+) -> BTreeMap<u32, Vec<RowRecord>> {
+    let mut handles = Vec::new();
+    for tid in 0..8u32 {
+        let plan_clone = Arc::clone(plan);
+        let limits_clone = limits.clone();
+        handles.push(thread::spawn(move || {
+            let mut rows_out = Vec::new();
+            let mut y = tid;
+            while y < height {
+                let draws =
+                    collect_draws(&plan_clone, y..y + 1, &limits_clone).expect("emit 1-row strip");
+                rows_out.push((y, row_records_for_y(&draws, y)));
+                y += 8;
+            }
+            rows_out
+        }));
+    }
+    let mut parallel: BTreeMap<u32, Vec<RowRecord>> = BTreeMap::new();
+    for h in handles {
+        for (y, rec) in h.join().expect("worker thread") {
+            parallel.insert(y, rec);
+        }
+    }
+    parallel
 }
 
 #[test]
@@ -1103,9 +1112,7 @@ fn translated_and_scaled_transparency_group_bounds_not_double_transformed() {
                     begin_groups.push((group_id, bounds_px, isolated, knockout));
                 }
                 CoverageEvent::BeginDraw { .. } => {
-                    if group_depth > 0 {
-                        draws_inside_group += 1;
-                    }
+                    draws_inside_group += usize::from(group_depth > 0);
                 }
                 CoverageEvent::EndGroup { group_id } => {
                     group_depth -= 1;

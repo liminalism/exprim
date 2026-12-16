@@ -63,30 +63,33 @@ pub fn summarize(
         return Err(Error::InvalidRaster);
     }
     samples.sort_unstable_by(f64::total_cmp);
-    let percentile = |p: u128| {
-        let rank = (p * n as u128).div_ceil(100) as usize;
-        if !samples.is_empty() {
-            return samples[rank - 1];
-        }
-        let mut total = 0;
-        for (i, c) in bins.iter().enumerate() {
-            total += c;
-            if total >= rank {
-                return maximum
-                    .min((i + 1) as f64 / 10.)
-                    .max(if i == 2000 { maximum } else { 0. });
-            }
-        }
-        maximum
-    };
     Ok(Statistics {
         mean,
-        p95: percentile(95),
-        p99: percentile(99),
+        p95: percentile_value(&samples, &bins, n, maximum, 95),
+        p99: percentile_value(&samples, &bins, n, maximum, 99),
         maximum,
         position: (index % width, index / width),
         fraction_above: above as f64 / n as f64,
     })
+}
+
+fn percentile_value(samples: &[f64], bins: &[usize; 2001], n: usize, maximum: f64, p: u128) -> f64 {
+    let rank = (p * n as u128).div_ceil(100) as usize;
+    if !samples.is_empty() {
+        return samples[rank - 1];
+    }
+    let mut total = 0;
+    for (i, c) in bins.iter().enumerate() {
+        total += c;
+        if total < rank {
+            continue;
+        }
+        if i == 2000 {
+            return maximum;
+        }
+        return maximum.min((i + 1) as f64 / 10.);
+    }
+    maximum
 }
 
 /// Compare opaque display rasters with encoded sRGB channels. Alpha is ignored.

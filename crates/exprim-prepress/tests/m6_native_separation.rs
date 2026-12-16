@@ -94,9 +94,7 @@ fn compare_planes(nw: u32, nh: u32, native: &[u16], gw: u32, gh: u32, gs: &[u16]
             {
                 stats.interior_pixels += 1;
                 stats.interior_max_diff = stats.interior_max_diff.max(diff);
-                if diff > 257 {
-                    stats.interior_mismatch_gt_257 += 1;
-                }
+                stats.interior_mismatch_gt_257 += usize::from(diff > 257);
             }
         }
     }

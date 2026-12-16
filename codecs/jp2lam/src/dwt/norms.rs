@@ -52,6 +52,15 @@ pub(crate) fn get_norm_97(level: u32, band: BandOrientation) -> f64 {
     DWT_NORMS_97[orient][clamped as usize]
 }
 
+pub(crate) fn sycc_component_weight(component_index: usize) -> f64 {
+    match component_index {
+        0 => 1.0,
+        1 => 1.086,
+        2 => 0.825,
+        _ => 1.0,
+    }
+}
+
 pub(crate) fn band_gain(band: BandOrientation) -> u8 {
     match band {
         BandOrientation::Ll => 0,

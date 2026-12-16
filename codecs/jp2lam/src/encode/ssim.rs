@@ -15,8 +15,9 @@ use jpxl_perceptual::{
 use crate::decode::{DecodeLimits, DecodeRequest, DecodeResult, Jp2Decoder};
 use crate::error::{Jp2LamError, Result};
 use crate::model::{
-    ColorSpace, DisplayColor, DisplayProfile, Image, ImageView, PerceptualEffort,
-    PerceptualObservation, PerceptualTarget,
+    ColorSpace, DisplayColor, DisplayProfile, ExtendedColorEncoding, ExtendedIccComponentModel,
+    Image, ImageView, LinearSrgbTransform, PerceptualEffort, PerceptualObservation,
+    PerceptualTarget, icc_tag_table,
 };
 
 /// Pixel probes (reconstruct + metric evaluations) the perceptual search has spent,
@@ -460,6 +461,7 @@ pub struct StreamEvaluator {
     metric: Ssimulacra2,
     linear: [Vec<f32>; 3],
     conditioner: Option<DisplayConditioner>,
+    builtin_linearizer: BuiltinLinearizer,
     width: u32,
     height: u32,
     /// Size the metric actually runs at, after display conditioning.
@@ -491,18 +493,44 @@ impl StreamEvaluator {
         Self::new(&image, Some(display))
     }
 
+    #[allow(dead_code)]
     pub(crate) fn for_target(image: &ImageView<'_>, target: &PerceptualTarget) -> Result<Self> {
         Self::new(image, target.display)
     }
 
+    pub(crate) fn for_target_with_encoding(
+        image: &ImageView<'_>,
+        target: &PerceptualTarget,
+        encoding: &ExtendedColorEncoding,
+        linear_transform: Option<&dyn LinearSrgbTransform>,
+    ) -> Result<Self> {
+        Self::new_with_encoding(image, target.display, encoding, linear_transform)
+    }
+
     fn new(image: &ImageView<'_>, display: Option<DisplayProfile>) -> Result<Self> {
+        let encoding = default_encoding_for_view(image)?;
+        Self::new_with_encoding(image, display, &encoding, None)
+    }
+
+    fn new_with_encoding(
+        image: &ImageView<'_>,
+        display: Option<DisplayProfile>,
+        encoding: &ExtendedColorEncoding,
+        linear_transform: Option<&dyn LinearSrgbTransform>,
+    ) -> Result<Self> {
         let _p = crate::encode::profile_enter("ssim::evaluator_new");
         let width = image.width;
         let height = image.height;
         let pixels = usize::try_from(u64::from(width) * u64::from(height))
             .map_err(|_| Jp2LamError::InvalidInput("image area exceeds usize".into()))?;
         let mut linear = [vec![0.0; pixels], vec![0.0; pixels], vec![0.0; pixels]];
-        source_to_linear_ref(image, &mut linear)?;
+        let builtin_linearizer = BuiltinLinearizer::from_encoding(encoding)?;
+        fill_linear_from_view_with_color(
+            image,
+            &builtin_linearizer,
+            linear_transform,
+            &mut linear,
+        )?;
         let mut conditioner =
             display.and_then(|profile| DisplayConditioner::new(width, height, profile));
         let (metric_width, metric_height) = match &mut conditioner {
@@ -530,6 +558,7 @@ impl StreamEvaluator {
             metric: Ssimulacra2::new(),
             linear,
             conditioner,
+            builtin_linearizer,
             width,
             height,
             metric_width,
@@ -562,6 +591,7 @@ impl StreamEvaluator {
     }
 
     /// Score an already reconstructed raster (internal candidate path).
+    #[allow(dead_code)]
     pub(crate) fn score_image(
         &mut self,
         image: &Image,
@@ -573,16 +603,41 @@ impl StreamEvaluator {
         self.score_decoded(image, reconstruct_millis.unwrap_or(0))
     }
 
-    fn score_decoded(
+    /// M6 streaming probe: write linearized candidate samples directly into
+    /// `self.linear` (or `self.candidate` for display-resampled encodes)
+    /// without allocating an intermediate `Image` or full-plane `i32` raster.
+    pub(crate) fn score_with_linear_writer<F>(
         &mut self,
-        decoded: &Image,
-        reconstruct_millis: u64,
-    ) -> Result<PerceptualObservation> {
-        let _p = crate::encode::profile_enter("ssim::score_decoded");
-        if (decoded.width, decoded.height) != (self.width, self.height) {
-            return self.score_display_sized_candidate(decoded, reconstruct_millis);
+        width: u32,
+        height: u32,
+        write_fn: F,
+    ) -> Result<PerceptualObservation>
+    where
+        F: FnOnce(&mut [Vec<f32>; 3]) -> Result<u64>,
+    {
+        let _p = crate::encode::profile_enter("ssim::score_with_linear_writer");
+        self.evaluations = self.evaluations.saturating_add(1);
+        if (width, height) == (self.width, self.height) {
+            let reconstruct_millis = write_fn(&mut self.linear)?;
+            return self.score_buffered_linear(reconstruct_millis);
         }
-        decoded_to_linear(decoded, &mut self.linear)?;
+        if (width, height) != (self.metric_width, self.metric_height) {
+            return Err(Jp2LamError::DecodeFailed(format!(
+                "decoded {}x{} is neither the source {}x{} nor the metric size {}x{}",
+                width, height, self.width, self.height, self.metric_width, self.metric_height
+            )));
+        }
+        let mut planes = self.candidate.take().unwrap_or_else(|| {
+            let pixels = self.metric_width as usize * self.metric_height as usize;
+            [vec![0.0; pixels], vec![0.0; pixels], vec![0.0; pixels]]
+        });
+        let result = write_fn(&mut planes)
+            .and_then(|reconstruct_millis| self.score_display_planes(&mut planes, reconstruct_millis));
+        self.candidate = Some(planes);
+        result
+    }
+
+    fn score_buffered_linear(&mut self, reconstruct_millis: u64) -> Result<PerceptualObservation> {
         let (width, height) = match self.conditioner.as_mut() {
             Some(conditioner) => {
                 conditioner.apply(&self.linear, self.width, self.height);
@@ -593,8 +648,6 @@ impl StreamEvaluator {
         let planes = self.conditioner.as_ref().map_or(&self.linear, |c| &c.out);
         let view = LinearRgbView::new(width, height, &planes[0], &planes[1], &planes[2])
             .map_err(|err| Jp2LamError::DecodeFailed(err.to_string()))?;
-        // Timed from here so `metric_millis` is the SSIMULACRA2 pass itself, at
-        // whatever size it actually runs at.
         let metric_started = Instant::now();
         let result = self
             .metric
@@ -605,6 +658,53 @@ impl StreamEvaluator {
             reconstruct_millis: Some(reconstruct_millis),
             metric_millis: Some(millis_since(metric_started)),
         })
+    }
+
+    fn score_display_planes(
+        &mut self,
+        planes: &mut [Vec<f32>; 3],
+        reconstruct_millis: u64,
+    ) -> Result<PerceptualObservation> {
+        if self.conditioner.as_ref().is_some_and(|c| c.gray) {
+            for index in 0..planes[0].len() {
+                let luma = display_luma(planes[0][index], planes[1][index], planes[2][index]);
+                planes[0][index] = luma;
+                planes[1][index] = luma;
+                planes[2][index] = luma;
+            }
+        }
+        let view = LinearRgbView::new(
+            self.metric_width,
+            self.metric_height,
+            &planes[0],
+            &planes[1],
+            &planes[2],
+        )
+        .map_err(|err| Jp2LamError::DecodeFailed(err.to_string()))?;
+        let metric_started = Instant::now();
+        let result = self
+            .metric
+            .score(&self.reference, view, &SerialExecutor)
+            .map_err(|err| Jp2LamError::EncodeFailed(err.to_string()))?;
+        Ok(PerceptualObservation {
+            score: result.score,
+            reconstruct_millis: Some(reconstruct_millis),
+            metric_millis: Some(millis_since(metric_started)),
+        })
+    }
+
+    fn score_decoded(
+        &mut self,
+        decoded: &Image,
+        reconstruct_millis: u64,
+    ) -> Result<PerceptualObservation> {
+        let _p = crate::encode::profile_enter("ssim::score_decoded");
+        if (decoded.width, decoded.height) != (self.width, self.height) {
+            return self.score_display_sized_candidate(decoded, reconstruct_millis);
+        }
+        let view = decoded.as_view()?;
+        fill_linear_from_view_with_color(&view, &self.builtin_linearizer, None, &mut self.linear)?;
+        self.score_buffered_linear(reconstruct_millis)
     }
 
     /// Score a stream that already decodes at the metric size: a display encode
@@ -630,7 +730,9 @@ impl StreamEvaluator {
             let pixels = self.metric_width as usize * self.metric_height as usize;
             [vec![0.0; pixels], vec![0.0; pixels], vec![0.0; pixels]]
         });
-        let filled = decoded_to_linear(decoded, &mut planes);
+        let filled = decoded.as_view().and_then(|view| {
+            fill_linear_from_view_with_color(&view, &self.builtin_linearizer, None, &mut planes)
+        });
         if filled.is_ok() && self.conditioner.as_ref().is_some_and(|c| c.gray) {
             for index in 0..planes[0].len() {
                 let luma = display_luma(planes[0][index], planes[1][index], planes[2][index]);
@@ -880,12 +982,405 @@ pub(crate) fn linear_to_srgb8(value: f32) -> u8 {
     }
 }
 
+/// Nearest N-bit sRGB code to a linear value. Uses [`srgb8_lut`] fast path for
+/// 8-bit samples.
+pub(crate) fn linear_to_srgb_code(value: f32, precision: u32) -> i32 {
+    if precision == 8 {
+        return i32::from(linear_to_srgb8(value));
+    }
+    let clamped = value.clamp(0.0, 1.0);
+    let encoded = if clamped <= 0.003_130_8 {
+        12.92 * clamped
+    } else {
+        1.055 * clamped.powf(1.0 / 2.4) - 0.055
+    };
+    let max_val = ((1i64 << precision) - 1).max(1) as f32;
+    (encoded * max_val + 0.5).clamp(0.0, max_val) as i32
+}
+
+pub(crate) fn srgb_sample_to_linear(sample: i32, precision: u32) -> f32 {
+    if precision == 8 {
+        return srgb8_lut()[sample.clamp(0, 255) as usize];
+    }
+    srgb_v_to_linear(sample_norm(sample, precision))
+}
+
+#[allow(dead_code)]
 fn source_to_linear_ref(image: &ImageView<'_>, out: &mut [Vec<f32>; 3]) -> Result<()> {
     fill_linear_from_view(image, out)
 }
 
+#[allow(dead_code)]
 fn decoded_to_linear(image: &Image, out: &mut [Vec<f32>; 3]) -> Result<()> {
     fill_linear_from_view(&image.as_view()?, out)
+}
+
+pub(crate) fn supports_matrix_shaper_icc(
+    bytes: &[u8],
+    model: ExtendedIccComponentModel,
+) -> bool {
+    parse_matrix_shaper_icc(bytes, model).is_some()
+}
+
+fn default_encoding_for_view(image: &ImageView<'_>) -> Result<ExtendedColorEncoding> {
+    match image.colorspace.encoding_domain() {
+        ColorSpace::Gray => Ok(ExtendedColorEncoding::Gray),
+        ColorSpace::Srgb => Ok(ExtendedColorEncoding::Srgb),
+        other => Err(Jp2LamError::InvalidInput(format!(
+            "perceptual scoring supports gray and sRGB, got {other:?}"
+        ))),
+    }
+}
+
+#[derive(Clone)]
+pub(crate) enum BuiltinLinearizer {
+    SrgbOrGray,
+    MatrixIcc(MatrixShaperIcc),
+    Sycc,
+    CieLab,
+    NeedsHook,
+}
+
+impl BuiltinLinearizer {
+    pub(crate) fn from_encoding(encoding: &ExtendedColorEncoding) -> Result<Self> {
+        match encoding {
+            ExtendedColorEncoding::Gray | ExtendedColorEncoding::Srgb => Ok(Self::SrgbOrGray),
+            ExtendedColorEncoding::Sycc => Ok(Self::Sycc),
+            ExtendedColorEncoding::CieLab { .. } => Ok(Self::CieLab),
+            ExtendedColorEncoding::IccProfile {
+                bytes,
+                component_model,
+                ..
+            } => match parse_matrix_shaper_icc(bytes, *component_model) {
+                Some(icc) => Ok(Self::MatrixIcc(icc)),
+                None => Ok(Self::NeedsHook),
+            },
+            ExtendedColorEncoding::Cmyk | ExtendedColorEncoding::DeviceN { .. } => {
+                Ok(Self::NeedsHook)
+            }
+        }
+    }
+
+    pub(crate) fn map_pixel_builtin(&self, samples: &[i32], precisions: &[u32]) -> Result<[f32; 3]> {
+        match self {
+            Self::SrgbOrGray => Ok(map_srgb_or_gray_samples(samples, precisions)),
+            Self::MatrixIcc(icc) => Ok(icc.map_samples(samples, precisions)),
+            Self::Sycc => Ok(map_sycc_samples(samples, precisions)),
+            Self::CieLab => Ok(map_cielab_samples(samples, precisions)),
+            Self::NeedsHook => Err(Jp2LamError::InvalidInput(
+                "perceptual color encoding requires LinearSrgbTransform".into(),
+            )),
+        }
+    }
+}
+
+pub(crate) fn srgb_v_to_linear(v: f32) -> f32 {
+    let clamped = v.clamp(0.0, 1.0);
+    if clamped <= 0.040_45 {
+        clamped / 12.92
+    } else {
+        ((clamped + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+pub(crate) fn sample_norm(sample: i32, precision: u32) -> f32 {
+    let max_val = ((1i64 << precision) - 1).max(1) as f32;
+    (sample as f32 / max_val).clamp(0.0, 1.0)
+}
+
+fn map_srgb_or_gray_samples(samples: &[i32], precisions: &[u32]) -> [f32; 3] {
+    if samples.len() < 3 {
+        let p0 = precisions.first().copied().unwrap_or(8);
+        let y = if p0 == 8 {
+            srgb8_lut()[samples[0].clamp(0, 255) as usize]
+        } else {
+            srgb_v_to_linear(sample_norm(samples[0], p0))
+        };
+        return [y, y, y];
+    }
+    let mut rgb = [0.0f32; 3];
+    for c in 0..3 {
+        let p = precisions.get(c).copied().unwrap_or(8);
+        rgb[c] = if p == 8 {
+            srgb8_lut()[samples[c].clamp(0, 255) as usize]
+        } else {
+            srgb_v_to_linear(sample_norm(samples[c], p))
+        };
+    }
+    rgb
+}
+
+fn map_sycc_samples(samples: &[i32], precisions: &[u32]) -> [f32; 3] {
+    let p0 = precisions.first().copied().unwrap_or(8);
+    let p1 = precisions.get(1).copied().unwrap_or(p0);
+    let p2 = precisions.get(2).copied().unwrap_or(p0);
+    let y = sample_norm(samples[0], p0);
+    let mid1 = (1i32 << (p1 - 1)) as f32;
+    let mid2 = (1i32 << (p2 - 1)) as f32;
+    let max1 = ((1i64 << p1) - 1).max(1) as f32;
+    let max2 = ((1i64 << p2) - 1).max(1) as f32;
+    let cb = (samples[1] as f32 - mid1) / max1;
+    let cr = (samples[2] as f32 - mid2) / max2;
+    let r = (y + 1.402 * cr).clamp(0.0, 1.0);
+    let g = (y - 0.344_136 * cb - 0.714_136 * cr).clamp(0.0, 1.0);
+    let b = (y + 1.772 * cb).clamp(0.0, 1.0);
+    [srgb_v_to_linear(r), srgb_v_to_linear(g), srgb_v_to_linear(b)]
+}
+
+fn lab_f_inv(t: f32) -> f32 {
+    const DELTA: f32 = 6.0 / 29.0;
+    if t > DELTA {
+        t * t * t
+    } else {
+        3.0 * DELTA * DELTA * (t - 4.0 / 29.0)
+    }
+}
+
+// Combined D50-XYZ -> Bradford D65 -> linear sRGB matrix.
+#[rustfmt::skip]
+const D50_XYZ_TO_LINEAR_SRGB: [f32; 9] = [
+     3.133_856_1, -1.616_866_7, -0.490_614_6,
+    -0.978_768_4,  1.916_141_5,  0.033_454_0,
+     0.071_945_3, -0.228_991_4,  1.405_242_7,
+];
+
+fn d50_xyz_to_linear_srgb(xyz: [f32; 3]) -> [f32; 3] {
+    [
+        (D50_XYZ_TO_LINEAR_SRGB[0] * xyz[0]
+            + D50_XYZ_TO_LINEAR_SRGB[1] * xyz[1]
+            + D50_XYZ_TO_LINEAR_SRGB[2] * xyz[2])
+            .clamp(0.0, 1.0),
+        (D50_XYZ_TO_LINEAR_SRGB[3] * xyz[0]
+            + D50_XYZ_TO_LINEAR_SRGB[4] * xyz[1]
+            + D50_XYZ_TO_LINEAR_SRGB[5] * xyz[2])
+            .clamp(0.0, 1.0),
+        (D50_XYZ_TO_LINEAR_SRGB[6] * xyz[0]
+            + D50_XYZ_TO_LINEAR_SRGB[7] * xyz[1]
+            + D50_XYZ_TO_LINEAR_SRGB[8] * xyz[2])
+            .clamp(0.0, 1.0),
+    ]
+}
+
+fn map_cielab_samples(samples: &[i32], precisions: &[u32]) -> [f32; 3] {
+    let p0 = precisions.first().copied().unwrap_or(8);
+    let p1 = precisions.get(1).copied().unwrap_or(p0);
+    let p2 = precisions.get(2).copied().unwrap_or(p0);
+    let l_star = sample_norm(samples[0], p0) * 100.0;
+    let mid1 = (1i32 << (p1 - 1)) as f32;
+    let mid2 = (1i32 << (p2 - 1)) as f32;
+    let max1 = ((1i64 << p1) - 1).max(1) as f32;
+    let max2 = ((1i64 << p2) - 1).max(1) as f32;
+    let a_star = (samples[1] as f32 - mid1) * (255.0 / max1);
+    let b_star = (samples[2] as f32 - mid2) * (255.0 / max2);
+    let fy = (l_star + 16.0) / 116.0;
+    let fx = fy + a_star / 500.0;
+    let fz = fy - b_star / 200.0;
+    let x = 0.964_2 * lab_f_inv(fx);
+    let y = 1.0 * lab_f_inv(fy);
+    let z = 0.824_9 * lab_f_inv(fz);
+    d50_xyz_to_linear_srgb([x, y, z])
+}
+
+#[derive(Clone)]
+pub(crate) struct MatrixShaperIcc {
+    is_gray: bool,
+    trcs: [IccTrc; 3],
+    // Column-major 3x3: [rXYZ, gXYZ, bXYZ]
+    xyz_cols: [[f32; 3]; 3],
+}
+
+impl MatrixShaperIcc {
+    fn map_samples(&self, samples: &[i32], precisions: &[u32]) -> [f32; 3] {
+        if self.is_gray {
+            let p0 = precisions.first().copied().unwrap_or(8);
+            let y = self.trcs[0].eval(sample_norm(samples[0], p0)).clamp(0.0, 1.0);
+            return [y, y, y];
+        }
+        let r_l = self.trcs[0].eval(sample_norm(samples[0], precisions[0]));
+        let g_l = self.trcs[1].eval(sample_norm(samples[1], precisions[1]));
+        let b_l = self.trcs[2].eval(sample_norm(samples[2], precisions[2]));
+        let x = self.xyz_cols[0][0] * r_l + self.xyz_cols[1][0] * g_l + self.xyz_cols[2][0] * b_l;
+        let y = self.xyz_cols[0][1] * r_l + self.xyz_cols[1][1] * g_l + self.xyz_cols[2][1] * b_l;
+        let z = self.xyz_cols[0][2] * r_l + self.xyz_cols[1][2] * g_l + self.xyz_cols[2][2] * b_l;
+        d50_xyz_to_linear_srgb([x, y, z])
+    }
+}
+
+#[derive(Clone)]
+enum IccTrc {
+    Identity,
+    Gamma(f32),
+    Lut(Vec<f32>),
+    Para {
+        func_type: u16,
+        params: [f32; 7],
+    },
+}
+
+impl IccTrc {
+    fn eval(&self, x: f32) -> f32 {
+        let x = x.clamp(0.0, 1.0);
+        match self {
+            Self::Identity => x,
+            Self::Gamma(g) => x.powf(*g),
+            Self::Lut(table) => eval_trc_lut(table, x),
+            Self::Para { func_type, params } => eval_para_trc(*func_type, params, x),
+        }
+    }
+}
+
+fn eval_trc_lut(table: &[f32], x: f32) -> f32 {
+    if table.is_empty() {
+        return x;
+    }
+    let last = table.len() - 1;
+    let pos = x * last as f32;
+    let idx = (pos as usize).min(last);
+    let next = (idx + 1).min(last);
+    let frac = pos - idx as f32;
+    table[idx] * (1.0 - frac) + table[next] * frac
+}
+
+fn eval_para_trc(func_type: u16, p: &[f32; 7], x: f32) -> f32 {
+    match func_type {
+        0 => x.powf(p[0]),
+        1 => {
+            if p[1] != 0.0 && x >= -p[2] / p[1] {
+                (p[1] * x + p[2]).max(0.0).powf(p[0])
+            } else {
+                0.0
+            }
+        }
+        2 => {
+            if p[1] != 0.0 && x >= -p[2] / p[1] {
+                (p[1] * x + p[2]).max(0.0).powf(p[0]) + p[3]
+            } else {
+                p[3]
+            }
+        }
+        3 => {
+            if x >= p[4] {
+                (p[1] * x + p[2]).max(0.0).powf(p[0])
+            } else {
+                p[3] * x
+            }
+        }
+        4 => {
+            if x >= p[4] {
+                (p[1] * x + p[2]).max(0.0).powf(p[0]) + p[5]
+            } else {
+                p[3] * x + p[6]
+            }
+        }
+        _ => x,
+    }
+}
+
+fn parse_matrix_shaper_icc(
+    bytes: &[u8],
+    model: ExtendedIccComponentModel,
+) -> Option<MatrixShaperIcc> {
+    if bytes.len() < 132 || bytes.get(20..24)? != b"XYZ " {
+        return None;
+    }
+    let tags = icc_tag_table(bytes).ok()?;
+    match model {
+        ExtendedIccComponentModel::Gray => {
+            let k_trc = find_tag_bytes(bytes, &tags, *b"kTRC").and_then(parse_icc_trc)?;
+            Some(MatrixShaperIcc {
+                is_gray: true,
+                trcs: [k_trc.clone(), k_trc.clone(), k_trc],
+                xyz_cols: [[0.0; 3]; 3],
+            })
+        }
+        ExtendedIccComponentModel::Rgb => {
+            let r_trc = find_tag_bytes(bytes, &tags, *b"rTRC").and_then(parse_icc_trc)?;
+            let g_trc = find_tag_bytes(bytes, &tags, *b"gTRC").and_then(parse_icc_trc)?;
+            let b_trc = find_tag_bytes(bytes, &tags, *b"bTRC").and_then(parse_icc_trc)?;
+            let r_xyz = find_tag_bytes(bytes, &tags, *b"rXYZ").and_then(parse_icc_xyz)?;
+            let g_xyz = find_tag_bytes(bytes, &tags, *b"gXYZ").and_then(parse_icc_xyz)?;
+            let b_xyz = find_tag_bytes(bytes, &tags, *b"bXYZ").and_then(parse_icc_xyz)?;
+            Some(MatrixShaperIcc {
+                is_gray: false,
+                trcs: [r_trc, g_trc, b_trc],
+                xyz_cols: [r_xyz, g_xyz, b_xyz],
+            })
+        }
+        _ => None,
+    }
+}
+
+fn find_tag_bytes<'a>(
+    bytes: &'a [u8],
+    tags: &[crate::model::IccTag],
+    sig: [u8; 4],
+) -> Option<&'a [u8]> {
+    let tag = tags.iter().find(|tag| tag.signature == sig)?;
+    let start = usize::try_from(tag.offset).ok()?;
+    let end = start.checked_add(usize::try_from(tag.size).ok()?)?;
+    bytes.get(start..end)
+}
+
+fn read_s15_fixed16(slice: &[u8]) -> Option<f32> {
+    let raw = i32::from_be_bytes(slice.get(0..4)?.try_into().ok()?);
+    Some(raw as f32 / 65536.0)
+}
+
+fn parse_icc_xyz(tag: &[u8]) -> Option<[f32; 3]> {
+    if tag.len() < 20 || tag.get(0..4)? != b"XYZ " {
+        return None;
+    }
+    Some([
+        read_s15_fixed16(tag.get(8..12)?)?,
+        read_s15_fixed16(tag.get(12..16)?)?,
+        read_s15_fixed16(tag.get(16..20)?)?,
+    ])
+}
+
+fn parse_icc_trc(tag: &[u8]) -> Option<IccTrc> {
+    match tag.get(0..4)? {
+        b"curv" => parse_curv_trc(tag),
+        b"para" => parse_para_trc(tag),
+        _ => None,
+    }
+}
+
+fn parse_curv_trc(tag: &[u8]) -> Option<IccTrc> {
+    let count = u32::from_be_bytes(tag.get(8..12)?.try_into().ok()?) as usize;
+    if count == 0 {
+        return Some(IccTrc::Identity);
+    }
+    if count == 1 {
+        let raw = u16::from_be_bytes(tag.get(12..14)?.try_into().ok()?);
+        return Some(IccTrc::Gamma(f32::from(raw) / 256.0));
+    }
+    let table_bytes = tag.get(12..12usize.checked_add(count.checked_mul(2)?)?)?;
+    let table = table_bytes
+        .chunks_exact(2)
+        .map(|pair| f32::from(u16::from_be_bytes([pair[0], pair[1]])) / 65535.0)
+        .collect();
+    Some(IccTrc::Lut(table))
+}
+
+fn parse_para_trc(tag: &[u8]) -> Option<IccTrc> {
+    let func_type = u16::from_be_bytes(tag.get(8..10)?.try_into().ok()?);
+    let param_count = match func_type {
+        0 => 1usize,
+        1 => 3,
+        2 => 4,
+        3 => 5,
+        4 => 7,
+        _ => return None,
+    };
+    let need = 12usize.checked_add(param_count * 4)?;
+    if tag.len() < need {
+        return None;
+    }
+    let mut params = [0.0f32; 7];
+    for (idx, slot) in params.iter_mut().take(param_count).enumerate() {
+        *slot = read_s15_fixed16(tag.get(12 + idx * 4..16 + idx * 4)?)?;
+    }
+    Some(IccTrc::Para { func_type, params })
 }
 
 /// One row of an 8-bit component, linearized through `lut` into `out`.
@@ -945,6 +1440,28 @@ pub(crate) fn linear_row(
 }
 
 fn fill_linear_from_view(image: &ImageView<'_>, out: &mut [Vec<f32>; 3]) -> Result<()> {
+    let encoding = default_encoding_for_view(image)?;
+    let builtin = BuiltinLinearizer::from_encoding(&encoding)?;
+    fill_linear_from_view_with_color(image, &builtin, None, out)
+}
+
+pub(crate) fn fill_linear_from_view_with_color(
+    image: &ImageView<'_>,
+    builtin: &BuiltinLinearizer,
+    custom: Option<&dyn LinearSrgbTransform>,
+    out: &mut [Vec<f32>; 3],
+) -> Result<()> {
+    let all_8bit = image
+        .components
+        .iter()
+        .all(|c| c.precision == 8 && !c.signed);
+    if custom.is_none() && matches!(builtin, BuiltinLinearizer::SrgbOrGray) && all_8bit {
+        return fill_linear_srgb8_fast(image, out);
+    }
+    fill_linear_general(image, builtin, custom, out)
+}
+
+fn fill_linear_srgb8_fast(image: &ImageView<'_>, out: &mut [Vec<f32>; 3]) -> Result<()> {
     let lut = srgb8_lut();
     let planes: &[usize] = match image.colorspace.encoding_domain() {
         ColorSpace::Gray => &[0],
@@ -978,6 +1495,101 @@ fn fill_linear_from_view(image: &ImageView<'_>, out: &mut [Vec<f32>; 3]) -> Resu
         for target in rest {
             target.copy_from_slice(&gray[0]);
         }
+    }
+    Ok(())
+}
+
+fn fill_linear_general(
+    image: &ImageView<'_>,
+    builtin: &BuiltinLinearizer,
+    custom: Option<&dyn LinearSrgbTransform>,
+    out: &mut [Vec<f32>; 3],
+) -> Result<()> {
+    let comp_count = image.components.len();
+    if comp_count == 0 {
+        return Err(Jp2LamError::InvalidInput("image has no components".into()));
+    }
+    let precisions: Vec<u32> = image.components.iter().map(|c| c.precision).collect();
+    for (idx, c) in image.components.iter().enumerate() {
+        if c.signed || !(8..=16).contains(&c.precision) {
+            return Err(Jp2LamError::InvalidInput(format!(
+                "perceptual scoring requires 8..=16-bit unsigned components (component {idx} has {} signed={})",
+                c.precision, c.signed
+            )));
+        }
+    }
+    if let Some(transform) = custom {
+        return fill_linear_with_custom_rows(image, &precisions, transform, out);
+    }
+    let mut row_samples = vec![0i32; comp_count];
+    for y in 0..image.height {
+        fill_linear_builtin_row(image, y, &precisions, builtin, &mut row_samples, out)?;
+    }
+    Ok(())
+}
+
+fn fill_linear_builtin_row(
+    image: &ImageView<'_>,
+    y: u32,
+    precisions: &[u32],
+    builtin: &BuiltinLinearizer,
+    row_samples: &mut [i32],
+    out: &mut [Vec<f32>; 3],
+) -> Result<()> {
+    let width = image.width as usize;
+    let row_base = y as usize * width;
+    for x in 0..image.width {
+        for (c, slot) in row_samples.iter_mut().enumerate() {
+            *slot = image.components[c]
+                .sample_at(x, y)
+                .ok_or_else(|| Jp2LamError::InvalidInput("sample out of range".into()))?;
+        }
+        let rgb = builtin.map_pixel_builtin(row_samples, precisions)?;
+        let dst = row_base + x as usize;
+        out[0][dst] = rgb[0];
+        out[1][dst] = rgb[1];
+        out[2][dst] = rgb[2];
+    }
+    Ok(())
+}
+
+fn fill_linear_with_custom_rows(
+    image: &ImageView<'_>,
+    precisions: &[u32],
+    transform: &dyn LinearSrgbTransform,
+    out: &mut [Vec<f32>; 3],
+) -> Result<()> {
+    let comp_count = image.components.len();
+    let width = image.width as usize;
+    let mut row_bufs = vec![vec![0.0f32; width]; comp_count];
+    let [out_r, out_g, out_b] = out;
+    for y in 0..image.height {
+        let row_base = y as usize * width;
+        for (c, buf) in row_bufs.iter_mut().enumerate() {
+            fill_component_row_norm(&image.components[c], y, precisions[c], buf)?;
+        }
+        let refs: Vec<&[f32]> = row_bufs.iter().map(Vec::as_slice).collect();
+        transform.transform_row_to_linear_srgb(
+            &refs,
+            &mut out_r[row_base..row_base + width],
+            &mut out_g[row_base..row_base + width],
+            &mut out_b[row_base..row_base + width],
+        )?;
+    }
+    Ok(())
+}
+
+fn fill_component_row_norm(
+    comp: &crate::model::ComponentView<'_>,
+    y: u32,
+    precision: u32,
+    buf: &mut [f32],
+) -> Result<()> {
+    for (x, slot) in buf.iter_mut().enumerate() {
+        let sample = comp
+            .sample_at(x as u32, y)
+            .ok_or_else(|| Jp2LamError::InvalidInput("sample out of range".into()))?;
+        *slot = sample_norm(sample, precision);
     }
     Ok(())
 }

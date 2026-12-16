@@ -52,15 +52,348 @@ pub(crate) fn symbol_id_from_dense_maps(
     }
 }
 
+/// Placed glyph bounding box in page coordinates.
+#[derive(Clone, Copy)]
+pub(crate) struct PlacedExtent {
+    pub(crate) x: u32,
+    pub(crate) y: u32,
+    pub(crate) w: u32,
+    pub(crate) h: u32,
+}
+
+/// Planned geometry, orientation, strip width and phase for a text region.
+pub(crate) struct TextRegionGeometry {
+    pub(crate) region_x: u32,
+    pub(crate) region_y: u32,
+    pub(crate) region_width: u32,
+    pub(crate) region_height: u32,
+    pub(crate) ref_corner: u8,
+    pub(crate) transposed: bool,
+    pub(crate) log_strips: u8,
+    pub(crate) strip_width: i32,
+}
+
 /// One text-region instance in coding order: its strip, S coordinate, T
-/// offset within the strip, symbol ID and width.
+/// offset within the strip, symbol ID and S advance.
 #[derive(Clone, Copy)]
 struct EncodedInstance {
     strip_base: i32,
-    x: i32,
+    s: i32,
     t_offset: i32,
     symbol_id: u32,
-    symbol_width: i32,
+    s_advance: i32,
+}
+
+fn detect_vertical_cjk_columns(extents: &[PlacedExtent]) -> bool {
+    let n = extents.len();
+    if n < 12 {
+        return false;
+    }
+    let total_w: u64 = extents.iter().map(|e| u64::from(e.w.max(1))).sum();
+    let total_h: u64 = extents.iter().map(|e| u64::from(e.h.max(1))).sum();
+    let avg_w = ((total_w / n as u64) as i32).max(2);
+    let avg_h = ((total_h / n as u64) as i32).max(2);
+
+    let horiz_links = count_axis_links(extents, avg_w, avg_h, false);
+    let vert_links = count_axis_links(extents, avg_w, avg_h, true);
+    vert_links >= 8 && vert_links > horiz_links.saturating_mul(2)
+}
+
+fn count_axis_links(extents: &[PlacedExtent], avg_w: i32, avg_h: i32, vertical: bool) -> usize {
+    let mut order: Vec<usize> = (0..extents.len()).collect();
+    let (band_tol, gap_max) = if vertical {
+        ((avg_w / 2).max(4), (avg_h * 2).max(16))
+    } else {
+        ((avg_h / 2).max(4), (avg_w * 2).max(16))
+    };
+    order.sort_unstable_by_key(|&idx| {
+        let e = extents[idx];
+        if vertical {
+            ((e.x as i32 + e.w as i32 / 2) / band_tol, e.y)
+        } else {
+            ((e.y as i32 + e.h as i32 / 2) / band_tol, e.x)
+        }
+    });
+
+    let mut links = 0usize;
+    for pair in order.windows(2) {
+        let a = extents[pair[0]];
+        let b = extents[pair[1]];
+        if is_axis_adjacent(a, b, band_tol, gap_max, vertical) {
+            links += 1;
+        }
+    }
+    links
+}
+
+#[inline]
+fn is_axis_adjacent(
+    a: PlacedExtent,
+    b: PlacedExtent,
+    band_tol: i32,
+    gap_max: i32,
+    vertical: bool,
+) -> bool {
+    if vertical {
+        let ax = a.x as i32 + a.w as i32 / 2;
+        let bx = b.x as i32 + b.w as i32 / 2;
+        let gap = b.y as i32 - (a.y as i32 + a.h as i32);
+        (ax - bx).abs() <= band_tol && (-2..=gap_max).contains(&gap)
+    } else {
+        let ay = a.y as i32 + a.h as i32 / 2;
+        let by = b.y as i32 + b.h as i32 / 2;
+        let gap = b.x as i32 - (a.x as i32 + a.w as i32);
+        (ay - by).abs() <= band_tol && (-2..=gap_max).contains(&gap)
+    }
+}
+
+fn estimate_strip_phase_cost(
+    unique_t: &[(i32, usize)],
+    total_instances: usize,
+    log_strips: u8,
+    strip_width: i32,
+    phase: i32,
+) -> usize {
+    let mut num_strips = 0usize;
+    let mut prev_strip = i32::MIN;
+    let mut off_counts = [0usize; 8];
+    for &(t, count) in unique_t {
+        let shifted = t + phase;
+        let strip_base = shifted.div_euclid(strip_width) * strip_width;
+        if strip_base != prev_strip {
+            num_strips += 1;
+            prev_strip = strip_base;
+        }
+        let off = (shifted - strip_base) as usize;
+        off_counts[off & 7] += count;
+    }
+
+    let strip_cost = num_strips.saturating_mul(20);
+    if log_strips == 0 {
+        return strip_cost;
+    }
+    let modal_count = off_counts[..strip_width as usize]
+        .iter()
+        .copied()
+        .max()
+        .unwrap_or(0);
+    let non_modal = total_instances.saturating_sub(modal_count);
+    let iait_cost = modal_count
+        .saturating_mul(2)
+        .saturating_add(non_modal.saturating_mul(usize::from(log_strips) + 1));
+    strip_cost.saturating_add(iait_cost)
+}
+
+fn build_unique_rel_t(
+    extents: &[PlacedExtent],
+    min_x: u32,
+    min_y: u32,
+    ref_corner: u8,
+    transposed: bool,
+) -> Vec<(i32, usize)> {
+    let right = ref_corner == 2 || ref_corner == 3;
+    let bottom = ref_corner == 0 || ref_corner == 2;
+    let mut rel_ts: Vec<i32> = extents
+        .iter()
+        .map(|&ext| {
+            if transposed {
+                (ext.x - min_x) as i32 + if right { ext.w.max(1) as i32 - 1 } else { 0 }
+            } else {
+                (ext.y - min_y) as i32 + if bottom { ext.h.max(1) as i32 - 1 } else { 0 }
+            }
+        })
+        .collect();
+    rel_ts.sort_unstable();
+
+    let mut unique = Vec::new();
+    for t in rel_ts {
+        if let Some(last) = unique.last_mut().filter(|(prev, _): &&mut (i32, usize)| *prev == t) {
+            last.1 += 1;
+        } else {
+            unique.push((t, 1));
+        }
+    }
+    unique
+}
+
+fn select_strips_and_phase(
+    extents: &[PlacedExtent],
+    min_x: u32,
+    min_y: u32,
+    ref_corner: u8,
+    transposed: bool,
+) -> (u8, i32) {
+    let unique_t = build_unique_rel_t(extents, min_x, min_y, ref_corner, transposed);
+    let max_phase = if transposed { min_x } else { min_y };
+    let mut best_cost = usize::MAX;
+    let mut best_log = 0u8;
+    let mut best_phase = 0i32;
+
+    for log_strips in [0u8, 2, 3] {
+        let strip_width = 1i32 << log_strips;
+        let phase_limit = (strip_width as u32).min(max_phase.saturating_add(1)) as i32;
+        for phase in 0..phase_limit {
+            let cost = estimate_strip_phase_cost(
+                &unique_t,
+                extents.len(),
+                log_strips,
+                strip_width,
+                phase,
+            );
+            if cost < best_cost {
+                best_cost = cost;
+                best_log = log_strips;
+                best_phase = phase;
+            }
+        }
+    }
+    (best_log, best_phase)
+}
+
+pub(crate) fn plan_text_region_geometry(
+    extents: &[PlacedExtent],
+    config: &Jbig2Config,
+) -> TextRegionGeometry {
+    let mut min_x = u32::MAX;
+    let mut min_y = u32::MAX;
+    let mut max_x = 0u32;
+    let mut max_y = 0u32;
+    for &ext in extents {
+        min_x = min_x.min(ext.x);
+        min_y = min_y.min(ext.y);
+        max_x = max_x.max(ext.x.saturating_add(ext.w));
+        max_y = max_y.max(ext.y.saturating_add(ext.h));
+    }
+
+    let v064 = config.symbol_mode && config.uses_v064_symbol_optimizations();
+    let transposed = if config.text_transposed {
+        true
+    } else if v064 && config.text_ref_corner == 1 && config.text_log_strips == 0 {
+        detect_vertical_cjk_columns(extents)
+    } else {
+        false
+    };
+    let ref_corner = if config.text_ref_corner != 1 {
+        config.text_ref_corner.min(3)
+    } else if v064 && !transposed {
+        0 // BOTTOMLEFT baseline alignment
+    } else {
+        1 // TOPLEFT
+    };
+    let (log_strips, phase) = if config.text_log_strips != 0 {
+        (config.text_log_strips.min(3), 0)
+    } else if v064 {
+        select_strips_and_phase(extents, min_x, min_y, ref_corner, transposed)
+    } else {
+        (0, 0)
+    };
+
+    let (region_x, region_y) = if transposed {
+        (min_x.saturating_sub(phase as u32), min_y)
+    } else {
+        (min_x, min_y.saturating_sub(phase as u32))
+    };
+    TextRegionGeometry {
+        region_x,
+        region_y,
+        region_width: max_x.saturating_sub(region_x),
+        region_height: max_y.saturating_sub(region_y),
+        ref_corner,
+        transposed,
+        log_strips,
+        strip_width: 1i32 << log_strips,
+    }
+}
+
+/// Computes `(strip_base, s, t_offset, s_advance)` for one glyph extent under `geom` (T.88 §6.4.5).
+#[inline]
+pub(crate) fn compute_instance_strip_coords(
+    ext: PlacedExtent,
+    geom: &TextRegionGeometry,
+) -> (i32, i32, i32, i32) {
+    let right = geom.ref_corner == 2 || geom.ref_corner == 3;
+    let bottom = geom.ref_corner == 0 || geom.ref_corner == 2;
+    let rel_x = ext.x as i32 - geom.region_x as i32;
+    let rel_y = ext.y as i32 - geom.region_y as i32;
+    let w_adv = ext.w.max(1) as i32 - 1;
+    let h_adv = ext.h.max(1) as i32 - 1;
+    let (s, t, s_advance) = if !geom.transposed {
+        (rel_x, rel_y + if bottom { h_adv } else { 0 }, w_adv)
+    } else {
+        (rel_y, rel_x + if right { w_adv } else { 0 }, h_adv)
+    };
+    let strip_base = t.div_euclid(geom.strip_width) * geom.strip_width;
+    let t_offset = t - strip_base;
+    (strip_base, s, t_offset, s_advance)
+}
+
+#[inline]
+fn iads_decision_bits(delta: i32) -> u32 {
+    match delta {
+        0 => 2,
+        1 => 3,
+        -3..=-1 | 2..=3 => 4,
+        -19..=-4 | 4..=19 => 7,
+        -83..=-20 | 20..=83 => 10,
+        _ => 13,
+    }
+}
+
+/// Selects the optimal 5-bit signed `SBDSOFFSET` (`-16..=15`) over consecutive intra-strip gaps.
+pub(crate) fn select_optimal_ds_offset(
+    strip_s_adv: impl Iterator<Item = (i32, i32, i32)>,
+    config: &Jbig2Config,
+) -> i8 {
+    if !(config.symbol_mode && config.uses_v064_symbol_optimizations()) || config.text_ds_offset != 0
+    {
+        return config.text_ds_offset;
+    }
+
+    const HIST_MIN: i32 = -32;
+    const HIST_LEN: usize = 96; // -32..=63
+    let mut hist = [0u32; HIST_LEN];
+    let mut gap_count = 0usize;
+    let mut prev_strip = i32::MIN;
+    let mut expected_s = 0i32;
+
+    for (strip_base, s, s_advance) in strip_s_adv {
+        if strip_base == prev_strip {
+            let gap = s - expected_s;
+            if (HIST_MIN..HIST_MIN + HIST_LEN as i32).contains(&gap) {
+                hist[(gap - HIST_MIN) as usize] += 1;
+            }
+            gap_count += 1;
+        } else {
+            prev_strip = strip_base;
+        }
+        expected_s = s + s_advance;
+    }
+
+    if gap_count < 4 {
+        return 0;
+    }
+
+    let mut best_offset = 0i8;
+    let mut best_cost = u64::MAX;
+    for off in -16i8..=15 {
+        let off_i32 = i32::from(off);
+        let mut cost = 0u64;
+        for (bucket, &count) in hist.iter().enumerate() {
+            if count > 0 {
+                let gap = HIST_MIN + bucket as i32;
+                cost += u64::from(count) * u64::from(iads_decision_bits(gap - off_i32));
+            }
+        }
+        if cost < best_cost
+            || (cost == best_cost
+                && (off.unsigned_abs(), off < 0)
+                    < (best_offset.unsigned_abs(), best_offset < 0))
+        {
+            best_cost = cost;
+            best_offset = off;
+        }
+    }
+    best_offset
 }
 
 /// Replays the T.88 §6.4.5 decoding of the coded instances and logs, for
@@ -109,14 +442,14 @@ fn push_decode_simulation_lines(
 
             if first_in_strip {
                 // §6.4.5: FIRSTS = FIRSTS + IAFS; CURS = FIRSTS
-                let iafs = item.x - dec_firsts;
+                let iafs = item.s - dec_firsts;
                 dec_firsts += iafs;
                 dec_curs = dec_firsts;
                 first_in_strip = false;
             } else {
-                // §6.4.5: encoder emits IADS = item.x - dec_curs - SBDSOFFSET so that
-                // the decoder's CURS = CURS + IADS + SBDSOFFSET lands on item.x.
-                let iads = item.x - dec_curs - sbdsoffset;
+                // §6.4.5: encoder emits IADS = item.s - dec_curs - SBDSOFFSET so that
+                // the decoder's CURS = CURS + IADS + SBDSOFFSET lands on item.s.
+                let iads = item.s - dec_curs - sbdsoffset;
                 dec_curs += iads + sbdsoffset;
             }
 
@@ -129,7 +462,7 @@ fn push_decode_simulation_lines(
             let abs_y = dec_ti + min_y as i32;
 
             // Expected absolute coords (what we intended)
-            let exp_x = item.x + min_x as i32;
+            let exp_x = item.s + min_x as i32;
             let exp_y = item.strip_base + min_y as i32;
 
             let ok = abs_x == exp_x && abs_y == exp_y;
@@ -143,7 +476,7 @@ fn push_decode_simulation_lines(
             }
 
             // §6.4.5 step 4g: CURS = CURS + WI - 1
-            dec_curs += item.symbol_width - 1;
+            dec_curs += item.s_advance;
             sim_idx += 1;
         }
         strip_start = sim_idx;
@@ -191,32 +524,65 @@ pub fn encode_text_region_mapped(
     let mut payload = Vec::new();
     let mut coder = Jbig2ArithCoder::new();
 
-    let mut min_x = u32::MAX;
-    let mut min_y = u32::MAX;
-    let mut max_x_coord = 0u32;
-    let mut max_y_coord = 0u32;
+    let extents: Vec<PlacedExtent> = instances
+        .iter()
+        .map(|instance| {
+            let sym = &all_symbols[instance.symbol_index];
+            PlacedExtent {
+                x: instance.position.x,
+                y: instance.position.y,
+                w: sym.width as u32,
+                h: sym.height as u32,
+            }
+        })
+        .collect();
+    let geom = plan_text_region_geometry(&extents, config);
+    let strip_width = geom.strip_width;
+    let mut encoded_instances = Vec::with_capacity(instances.len());
 
-    for instance in instances {
-        let sym = &all_symbols[instance.symbol_index];
-        min_x = min_x.min(instance.position.x);
-        min_y = min_y.min(instance.position.y);
-        max_x_coord = max_x_coord.max(instance.position.x + sym.width as u32);
-        max_y_coord = max_y_coord.max(instance.position.y + sym.height as u32);
+    for (instance, &ext) in instances.iter().zip(&extents) {
+        let gs_idx = instance.symbol_index;
+        let symbol_id = symbol_id_from_dense_maps(
+            gs_idx,
+            global_sym_to_dict_pos,
+            num_global_dict_symbols,
+            local_sym_to_dict_pos,
+        )
+        .ok_or_else(|| {
+            anyhow!(
+                "Symbol instance (global_symbols index {}) not found in any dictionary!",
+                gs_idx
+            )
+        })?;
+
+        let (strip_base, s, t_offset, s_advance) = compute_instance_strip_coords(ext, &geom);
+        encoded_instances.push(EncodedInstance {
+            strip_base,
+            s,
+            t_offset,
+            symbol_id,
+            s_advance,
+        });
     }
 
-    let region_width = max_x_coord.saturating_sub(min_x);
-    let region_height = max_y_coord.saturating_sub(min_y);
+    encoded_instances.sort_by_key(|e| (e.strip_base, e.s));
+    let ds_offset = select_optimal_ds_offset(
+        encoded_instances
+            .iter()
+            .map(|e| (e.strip_base, e.s, e.s_advance)),
+        config,
+    );
 
     let params = TextRegionParams {
-        width: region_width,
-        height: region_height,
-        x: min_x,
-        y: min_y,
-        ds_offset: config.text_ds_offset,
+        width: geom.region_width,
+        height: geom.region_height,
+        x: geom.region_x,
+        y: geom.region_y,
+        ds_offset,
         refine: config.text_refine,
-        log_strips: config.text_log_strips,
-        ref_corner: config.text_ref_corner,
-        transposed: config.text_transposed,
+        log_strips: geom.log_strips,
+        ref_corner: geom.ref_corner,
+        transposed: geom.transposed,
         comb_op: config.text_comb_op,
         refine_template: config.text_refine_template,
     };
@@ -231,47 +597,6 @@ pub fn encode_text_region_mapped(
     // symbol (S-coordinate corruption). encode_iaid is skipped when this is 0.
     let symbol_id_bits = log2up(num_total_dict_symbols.max(1));
 
-    let strip_width = 1i32 << params.log_strips.min(3);
-    let mut encoded_instances = Vec::with_capacity(instances.len());
-
-    for instance in instances {
-        let gs_idx = instance.symbol_index;
-        let sym = &all_symbols[gs_idx];
-
-        // Map to dictionary position using the canonical order maps.
-        // First check global dict, then local dict (offset by num_global_dict_symbols).
-        let symbol_id = if let Some(symbol_id) = symbol_id_from_dense_maps(
-            gs_idx,
-            global_sym_to_dict_pos,
-            num_global_dict_symbols,
-            local_sym_to_dict_pos,
-        ) {
-            symbol_id
-        } else {
-            anyhow::bail!(
-                "Symbol instance (global_symbols index {}) not found in any dictionary!",
-                gs_idx
-            );
-        };
-
-        let abs = instance.position;
-        let rel_x = abs.x as i32 - min_x as i32;
-        // REFCORNER=TOPLEFT (value 1): T is the top of the original bounding box.
-        let rel_y = abs.y as i32 - min_y as i32;
-        let strip_base = (rel_y / strip_width) * strip_width;
-        let t_offset = rel_y - strip_base;
-
-        encoded_instances.push(EncodedInstance {
-            strip_base,
-            x: rel_x,
-            t_offset,
-            symbol_id,
-            symbol_width: sym.width as i32,
-        });
-    }
-
-    encoded_instances.sort_by_key(|e| (e.strip_base, e.x));
-
     if debug_encoding {
         enc_debug_lines.push(format!("=== PAGE 0 ENCODING LOG ==="));
         enc_debug_lines.push(format!(
@@ -280,7 +605,7 @@ pub fn encode_text_region_mapped(
         ));
         enc_debug_lines.push(format!(
             "min_x={} min_y={} strip_width={}",
-            min_x, min_y, strip_width
+            geom.region_x, geom.region_y, strip_width
         ));
         enc_debug_lines.push(format!(
             "Total instances: {}, dict symbols: {}",
@@ -308,7 +633,7 @@ pub fn encode_text_region_mapped(
 
         enc_debug_lines.push(format!(
             "{:<6} {:<8} {:<8} {:<10} {:<8} {:<10} {:<10} {:<10}",
-            "Idx", "SymID", "SymW", "StripBase", "TOffset", "RelX", "DeltaT", "DeltaS"
+            "Idx", "SymID", "SymAdv", "StripBase", "TOffset", "RelS", "DeltaT", "DeltaS"
         ));
     }
 
@@ -324,7 +649,7 @@ pub fn encode_text_region_mapped(
     while idx < encoded_instances.len() {
         let current_strip = encoded_instances[idx].strip_base;
         let delta_t = current_strip - strip_t;
-        coder.encode_integer(IntProc::Iadt, delta_t / strip_width)?;
+        coder.encode_integer(IntProc::Iadt, delta_t.div_euclid(strip_width))?;
 
         if debug_encoding && delta_t != 0 {
             enc_debug_lines.push(format!(
@@ -340,18 +665,16 @@ pub fn encode_text_region_mapped(
             let item = encoded_instances[idx];
             let delta_s;
             if first_symbol_in_strip {
-                delta_s = item.x - first_s;
+                delta_s = item.s - first_s;
                 coder.encode_integer(IntProc::Iafs, delta_s)?;
                 first_s += delta_s;
                 current_s = first_s;
                 first_symbol_in_strip = false;
             } else {
                 // T.88 §6.4.5 step 4d: decoder computes CURS = CURS + IADS + SBDSOFFSET.
-                // Therefore encode IADS = (item.x - current_s) - sbdsoffset so the
-                // decoder lands on item.x. With the default ds_offset = 0 this is a
-                // no-op, but it makes the encoder behave correctly when callers set a
-                // non-zero text_ds_offset.
-                delta_s = item.x - current_s - sbdsoffset;
+                // Therefore encode IADS = (item.s - current_s) - sbdsoffset so the
+                // decoder lands on item.s.
+                delta_s = item.s - current_s - sbdsoffset;
                 coder.encode_integer(IntProc::Iads, delta_s)?;
                 current_s += delta_s + sbdsoffset;
             }
@@ -361,10 +684,10 @@ pub fn encode_text_region_mapped(
                     "{:<6} {:<8} {:<8} {:<10} {:<8} {:<10} {:<10} {:<10}",
                     idx,
                     item.symbol_id,
-                    item.symbol_width,
+                    item.s_advance,
                     item.strip_base,
                     item.t_offset,
-                    item.x,
+                    item.s,
                     delta_t,
                     delta_s
                 ));
@@ -376,7 +699,7 @@ pub fn encode_text_region_mapped(
             if symbol_id_bits > 0 {
                 coder.encode_iaid(item.symbol_id, symbol_id_bits as u8)?;
             }
-            current_s += item.symbol_width - 1;
+            current_s += item.s_advance;
             idx += 1;
         }
         coder.encode_oob(IntProc::Iads)?;
@@ -390,8 +713,8 @@ pub fn encode_text_region_mapped(
             &encoded_instances,
             strip_width,
             params.ds_offset as i32,
-            min_x,
-            min_y,
+            geom.region_x,
+            geom.region_y,
         );
     }
 
@@ -466,49 +789,70 @@ pub fn encode_text_region(
     let mut payload = Vec::new();
     let mut coder = Jbig2ArithCoder::new();
 
-    let mut min_x = u32::MAX;
-    let mut min_y = u32::MAX;
-    let mut max_x_coord = 0;
-    let mut max_y_coord = 0;
+    let extents: Vec<PlacedExtent> = instances
+        .iter()
+        .map(|instance| {
+            let sym = &all_known_symbols[instance.symbol_index()];
+            PlacedExtent {
+                x: instance.position().x,
+                y: instance.position().y,
+                w: sym.width as u32,
+                h: sym.height as u32,
+            }
+        })
+        .collect();
+    let geom = plan_text_region_geometry(&extents, config);
+    let strip_width = geom.strip_width;
+    let mut encoded_instances = Vec::with_capacity(instances.len());
 
-    if instances.is_empty() {
-        min_x = 0;
-        min_y = 0;
-    } else {
-        for instance in instances {
-            let pos = instance.position();
-            let sym_idx_in_all_known_list = instance.symbol_index();
-            let symbol_width = all_known_symbols[sym_idx_in_all_known_list].width as i32;
-            let symbol_height = all_known_symbols[sym_idx_in_all_known_list].height as i32;
+    for (instance, &ext) in instances.iter().zip(&extents) {
+        let sym_idx_in_all_known_list = instance.symbol_index();
+        let symbol_id_to_encode = if let Some(pos_global) = global_dict_indices
+            .iter()
+            .position(|&idx| idx == sym_idx_in_all_known_list)
+        {
+            pos_global as u32
+        } else if let Some(pos_local) = local_dict_indices
+            .iter()
+            .position(|&idx| idx == sym_idx_in_all_known_list)
+        {
+            (global_dict_indices.len() + pos_local) as u32
+        } else {
+            anyhow::bail!(
+                "Symbol instance (index {}) not found in referred dictionaries!",
+                sym_idx_in_all_known_list
+            );
+        };
 
-            min_x = min_x.min(pos.x as u32);
-            min_y = min_y.min(pos.y as u32);
-            max_x_coord = max_x_coord.max((pos.x as i32 + symbol_width) as u32);
-            max_y_coord = max_y_coord.max((pos.y as i32 + symbol_height) as u32);
-        }
+        let (strip_base, s, t_offset, s_advance) = compute_instance_strip_coords(ext, &geom);
+        encoded_instances.push(EncodedInstance {
+            strip_base,
+            s,
+            t_offset,
+            symbol_id: symbol_id_to_encode,
+            s_advance,
+        });
     }
 
-    let region_width = if max_x_coord > min_x {
-        max_x_coord - min_x
-    } else {
-        0
-    };
-    let region_height = if max_y_coord > min_y {
-        max_y_coord - min_y
-    } else {
-        0
-    };
+    // Sort strip-wise (along T), then along S inside each strip.
+    encoded_instances.sort_by_key(|e| (e.strip_base, e.s));
+    let ds_offset = select_optimal_ds_offset(
+        encoded_instances
+            .iter()
+            .map(|e| (e.strip_base, e.s, e.s_advance)),
+        config,
+    );
 
     let params = TextRegionParams {
-        width: region_width,
-        height: region_height,
-        x: min_x,
-        y: min_y,
-        ds_offset: config.text_ds_offset,
+        width: geom.region_width,
+        height: geom.region_height,
+        x: geom.region_x,
+        y: geom.region_y,
+        ds_offset,
         refine: config.text_refine,
-        log_strips: config.text_log_strips,
-        ref_corner: config.text_ref_corner,
-        transposed: config.text_transposed,
+        log_strips: geom.log_strips,
+        ref_corner: geom.ref_corner,
+        transposed: geom.transposed,
         comb_op: config.text_comb_op,
         refine_template: config.text_refine_template,
     };
@@ -528,51 +872,10 @@ pub fn encode_text_region(
     // symbol (S-coordinate corruption). encode_iaid is skipped when this is 0.
     let symbol_id_bits = log2up(num_total_dict_symbols.max(1));
 
-    let strip_width = 1i32 << params.log_strips.min(3);
-    let mut encoded_instances = Vec::with_capacity(instances.len());
-
-    for instance in instances {
-        let sym_idx_in_all_known_list = instance.symbol_index();
-        let symbol_props = &all_known_symbols[sym_idx_in_all_known_list];
-        let symbol_id_to_encode = if let Some(pos_global) = global_dict_indices
-            .iter()
-            .position(|&idx| idx == sym_idx_in_all_known_list)
-        {
-            pos_global as u32
-        } else if let Some(pos_local) = local_dict_indices
-            .iter()
-            .position(|&idx| idx == sym_idx_in_all_known_list)
-        {
-            (global_dict_indices.len() + pos_local) as u32
-        } else {
-            anyhow::bail!(
-                "Symbol instance (index {}) not found in referred dictionaries!",
-                sym_idx_in_all_known_list
-            );
-        };
-
-        // REFCORNER=TOPLEFT (value 1): T is the top of the original bounding box.
-        let abs = instance.position();
-        let rel_x = abs.x as i32 - min_x as i32;
-        let rel_y = abs.y as i32 - min_y as i32;
-        let strip_base = (rel_y / strip_width) * strip_width;
-        let t_offset = rel_y - strip_base;
-
-        encoded_instances.push(EncodedInstance {
-            strip_base,
-            x: rel_x,
-            t_offset,
-            symbol_id: symbol_id_to_encode,
-            symbol_width: symbol_props.width as i32,
-        });
-    }
-
-    // Sort strip-wise (top to bottom), then left to right inside each strip.
-    encoded_instances.sort_by_key(|e| (e.strip_base, e.x));
-
     let mut strip_t = 0i32;
     let mut first_s = 0i32;
     let mut idx = 0usize;
+    let sbdsoffset = params.ds_offset as i32;
 
     // §6.4.5 step 1: initial STRIPT value (decoder reads one IADT before the loop)
     coder.encode_integer(IntProc::Iadt, 0)?;
@@ -580,7 +883,7 @@ pub fn encode_text_region(
     while idx < encoded_instances.len() {
         let current_strip = encoded_instances[idx].strip_base;
         let delta_t = current_strip - strip_t;
-        coder.encode_integer(IntProc::Iadt, delta_t / strip_width)?;
+        coder.encode_integer(IntProc::Iadt, delta_t.div_euclid(strip_width))?;
         strip_t = current_strip;
 
         let mut first_symbol_in_strip = true;
@@ -588,15 +891,16 @@ pub fn encode_text_region(
         while idx < encoded_instances.len() && encoded_instances[idx].strip_base == current_strip {
             let item = encoded_instances[idx];
             if first_symbol_in_strip {
-                let delta_fs = item.x - first_s;
+                let delta_fs = item.s - first_s;
                 coder.encode_integer(IntProc::Iafs, delta_fs)?;
                 first_s += delta_fs;
                 current_s = first_s;
                 first_symbol_in_strip = false;
             } else {
-                let delta_s = item.x - current_s;
+                // Bug B8 fix: T.88 §6.4.5 step 4d computes CURS = CURS + IADS + SBDSOFFSET.
+                let delta_s = item.s - current_s - sbdsoffset;
                 coder.encode_integer(IntProc::Iads, delta_s)?;
-                current_s += delta_s;
+                current_s += delta_s + sbdsoffset;
             }
 
             if strip_width > 1 {
@@ -605,7 +909,7 @@ pub fn encode_text_region(
             if symbol_id_bits > 0 {
                 coder.encode_iaid(item.symbol_id, symbol_id_bits as u8)?;
             }
-            current_s += item.symbol_width - 1;
+            current_s += item.s_advance;
             idx += 1;
         }
         coder.encode_oob(IntProc::Iads)?;

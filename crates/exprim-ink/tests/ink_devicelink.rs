@@ -64,98 +64,7 @@ fn icc_v4_and_v2_device_links_parse_cleanly_and_are_deterministic() -> Result<()
                     grid_levels,
                     format,
                 };
-                let bytes = table.to_icc_device_link(press_sha, opts)?;
-                let repeat = table.to_icc_device_link(press_sha, opts)?;
-                assert_eq!(
-                    bytes, repeat,
-                    "non-deterministic {label} {format:?} L={grid_levels}"
-                );
-                assert_eq!(bytes.len() % 4, 0);
-
-                let parsed = Profile::parse(&bytes, &Limits::default())?;
-                assert_eq!(
-                    parsed.version,
-                    match format {
-                        DeviceLinkFormat::IccV4Mab => 4,
-                        DeviceLinkFormat::IccV2Mft2 => 2,
-                    }
-                );
-                assert_eq!(parsed.class, *b"link");
-                assert_eq!(parsed.space, *b"CMYK");
-                assert_eq!(parsed.pcs, *b"CMYK");
-                assert_eq!(parsed.rendering_intent, 1);
-
-                let desc = parsed.description()?.ok_or("missing desc tag")?;
-                assert!(desc.contains(label), "desc missing policy: {desc}");
-                assert!(desc.contains("TAC=240%"), "desc missing TAC: {desc}");
-                assert!(
-                    desc.contains(&format!("L={grid_levels}")),
-                    "desc missing grid levels: {desc}"
-                );
-                assert!(
-                    desc.contains("abababababababab"),
-                    "desc missing press hash: {desc}"
-                );
-
-                let cprt = parsed.copyright()?.ok_or("missing cprt tag")?;
-                assert!(cprt.contains("color-print-project"));
-
-                let pseq = parsed.tag(*b"pseq").ok_or("missing pseq tag")?;
-                assert_eq!(&pseq[..4], b"pseq");
-
-                let a2b = parsed
-                    .select_a2b(LutIntent::RelativeColorimetric)?
-                    .ok_or("missing A2B0")?;
-                let DeviceTransform::Lut { signature, lut } = a2b else {
-                    return Err("expected Lut transform for link A2B0".into());
-                };
-                assert_eq!(signature, *b"A2B0");
-                assert_eq!(lut.in_channels, 4);
-                assert_eq!(lut.out_channels, 4);
-                assert_eq!(
-                    lut.kind,
-                    match format {
-                        DeviceLinkFormat::IccV4Mab => LutKind::MAb,
-                        DeviceLinkFormat::IccV2Mft2 => LutKind::Mft2,
-                    }
-                );
-
-                // Extract raw CLUT bytes from the parsed A2B0 tag and check pure-K + corners.
-                let tag = parsed.tag(*b"A2B0").ok_or("missing A2B0 tag slice")?;
-                let clut_data = match format {
-                    DeviceLinkFormat::IccV4Mab => &tag[100..],
-                    DeviceLinkFormat::IccV2Mft2 => &tag[68..tag.len() - 16],
-                };
-                let grid = usize::from(grid_levels);
-                assert_eq!(clut_data.len(), grid.pow(4) * 8);
-
-                // Pure-K axis is exact identity at every CLUT grid node.
-                for k_idx in 0..grid {
-                    let expected_k = axis_code(k_idx, grid);
-                    assert_eq!(
-                        read_clut_node(clut_data, grid, 0, 0, 0, k_idx),
-                        [0, 0, 0, expected_k]
-                    );
-                }
-
-                // Sample corners and interior points match table.evaluate exactly.
-                for (c, m, y, k) in [
-                    (0, 0, 0, 0),
-                    (grid - 1, grid - 1, grid - 1, 0),
-                    (grid - 1, grid - 1, grid - 1, grid - 1),
-                    (grid / 2, grid - 1, grid / 2, grid / 2),
-                ] {
-                    let input = [
-                        axis_code(c, grid),
-                        axis_code(m, grid),
-                        axis_code(y, grid),
-                        axis_code(k, grid),
-                    ];
-                    assert_eq!(
-                        read_clut_node(clut_data, grid, c, m, y, k),
-                        table.evaluate(input)
-                    );
-                }
+                assert_device_link_export(label, table, press_sha, opts)?;
             }
         }
     }
@@ -172,6 +81,114 @@ fn icc_v4_and_v2_device_links_parse_cleanly_and_are_deterministic() -> Result<()
         );
     }
     Ok(())
+}
+
+fn assert_device_link_export(
+    label: &str,
+    table: &InkTable,
+    press_sha: [u8; 32],
+    opts: DeviceLinkOptions,
+) -> Result<()> {
+    let DeviceLinkOptions {
+        grid_levels,
+        format,
+    } = opts;
+    let bytes = table.to_icc_device_link(press_sha, opts)?;
+    let repeat = table.to_icc_device_link(press_sha, opts)?;
+    assert_eq!(
+        bytes, repeat,
+        "non-deterministic {label} {format:?} L={grid_levels}"
+    );
+    assert_eq!(bytes.len() % 4, 0);
+
+    let parsed = Profile::parse(&bytes, &Limits::default())?;
+    assert_eq!(
+        parsed.version,
+        match format {
+            DeviceLinkFormat::IccV4Mab => 4,
+            DeviceLinkFormat::IccV2Mft2 => 2,
+        }
+    );
+    assert_eq!(parsed.class, *b"link");
+    assert_eq!(parsed.space, *b"CMYK");
+    assert_eq!(parsed.pcs, *b"CMYK");
+    assert_eq!(parsed.rendering_intent, 1);
+
+    let desc = parsed.description()?.ok_or("missing desc tag")?;
+    assert!(desc.contains(label), "desc missing policy: {desc}");
+    assert!(desc.contains("TAC=240%"), "desc missing TAC: {desc}");
+    assert!(
+        desc.contains(&format!("L={grid_levels}")),
+        "desc missing grid levels: {desc}"
+    );
+    assert!(
+        desc.contains("abababababababab"),
+        "desc missing press hash: {desc}"
+    );
+
+    let cprt = parsed.copyright()?.ok_or("missing cprt tag")?;
+    assert!(cprt.contains("color-print-project"));
+
+    let pseq = parsed.tag(*b"pseq").ok_or("missing pseq tag")?;
+    assert_eq!(&pseq[..4], b"pseq");
+
+    let a2b = parsed
+        .select_a2b(LutIntent::RelativeColorimetric)?
+        .ok_or("missing A2B0")?;
+    let DeviceTransform::Lut { signature, lut } = a2b else {
+        return Err("expected Lut transform for link A2B0".into());
+    };
+    assert_eq!(signature, *b"A2B0");
+    assert_eq!(lut.in_channels, 4);
+    assert_eq!(lut.out_channels, 4);
+    assert_eq!(
+        lut.kind,
+        match format {
+            DeviceLinkFormat::IccV4Mab => LutKind::MAb,
+            DeviceLinkFormat::IccV2Mft2 => LutKind::Mft2,
+        }
+    );
+
+    // Extract raw CLUT bytes from the parsed A2B0 tag and check pure-K + corners.
+    let tag = parsed.tag(*b"A2B0").ok_or("missing A2B0 tag slice")?;
+    let clut_data = match format {
+        DeviceLinkFormat::IccV4Mab => &tag[100..],
+        DeviceLinkFormat::IccV2Mft2 => &tag[68..tag.len() - 16],
+    };
+    assert_clut_contents(clut_data, usize::from(grid_levels), table);
+    Ok(())
+}
+
+fn assert_clut_contents(clut_data: &[u8], grid: usize, table: &InkTable) {
+    assert_eq!(clut_data.len(), grid.pow(4) * 8);
+
+    // Pure-K axis is exact identity at every CLUT grid node.
+    for k_idx in 0..grid {
+        let expected_k = axis_code(k_idx, grid);
+        assert_eq!(
+            read_clut_node(clut_data, grid, 0, 0, 0, k_idx),
+            [0, 0, 0, expected_k]
+        );
+    }
+
+    // Sample corners and interior points match table.evaluate exactly.
+    for (c, m, y, k) in [
+        (0, 0, 0, 0),
+        (grid - 1, grid - 1, grid - 1, 0),
+        (grid - 1, grid - 1, grid - 1, grid - 1),
+        (grid / 2, grid - 1, grid / 2, grid / 2),
+    ] {
+        let input = [
+            axis_code(c, grid),
+            axis_code(m, grid),
+            axis_code(y, grid),
+            axis_code(k, grid),
+        ];
+        assert_eq!(
+            read_clut_node(clut_data, grid, c, m, y, k),
+            table.evaluate(input)
+        );
+    }
 }
 
 #[test]

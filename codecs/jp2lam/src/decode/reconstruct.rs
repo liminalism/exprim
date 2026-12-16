@@ -21,6 +21,9 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 /// Parallelize fused pack when the plane has at least this many samples.
 const FUSED_PACK_PARALLEL_SAMPLES: usize = 256 * 1024;
 
+#[repr(align(64))]
+struct CacheAligned<T>(T);
+
 /// Run `job` over `data` in `chunk_len`-element chunks, in chunk order when
 /// serial. `workers` is the request's worker budget (`DecodeScratch::workers`):
 /// above one the chunks fan out across the ambient Rayon pool, which
@@ -74,30 +77,103 @@ fn for_each_chunk_budgeted<T: Send, S>(
         .map(|slice| DisjointSlice(UnsafeCell::new(slice)))
         .collect();
     let task_count = workers.min(chunks.len()).max(1);
-    let cursor = AtomicUsize::new(0);
-    let cancelled = AtomicBool::new(false);
+    let cursor = CacheAligned(AtomicUsize::new(0));
+    let cancelled = CacheAligned(AtomicBool::new(false));
 
     (0..task_count).into_par_iter().for_each(|_| {
         let mut scratch = init_scratch();
         loop {
-            if cancelled.load(Ordering::Relaxed) {
+            if cancelled.0.load(Ordering::Relaxed) {
                 return;
             }
-            let index = cursor.fetch_add(1, Ordering::Relaxed);
+            let index = cursor.0.fetch_add(1, Ordering::Relaxed);
             if index >= chunks.len() {
                 return;
             }
             if cancel.is_some_and(|f| f()) {
-                cancelled.store(true, Ordering::Relaxed);
+                cancelled.0.store(true, Ordering::Relaxed);
                 return;
             }
-            // SAFETY: `cursor.fetch_add` yields each `index < chunks.len()` at most once.
+            // SAFETY: `cursor.0.fetch_add` yields each `index < chunks.len()` at most once.
             let slice: &mut [T] = unsafe { *chunks[index].0.get() };
             job(index, slice, &mut scratch);
         }
     });
 
-    if cancelled.load(Ordering::Relaxed) {
+    if cancelled.0.load(Ordering::Relaxed) {
+        return Err(Jp2LamError::Cancelled);
+    }
+    Ok(())
+}
+
+pub(crate) struct SynthScratches<'a> {
+    pub s97: &'a mut Vec<crate::dwt::LevelSynthScratch>,
+    pub s53: &'a mut Vec<crate::dwt::LevelSynth53Scratch>,
+}
+
+fn for_each_chunk_budgeted_cached<T: Send, S: Send>(
+    data: &mut [T],
+    chunk_len: usize,
+    workers: usize,
+    scratches_per_worker: usize,
+    cancel: Option<&(dyn Fn() -> bool + Sync)>,
+    cached: &mut Vec<S>,
+    init_scratch: impl Fn() -> S + Copy,
+    job: impl Fn(usize, &mut [T], &mut [S]) + Send + Sync,
+) -> Result<()> {
+    if data.is_empty() {
+        return Ok(());
+    }
+    let per_worker = scratches_per_worker.max(1);
+    let chunk_len = chunk_len.max(1);
+    if workers <= 1 || data.len() <= chunk_len {
+        if cached.len() < per_worker {
+            cached.resize_with(per_worker, init_scratch);
+        }
+        let scratch = &mut cached[..per_worker];
+        for (index, chunk) in data.chunks_mut(chunk_len).enumerate() {
+            if cancel.is_some_and(|f| f()) {
+                return Err(Jp2LamError::Cancelled);
+            }
+            job(index, chunk, scratch);
+        }
+        return Ok(());
+    }
+
+    let chunks: Vec<DisjointSlice<'_, T>> = data
+        .chunks_mut(chunk_len)
+        .map(|slice| DisjointSlice(UnsafeCell::new(slice)))
+        .collect();
+    let task_count = workers.min(chunks.len()).max(1);
+    let total_scratches = task_count * per_worker;
+    if cached.len() < total_scratches {
+        cached.resize_with(total_scratches, init_scratch);
+    }
+    let cursor = CacheAligned(AtomicUsize::new(0));
+    let cancelled = CacheAligned(AtomicBool::new(false));
+
+    cached[..total_scratches]
+        .par_chunks_mut(per_worker)
+        .for_each(|scratch| {
+            loop {
+                if cancelled.0.load(Ordering::Relaxed) {
+                    return;
+                }
+                let index = cursor.0.fetch_add(1, Ordering::Relaxed);
+                if index >= chunks.len() {
+                    return;
+                }
+                if cancel.is_some_and(|f| f()) {
+                    cancelled.0.store(true, Ordering::Relaxed);
+                    return;
+                }
+                // SAFETY: `cursor.0.fetch_add` yields each `index < chunks.len()` at most once.
+                let slice: &mut [T] = unsafe { *chunks[index].0.get() };
+                job(index, slice, scratch);
+            }
+        });
+
+    if cancelled.0.load(Ordering::Relaxed) {
         return Err(Jp2LamError::Cancelled);
     }
     Ok(())
@@ -171,12 +247,24 @@ fn reconstruct_ycbcr_image(
     // at its own tile-component resolution, so a 4:2:0 chroma plane comes back
     // half-width and half-height and must be upsampled to full resolution before
     // the colour transform.
-    let full_width = header.siz.width as usize;
-    let full_height = header.siz.height as usize;
+    let full_width = tiles.first().map_or(header.siz.width as usize, |t| t.width);
+    let full_height = tiles
+        .first()
+        .map_or(header.siz.height as usize, |t| t.height);
+    let is_windowed = tiles.first().is_some_and(|t| {
+        matches!(
+            t.plane,
+            CoefficientPlane::WindowedInteger(_) | CoefficientPlane::WindowedReal(_)
+        )
+    });
     // Capture per-component sample dims before the tiles are consumed.
-    let component_dims = (0..header.siz.components.len())
-        .map(|c| header.tile_component_dims(c))
-        .collect::<Result<Vec<_>>>()?;
+    let component_dims = if is_windowed {
+        vec![(full_width, full_height); header.siz.components.len()]
+    } else {
+        (0..header.siz.components.len())
+            .map(|c| header.tile_component_dims(c))
+            .collect::<Result<Vec<_>>>()?
+    };
     let mut planes = reconstruct_color_planes_finalized(header, tiles, pool, stats)?;
     let start = stats.start();
     // Nearest-neighbour (2x2 replication) chroma upsampling, matching OpenJPEG's
@@ -201,8 +289,8 @@ fn reconstruct_ycbcr_image(
     sycc_to_rgb_in_place(&mut planes, header.siz.components[0].precision);
     record_finalize_time(stats, start);
 
-    let width = header.siz.width;
-    let height = header.siz.height;
+    let width = full_width as u32;
+    let height = full_height as u32;
     stats.update(|stats| {
         stats.output_pixels = stats
             .output_pixels
@@ -267,10 +355,25 @@ fn upsample_chroma_nearest(
 fn sycc_to_rgb_in_place(planes: &mut [Vec<i32>], precision: u8) {
     let offset = 1i32 << (precision.saturating_sub(1));
     let max_sample = (1i32 << precision) - 1;
-    let (y_plane, rest) = planes.split_first_mut().expect("three sYCC planes");
-    let (cb_plane, cr_plane) = rest.split_first_mut().expect("three sYCC planes");
-    let cr_plane = &mut cr_plane[0];
-    for i in 0..y_plane.len() {
+    let [y_plane, cb_plane, cr_plane, ..] = planes else {
+        return;
+    };
+    let n = y_plane.len().min(cb_plane.len()).min(cr_plane.len());
+    let mut i = 0usize;
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    if PRIMITIVES.kernel == Kernel::Avx2 {
+        // SAFETY: `Kernel::Avx2` is only selected after runtime AVX2 detection.
+        i = unsafe {
+            sycc_avx2::sycc_to_rgb_in_place_prefix(
+                &mut y_plane[..n],
+                &mut cb_plane[..n],
+                &mut cr_plane[..n],
+                offset,
+                max_sample,
+            )
+        };
+    }
+    while i < n {
         // Match OpenJPEG's `sycc_to_rgb` bit-for-bit (src/bin/common/color.c):
         // integer luma with the chroma term cast `(int)` (truncation toward
         // zero) using the exact coefficients 1.402 / 0.344 / 0.714 / 1.772, then
@@ -286,6 +389,7 @@ fn sycc_to_rgb_in_place(planes: &mut [Vec<i32>], precision: u8) {
         y_plane[i] = r.clamp(0, max_sample);
         cb_plane[i] = g.clamp(0, max_sample);
         cr_plane[i] = b.clamp(0, max_sample);
+        i += 1;
     }
 }
 
@@ -406,6 +510,12 @@ fn reconstruct_cmyk_image(
     // Components 0-2 are the MCT colour planes (uniform transform); component 3
     // (K) is auxiliary and may carry a COC transform override, so reconstruct it
     // independently. `tiles` is sorted ascending, so the last is component 3.
+    let width = tiles
+        .first()
+        .map_or(header.siz.width, |tile| tile.width as u32);
+    let height = tiles
+        .first()
+        .map_or(header.siz.height, |tile| tile.height as u32);
     let k_tile = tiles
         .pop()
         .ok_or_else(|| invalid("CMYK JP2 must decode exactly four components"))?;
@@ -413,9 +523,6 @@ fn reconstruct_cmyk_image(
     planes.push(reconstruct_aux_component_finalized(
         header, k_tile, pool, stats,
     )?);
-
-    let width = header.siz.width;
-    let height = header.siz.height;
     stats.update(|stats| {
         stats.output_pixels = stats
             .output_pixels
@@ -507,10 +614,20 @@ fn reconstruct_grayscale_image_with_pool(
         .components
         .first()
         .ok_or_else(|| invalid("missing decoded component header"))?;
-    let width =
-        usize::try_from(header.siz.width).map_err(|_| invalid("decoded width exceeds usize"))?;
-    let height =
-        usize::try_from(header.siz.height).map_err(|_| invalid("decoded height exceeds usize"))?;
+    let is_windowed = matches!(
+        tile.plane,
+        CoefficientPlane::WindowedInteger(_) | CoefficientPlane::WindowedReal(_)
+    );
+    let width = if is_windowed {
+        tile.width
+    } else {
+        usize::try_from(header.siz.width).map_err(|_| invalid("decoded width exceeds usize"))?
+    };
+    let height = if is_windowed {
+        tile.height
+    } else {
+        usize::try_from(header.siz.height).map_err(|_| invalid("decoded height exceeds usize"))?
+    };
     if tile.component != 0 || tile.width != width || tile.height != height {
         return Err(invalid(
             "decoded coefficient tile dimensions do not match SIZ",
@@ -537,14 +654,16 @@ fn reconstruct_grayscale_image_with_pool(
         stats.output_pixels = stats.output_pixels.saturating_add(samples.len() as u64);
     });
 
+    let out_w = width as u32;
+    let out_h = height as u32;
     Ok(Image {
-        width: header.siz.width,
-        height: header.siz.height,
+        width: out_w,
+        height: out_h,
         colorspace: ColorSpace::Gray,
         components: vec![Component {
             data: samples,
-            width: header.siz.width,
-            height: header.siz.height,
+            width: out_w,
+            height: out_h,
             precision: u32::from(component.precision),
             signed: component.signed,
             dx: u32::from(component.dx),
@@ -663,6 +782,44 @@ pub(crate) fn reconstruct_packed_u8_into(
     cancel: Option<&(dyn Fn() -> bool + Sync)>,
     stats: &mut StatsSink<'_>,
 ) -> Result<()> {
+    let mut s97 = Vec::new();
+    let mut s53 = Vec::new();
+    reconstruct_packed_u8_with_scratches_into(
+        header,
+        colorspace,
+        channels,
+        colour_channels,
+        layout,
+        tiles,
+        None,
+        target,
+        workers,
+        pool,
+        cancel,
+        SynthScratches {
+            s97: &mut s97,
+            s53: &mut s53,
+        },
+        stats,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn reconstruct_packed_u8_with_scratches_into(
+    header: &CodestreamHeader,
+    colorspace: ColorSpace,
+    channels: usize,
+    colour_channels: usize,
+    layout: PackedLayout,
+    tiles: Vec<DecodedTileCoefficients>,
+    aux_u8: Option<&[u8]>,
+    target: PackedWriteTarget<'_>,
+    workers: usize,
+    pool: &super::Jp2BufferPool,
+    cancel: Option<&(dyn Fn() -> bool + Sync)>,
+    mut scratches: SynthScratches<'_>,
+    stats: &mut StatsSink<'_>,
+) -> Result<()> {
     target.validate()?;
     if target.channels != channels || target.layout != layout {
         return Err(invalid("packed write target channels/layout mismatch"));
@@ -683,9 +840,16 @@ pub(crate) fn reconstruct_packed_u8_into(
         ));
     }
     match colorspace {
-        ColorSpace::Gray if channels == 1 => {
-            reconstruct_grayscale_u8_into(header, tiles, target, workers, pool, cancel, stats)
-        }
+        ColorSpace::Gray if channels == 1 => reconstruct_grayscale_u8_into(
+            header,
+            tiles,
+            target,
+            workers,
+            pool,
+            cancel,
+            scratches,
+            stats,
+        ),
         ColorSpace::Gray | ColorSpace::Srgb | ColorSpace::Cmyk => reconstruct_interleaved_u8_into(
             header,
             colorspace,
@@ -693,22 +857,33 @@ pub(crate) fn reconstruct_packed_u8_into(
             colour_channels,
             layout,
             tiles,
+            aux_u8,
             target,
             workers,
             pool,
             cancel,
+            scratches,
             stats,
         ),
-        ColorSpace::YCbCr => {
-            reconstruct_sycc_packed_into(header, channels, layout, tiles, target, pool, stats)
-        }
+        ColorSpace::YCbCr => reconstruct_sycc_packed_into(
+            header,
+            channels,
+            layout,
+            tiles,
+            target,
+            workers,
+            pool,
+            cancel,
+            &mut scratches,
+            stats,
+        ),
         other => Err(invalid(format!(
             "unsupported packed output colorspace: {other:?}"
         ))),
     }
 }
 
-/// Reconstruct a single 8-bit non-MCT component directly into `dst_channel` of
+/// Reconstruct a single component directly into `dst_channel` of
 /// `target` (`0 <= dst_channel < target.channels`), streaming row bands out of
 /// the synthesis ring so only one component's subbands reside in memory at once.
 #[allow(clippy::too_many_arguments)]
@@ -720,6 +895,7 @@ pub(crate) fn reconstruct_component_channel_u8_into(
     workers: usize,
     pool: &super::Jp2BufferPool,
     cancel: Option<&(dyn Fn() -> bool + Sync)>,
+    scratches: SynthScratches<'_>,
     stats: &mut StatsSink<'_>,
 ) -> Result<()> {
     target.validate()?;
@@ -729,9 +905,25 @@ pub(crate) fn reconstruct_component_channel_u8_into(
         .components
         .get(comp_idx)
         .ok_or_else(|| invalid("missing decoded component header"))?;
-    let width = header.siz.width as usize;
-    let height = header.siz.height as usize;
-    if tile.width != width || tile.height != height || dst_channel >= target.channels {
+    let is_windowed = matches!(
+        tile.plane,
+        CoefficientPlane::WindowedInteger(_) | CoefficientPlane::WindowedReal(_)
+    );
+    let width = if is_windowed {
+        tile.width
+    } else {
+        header.siz.width as usize
+    };
+    let height = if is_windowed {
+        tile.height
+    } else {
+        header.siz.height as usize
+    };
+    if tile.width != width
+        || tile.height != height
+        || (is_windowed && (target.width != width || target.height != height))
+        || dst_channel >= target.channels
+    {
         return Err(invalid("component channel write geometry mismatch"));
     }
     let levels = header.cod.decomposition_levels;
@@ -747,7 +939,7 @@ pub(crate) fn reconstruct_component_channel_u8_into(
         {
             let kernel = PRIMITIVES.kernel;
             let dwt_start = stats.start();
-            let prefix = build_prefix_53(tile, levels, kernel, pool, stats)?;
+            let prefix = build_prefix_53_with_workers(tile, levels, kernel, workers, pool, stats)?;
             record_dwt_time(stats, dwt_start);
             stats.update(|s| {
                 s.reconstructed_pixels = s
@@ -756,14 +948,16 @@ pub(crate) fn reconstruct_component_channel_u8_into(
             });
             let shift = 1i32 << (component.precision - 1);
             let max_sample = ((1i32 << component.precision) - 1) as u32;
-            let band_res = for_each_row_band_cancellable(
+            let band_res = for_each_row_band_cancellable_cached(
                 target,
                 workers,
+                1,
                 cancel,
+                scratches.s53,
                 LevelSynth53Scratch::new,
                 |first_row, band, scratch| {
                     let mut synth =
-                        prefix.final_level_with_scratch(kernel, sy + first_row, scratch);
+                        prefix.final_level_with_scratch(kernel, sy + first_row, &mut scratch[0]);
                     for out in band.chunks_mut(stride) {
                         let row = synth.next_row();
                         scatter_gray_row_i32(
@@ -809,7 +1003,7 @@ pub(crate) fn reconstruct_component_channel_u8_into(
         WaveletTransform::Irreversible97 if common_even => {
             let kernel = PRIMITIVES.kernel;
             let dwt_start = stats.start();
-            let prefix = build_prefix_97(tile, levels, kernel, pool, stats)?;
+            let prefix = build_prefix_97_with_workers(tile, levels, kernel, workers, pool, stats)?;
             record_dwt_time(stats, dwt_start);
             stats.update(|s| {
                 s.reconstructed_pixels = s
@@ -818,14 +1012,16 @@ pub(crate) fn reconstruct_component_channel_u8_into(
             });
             let shift = (1u32 << (component.precision - 1)) as f32;
             let max_sample = (1u32 << component.precision) - 1;
-            let band_res = for_each_row_band_cancellable(
+            let band_res = for_each_row_band_cancellable_cached(
                 target,
                 workers,
+                1,
                 cancel,
+                scratches.s97,
                 LevelSynthScratch::new,
                 |first_row, band, scratch| {
                     let mut synth =
-                        prefix.final_level_with_scratch(kernel, sy + first_row, scratch);
+                        prefix.final_level_with_scratch(kernel, sy + first_row, &mut scratch[0]);
                     for out in band.chunks_mut(stride) {
                         let row = synth.next_row();
                         scatter_gray_row_f32(
@@ -922,6 +1118,7 @@ fn reconstruct_grayscale_u8_into(
     workers: usize,
     pool: &super::Jp2BufferPool,
     cancel: Option<&(dyn Fn() -> bool + Sync)>,
+    scratches: SynthScratches<'_>,
     stats: &mut StatsSink<'_>,
 ) -> Result<()> {
     tiles.sort_by_key(|tile| tile.component);
@@ -935,9 +1132,25 @@ fn reconstruct_grayscale_u8_into(
         .components
         .first()
         .ok_or_else(|| invalid("missing decoded component header"))?;
-    let width = header.siz.width as usize;
-    let height = header.siz.height as usize;
-    if tile.component != 0 || tile.width != width || tile.height != height {
+    let is_windowed = matches!(
+        tile.plane,
+        CoefficientPlane::WindowedInteger(_) | CoefficientPlane::WindowedReal(_)
+    );
+    let width = if is_windowed {
+        tile.width
+    } else {
+        header.siz.width as usize
+    };
+    let height = if is_windowed {
+        tile.height
+    } else {
+        header.siz.height as usize
+    };
+    if tile.component != 0
+        || tile.width != width
+        || tile.height != height
+        || (is_windowed && (target.width != width || target.height != height))
+    {
         return Err(invalid(
             "decoded coefficient tile dimensions do not match reduced SIZ",
         ));
@@ -964,6 +1177,7 @@ fn reconstruct_grayscale_u8_into(
                 workers,
                 pool,
                 cancel,
+                scratches.s53,
                 stats,
             )?;
         }
@@ -992,6 +1206,7 @@ fn reconstruct_grayscale_u8_into(
                 workers,
                 pool,
                 cancel,
+                scratches.s97,
                 stats,
             )?;
         }
@@ -1018,6 +1233,37 @@ fn reconstruct_grayscale_u8_into(
 /// and an image large enough to pay for it the bands run across the decode
 /// executor; otherwise there is one band, on the calling thread. Each row is
 /// a pure function of its position, so the bytes do not depend on the split.
+fn for_each_row_band_cancellable_cached<S: Send>(
+    target: &mut PackedWriteTarget<'_>,
+    workers: usize,
+    scratches_per_worker: usize,
+    cancel: Option<&(dyn Fn() -> bool + Sync)>,
+    cached: &mut Vec<S>,
+    init_scratch: impl Fn() -> S + Copy,
+    job: impl Fn(usize, &mut [u8], &mut [S]) + Send + Sync,
+) -> Result<()> {
+    let stride = target.stride;
+    let rows = target.height;
+    let start = target.origin_y * stride;
+    let end = (start + rows * stride).min(target.data.len());
+    let parallel = workers > 1 && target.width * rows >= FUSED_PACK_PARALLEL_SAMPLES;
+    let (rows_per_band, workers) = if parallel {
+        (rows.div_ceil(workers * 2).max(16), workers)
+    } else {
+        (rows, 1)
+    };
+    for_each_chunk_budgeted_cached(
+        &mut target.data[start..end],
+        rows_per_band * stride,
+        workers,
+        scratches_per_worker,
+        cancel,
+        cached,
+        init_scratch,
+        |band, chunk, scratch| job(band * rows_per_band, chunk, scratch),
+    )
+}
+
 fn for_each_row_band_cancellable<S>(
     target: &mut PackedWriteTarget<'_>,
     workers: usize,
@@ -1090,13 +1336,50 @@ fn build_prefix_97(
     pool: &super::Jp2BufferPool,
     stats: &mut StatsSink<'_>,
 ) -> Result<SynthesisPrefix> {
+    build_prefix_97_with_workers(tile, levels, kernel, 1, pool, stats)
+}
+
+fn build_prefix_97_with_workers(
+    tile: DecodedTileCoefficients,
+    levels: u8,
+    kernel: Kernel,
+    workers: usize,
+    pool: &super::Jp2BufferPool,
+    stats: &mut StatsSink<'_>,
+) -> Result<SynthesisPrefix> {
     let (w, h) = (tile.width, tile.height);
     Ok(match tile.plane {
         CoefficientPlane::SplitReal(split) => {
+            let timing_enabled = stats.is_enabled();
+            let mut timing = timing_enabled.then(crate::dwt::InverseDwtTiming::default);
+            let p = if workers <= 1 {
+                crate::dwt::inverse_97_2d_even_but_last_split_with_pool(
+                    split,
+                    levels,
+                    kernel,
+                    timing.as_mut(),
+                    pool,
+                )
+            } else {
+                SynthesisPrefix::from_split_with_pool_workers(
+                    split,
+                    levels,
+                    kernel,
+                    timing.as_mut(),
+                    pool,
+                    workers,
+                )
+            };
+            if let Some(timing) = timing {
+                record_dwt_breakdown(stats, timing);
+            }
+            p
+        }
+        CoefficientPlane::WindowedReal(win) => {
             if stats.is_enabled() {
                 let mut timing = crate::dwt::InverseDwtTiming::default();
-                let p = crate::dwt::inverse_97_2d_even_but_last_split_with_pool(
-                    split,
+                let p = crate::dwt::inverse_97_2d_even_but_last_windowed_with_pool(
+                    win,
                     levels,
                     kernel,
                     Some(&mut timing),
@@ -1105,8 +1388,8 @@ fn build_prefix_97(
                 record_dwt_breakdown(stats, timing);
                 p
             } else {
-                crate::dwt::inverse_97_2d_even_but_last_split_with_pool(
-                    split, levels, kernel, None, pool,
+                crate::dwt::inverse_97_2d_even_but_last_windowed_with_pool(
+                    win, levels, kernel, None, pool,
                 )
             }
         }
@@ -1130,7 +1413,9 @@ fn build_prefix_97(
                 )
             }
         }
-        CoefficientPlane::Integer(_) | CoefficientPlane::SplitInteger(_) => {
+        CoefficientPlane::Integer(_)
+        | CoefficientPlane::SplitInteger(_)
+        | CoefficientPlane::WindowedInteger(_) => {
             return Err(invalid(
                 "irreversible reconstruction requested for a reversible coefficient plane",
             ));
@@ -1169,13 +1454,50 @@ fn build_prefix_53(
     pool: &super::Jp2BufferPool,
     stats: &mut StatsSink<'_>,
 ) -> Result<SynthesisPrefix53> {
+    build_prefix_53_with_workers(tile, levels, kernel, 1, pool, stats)
+}
+
+fn build_prefix_53_with_workers(
+    tile: DecodedTileCoefficients,
+    levels: u8,
+    kernel: Kernel,
+    workers: usize,
+    pool: &super::Jp2BufferPool,
+    stats: &mut StatsSink<'_>,
+) -> Result<SynthesisPrefix53> {
     let (w, h) = (tile.width, tile.height);
     Ok(match tile.plane {
         CoefficientPlane::SplitInteger(split) => {
+            let timing_enabled = stats.is_enabled();
+            let mut timing = timing_enabled.then(crate::dwt::InverseDwtTiming::default);
+            let p = if workers <= 1 {
+                crate::dwt::inverse_53_2d_even_but_last_split_with_pool(
+                    split,
+                    levels,
+                    kernel,
+                    timing.as_mut(),
+                    pool,
+                )
+            } else {
+                SynthesisPrefix53::from_split_with_pool_workers(
+                    split,
+                    levels,
+                    kernel,
+                    timing.as_mut(),
+                    pool,
+                    workers,
+                )
+            };
+            if let Some(timing) = timing {
+                record_dwt_breakdown(stats, timing);
+            }
+            p
+        }
+        CoefficientPlane::WindowedInteger(win) => {
             if stats.is_enabled() {
                 let mut timing = crate::dwt::InverseDwtTiming::default();
-                let p = crate::dwt::inverse_53_2d_even_but_last_split_with_pool(
-                    split,
+                let p = crate::dwt::inverse_53_2d_even_but_last_windowed_with_pool(
+                    win,
                     levels,
                     kernel,
                     Some(&mut timing),
@@ -1184,8 +1506,8 @@ fn build_prefix_53(
                 record_dwt_breakdown(stats, timing);
                 p
             } else {
-                crate::dwt::inverse_53_2d_even_but_last_split_with_pool(
-                    split, levels, kernel, None, pool,
+                crate::dwt::inverse_53_2d_even_but_last_windowed_with_pool(
+                    win, levels, kernel, None, pool,
                 )
             }
         }
@@ -1209,7 +1531,9 @@ fn build_prefix_53(
                 )
             }
         }
-        CoefficientPlane::Real(_) | CoefficientPlane::SplitReal(_) => {
+        CoefficientPlane::Real(_)
+        | CoefficientPlane::SplitReal(_)
+        | CoefficientPlane::WindowedReal(_) => {
             return Err(invalid(
                 "reversible reconstruction requested for an irreversible coefficient plane",
             ));
@@ -1228,12 +1552,13 @@ fn reconstruct_gray_97_fused_plane_into(
     workers: usize,
     pool: &super::Jp2BufferPool,
     cancel: Option<&(dyn Fn() -> bool + Sync)>,
+    cached: &mut Vec<LevelSynthScratch>,
     stats: &mut StatsSink<'_>,
 ) -> Result<()> {
     let levels = header.cod.decomposition_levels;
     let kernel = PRIMITIVES.kernel;
     let dwt_start = stats.start();
-    let prefix = build_prefix_97(tile, levels, kernel, pool, stats)?;
+    let prefix = build_prefix_97_with_workers(tile, levels, kernel, workers, pool, stats)?;
     record_dwt_time(stats, dwt_start);
     stats.update(|stats| {
         stats.reconstructed_pixels = stats
@@ -1245,13 +1570,15 @@ fn reconstruct_gray_97_fused_plane_into(
     let max_sample = (1u32 << precision) - 1;
     let (w, sx, sy) = (target.width, target.source_x, target.source_y);
     let (x0, stride) = (target.origin_x, target.stride);
-    let res = for_each_row_band_cancellable(
+    let res = for_each_row_band_cancellable_cached(
         target,
         workers,
+        1,
         cancel,
+        cached,
         LevelSynthScratch::new,
         |first_row, band, scratch| {
-            let mut synth = prefix.final_level_with_scratch(kernel, sy + first_row, scratch);
+            let mut synth = prefix.final_level_with_scratch(kernel, sy + first_row, &mut scratch[0]);
             for out in band.chunks_mut(stride) {
                 let row = synth.next_row();
                 finalize_gray_row_f32(&mut out[x0..x0 + w], &row[sx..sx + w], shift, max_sample);
@@ -1273,6 +1600,7 @@ fn reconstruct_gray_53_fused_plane_into(
     workers: usize,
     pool: &super::Jp2BufferPool,
     cancel: Option<&(dyn Fn() -> bool + Sync)>,
+    cached: &mut Vec<LevelSynth53Scratch>,
     stats: &mut StatsSink<'_>,
 ) -> Result<()> {
     if header.quant_for(tile.component).style != QuantizationStyle::NoQuantization {
@@ -1283,7 +1611,7 @@ fn reconstruct_gray_53_fused_plane_into(
     let levels = header.cod.decomposition_levels;
     let kernel = PRIMITIVES.kernel;
     let dwt_start = stats.start();
-    let prefix = build_prefix_53(tile, levels, kernel, pool, stats)?;
+    let prefix = build_prefix_53_with_workers(tile, levels, kernel, workers, pool, stats)?;
     record_dwt_time(stats, dwt_start);
     stats.update(|stats| {
         stats.reconstructed_pixels = stats
@@ -1295,13 +1623,15 @@ fn reconstruct_gray_53_fused_plane_into(
     let max_sample = ((1i32 << precision) - 1) as u32;
     let (w, sx, sy) = (target.width, target.source_x, target.source_y);
     let (x0, stride) = (target.origin_x, target.stride);
-    let res = for_each_row_band_cancellable(
+    let res = for_each_row_band_cancellable_cached(
         target,
         workers,
+        1,
         cancel,
+        cached,
         LevelSynth53Scratch::new,
         |first_row, band, scratch| {
-            let mut synth = prefix.final_level_with_scratch(kernel, sy + first_row, scratch);
+            let mut synth = prefix.final_level_with_scratch(kernel, sy + first_row, &mut scratch[0]);
             for out in band.chunks_mut(stride) {
                 let row = synth.next_row();
                 finalize_gray_row_i32(&mut out[x0..x0 + w], &row[sx..sx + w], shift, max_sample);
@@ -1324,6 +1654,7 @@ fn reconstruct_gray_97_fused_into(
     workers: usize,
     stats: &mut StatsSink<'_>,
 ) -> Result<()> {
+    let mut cached = Vec::new();
     reconstruct_gray_97_fused_plane_into(
         header,
         DecodedTileCoefficients {
@@ -1340,6 +1671,7 @@ fn reconstruct_gray_97_fused_into(
         workers,
         &super::Jp2BufferPool::disabled(),
         None,
+        &mut cached,
         stats,
     )
 }
@@ -1348,9 +1680,19 @@ fn reconstruct_gray_97_fused_into(
 /// Eight-bit components, nearly every image, need no rescaling, and that
 /// loop is kept free of the general case so the compiler vectorises it.
 #[inline]
-fn finalize_gray_row_f32(out: &mut [u8], row: &[f32], shift: f32, max_sample: u32) {
+pub(crate) fn finalize_gray_row_f32(out: &mut [u8], row: &[f32], shift: f32, max_sample: u32) {
     if max_sample == 255 {
-        for (dst, &sample) in out.iter_mut().zip(row) {
+        let mut i = 0usize;
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        if PRIMITIVES.kernel == Kernel::Avx2 {
+            // SAFETY: `Kernel::Avx2` is only selected after runtime AVX2 detection.
+            i = unsafe { gray_avx2::finalize_gray_row_f32_prefix(out, row, shift) };
+        }
+        #[cfg(target_arch = "aarch64")]
+        if PRIMITIVES.kernel == Kernel::Neon {
+            i = crate::simd::neon::finalize_gray_row_f32_prefix(out, row, shift);
+        }
+        for (dst, &sample) in out[i..].iter_mut().zip(&row[i..]) {
             *dst = (sample + shift + 0.5).clamp(0.0, 255.0) as u8;
         }
     } else {
@@ -1363,9 +1705,19 @@ fn finalize_gray_row_f32(out: &mut [u8], row: &[f32], shift: f32, max_sample: u3
 
 /// [`finalize_gray_row_f32`] for centred 5/3 samples.
 #[inline]
-fn finalize_gray_row_i32(out: &mut [u8], row: &[i32], shift: i32, max_sample: u32) {
+pub(crate) fn finalize_gray_row_i32(out: &mut [u8], row: &[i32], shift: i32, max_sample: u32) {
     if max_sample == 255 {
-        for (dst, &sample) in out.iter_mut().zip(row) {
+        let mut i = 0usize;
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        if PRIMITIVES.kernel == Kernel::Avx2 {
+            // SAFETY: `Kernel::Avx2` is only selected after runtime AVX2 detection.
+            i = unsafe { gray_avx2::finalize_gray_row_i32_prefix(out, row, shift) };
+        }
+        #[cfg(target_arch = "aarch64")]
+        if PRIMITIVES.kernel == Kernel::Neon {
+            i = crate::simd::neon::finalize_gray_row_i32_prefix(out, row, shift);
+        }
+        for (dst, &sample) in out[i..].iter_mut().zip(&row[i..]) {
             *dst = sample.saturating_add(shift).clamp(0, 255) as u8;
         }
     } else {
@@ -1373,6 +1725,103 @@ fn finalize_gray_row_i32(out: &mut [u8], row: &[i32], shift: i32, max_sample: u3
             let value = sample.saturating_add(shift).clamp(0, max_sample as i32) as u32;
             *dst = scale_unsigned_to_u8(value, max_sample);
         }
+    }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+mod gray_avx2 {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn finalize_gray_row_f32_prefix(
+        out: &mut [u8],
+        row: &[f32],
+        shift: f32,
+    ) -> usize {
+        let n = out.len().min(row.len());
+        let count = n & !31;
+        if count == 0 {
+            return 0;
+        }
+        let v_add = _mm256_set1_ps(shift + 0.5);
+        let v_zero = _mm256_setzero_ps();
+        let v_max = _mm256_set1_ps(255.0);
+        let mut i = 0usize;
+        while i < count {
+            // SAFETY: `i + 32 <= count <= n <= row.len(), out.len()`.
+            unsafe {
+                let f0 = _mm256_loadu_ps(row.as_ptr().add(i));
+                let f1 = _mm256_loadu_ps(row.as_ptr().add(i + 8));
+                let f2 = _mm256_loadu_ps(row.as_ptr().add(i + 16));
+                let f3 = _mm256_loadu_ps(row.as_ptr().add(i + 24));
+                let c0 = _mm256_cvttps_epi32(_mm256_min_ps(
+                    _mm256_max_ps(_mm256_add_ps(f0, v_add), v_zero),
+                    v_max,
+                ));
+                let c1 = _mm256_cvttps_epi32(_mm256_min_ps(
+                    _mm256_max_ps(_mm256_add_ps(f1, v_add), v_zero),
+                    v_max,
+                ));
+                let c2 = _mm256_cvttps_epi32(_mm256_min_ps(
+                    _mm256_max_ps(_mm256_add_ps(f2, v_add), v_zero),
+                    v_max,
+                ));
+                let c3 = _mm256_cvttps_epi32(_mm256_min_ps(
+                    _mm256_max_ps(_mm256_add_ps(f3, v_add), v_zero),
+                    v_max,
+                ));
+                let p0 = _mm256_permute4x64_epi64(_mm256_packus_epi32(c0, c1), 0xD8);
+                let p1 = _mm256_permute4x64_epi64(_mm256_packus_epi32(c2, c3), 0xD8);
+                let bytes = _mm256_permute4x64_epi64(_mm256_packus_epi16(p0, p1), 0xD8);
+                _mm256_storeu_si256(out.as_mut_ptr().add(i).cast::<__m256i>(), bytes);
+            }
+            i += 32;
+        }
+        count
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn finalize_gray_row_i32_prefix(
+        out: &mut [u8],
+        row: &[i32],
+        shift: i32,
+    ) -> usize {
+        let n = out.len().min(row.len());
+        let count = n & !31;
+        if count == 0 {
+            return 0;
+        }
+        let v_min_pre = _mm256_set1_epi32(-shift);
+        let v_max_pre = _mm256_set1_epi32(255 - shift);
+        let v_shift = _mm256_set1_epi32(shift);
+        let clamp_shift = |v: __m256i| -> __m256i {
+            _mm256_add_epi32(
+                _mm256_max_epi32(_mm256_min_epi32(v, v_max_pre), v_min_pre),
+                v_shift,
+            )
+        };
+        let mut i = 0usize;
+        while i < count {
+            // SAFETY: `i + 32 <= count <= n <= row.len(), out.len()`.
+            unsafe {
+                let s0 = clamp_shift(_mm256_loadu_si256(row.as_ptr().add(i).cast::<__m256i>()));
+                let s1 =
+                    clamp_shift(_mm256_loadu_si256(row.as_ptr().add(i + 8).cast::<__m256i>()));
+                let s2 =
+                    clamp_shift(_mm256_loadu_si256(row.as_ptr().add(i + 16).cast::<__m256i>()));
+                let s3 =
+                    clamp_shift(_mm256_loadu_si256(row.as_ptr().add(i + 24).cast::<__m256i>()));
+                let p0 = _mm256_permute4x64_epi64(_mm256_packus_epi32(s0, s1), 0xD8);
+                let p1 = _mm256_permute4x64_epi64(_mm256_packus_epi32(s2, s3), 0xD8);
+                let bytes = _mm256_permute4x64_epi64(_mm256_packus_epi16(p0, p1), 0xD8);
+                _mm256_storeu_si256(out.as_mut_ptr().add(i).cast::<__m256i>(), bytes);
+            }
+            i += 32;
+        }
+        count
     }
 }
 
@@ -1466,10 +1915,12 @@ fn reconstruct_interleaved_u8_into(
     colour_channels: usize,
     layout: PackedLayout,
     mut tiles: Vec<DecodedTileCoefficients>,
+    aux_u8: Option<&[u8]>,
     mut target: PackedWriteTarget<'_>,
     workers: usize,
     pool: &super::Jp2BufferPool,
     cancel: Option<&(dyn Fn() -> bool + Sync)>,
+    scratches: SynthScratches<'_>,
     stats: &mut StatsSink<'_>,
 ) -> Result<()> {
     let decoded = header.siz.components.len();
@@ -1478,13 +1929,18 @@ fn reconstruct_interleaved_u8_into(
         PackedLayout::Bgra => decoded.min(colour_channels + 1),
         PackedLayout::Sequential => channels.min(decoded),
     };
-    if !matches!(channels, 2 | 3 | 4) || tiles.len() < keep || decoded < colour_channels {
+    let expected_tiles = if aux_u8.is_some() {
+        colour_channels
+    } else {
+        keep
+    };
+    if !matches!(channels, 2 | 3 | 4) || tiles.len() < expected_tiles || decoded < colour_channels {
         return Err(invalid(format!(
             "{colorspace:?} packed output needs ≥{colour_channels} colour components of {decoded} decoded (channels={channels})"
         )));
     }
     tiles.sort_by_key(|tile| tile.component);
-    tiles.truncate(keep);
+    tiles.truncate(expected_tiles);
     if tiles
         .iter()
         .enumerate()
@@ -1495,21 +1951,39 @@ fn reconstruct_interleaved_u8_into(
         ));
     }
     let source_width = header.siz.width as usize;
-    let pixel_count = source_width * header.siz.height as usize;
+    let is_windowed = tiles.first().is_some_and(|t| {
+        matches!(
+            t.plane,
+            CoefficientPlane::WindowedInteger(_) | CoefficientPlane::WindowedReal(_)
+        )
+    });
+    let plane_w = if is_windowed {
+        tiles[0].width
+    } else {
+        source_width
+    };
+    let plane_h = if is_windowed {
+        tiles[0].height
+    } else {
+        header.siz.height as usize
+    };
+    let pixel_count = plane_w * plane_h;
     let colour_count = colour_channels.min(tiles.len());
 
-    if can_fuse_packed(header, colour_count, tiles.len(), layout, channels) {
+    if can_fuse_packed(header, colour_count, keep, layout, channels) {
         return reconstruct_fused_packed_into(
             header,
             channels,
             colour_count,
             layout,
             tiles,
+            aux_u8,
             pixel_count,
             &mut target,
             workers,
             pool,
             cancel,
+            scratches,
             stats,
         );
     }
@@ -1518,8 +1992,12 @@ fn reconstruct_interleaved_u8_into(
     let colour_tiles: Vec<DecodedTileCoefficients> =
         tiles_iter.by_ref().take(colour_count).collect();
     let mut component_u8 = reconstruct_colour_u8(header, colour_tiles, pool, stats)?;
-    for tile in tiles_iter {
-        component_u8.push(reconstruct_aux_component_u8(header, tile, pool, stats)?);
+    if let Some(alpha) = aux_u8 {
+        component_u8.push(alpha.to_vec());
+    } else {
+        for tile in tiles_iter {
+            component_u8.push(reconstruct_aux_component_u8(header, tile, pool, stats)?);
+        }
     }
 
     let start = stats.start();
@@ -1527,7 +2005,7 @@ fn reconstruct_interleaved_u8_into(
     let h = target.height;
     for y in 0..h {
         for x in 0..w {
-            let index = target.source_index(x, y, source_width);
+            let index = target.source_index(x, y, plane_w);
             let off = target.pixel_offset(x, y);
             write_packed_pixel(target.data, off, &component_u8, index, layout);
         }
@@ -1541,8 +2019,8 @@ fn reconstruct_interleaved_u8_into(
     Ok(())
 }
 
-/// True when every kept component is 8-bit and the layout is one of the fused
-/// RGB-family packers (including optional single auxiliary plane).
+/// True when the layout is one of the fused RGB-family packers (including
+/// optional single auxiliary plane) with supported component bit depths.
 fn can_fuse_packed(
     header: &CodestreamHeader,
     colour_count: usize,
@@ -1556,12 +2034,8 @@ fn can_fuse_packed(
     if kept > colour_count + 1 {
         return false;
     }
-    // Sequential 4-channel with only 3 kept tiles is Rgb8 dropping alpha — fine.
-    // Rgbx always keeps 3. Bgra may keep 3 or 4.
     match layout {
         PackedLayout::Sequential if channels == 4 && kept < 4 => {
-            // Would need a synthetic alpha for sequential RGBA without a plane —
-            // that case is rejected upstream for Rgba8; Cmyk always has 4 tiles.
             return false;
         }
         PackedLayout::Sequential | PackedLayout::Rgbx | PackedLayout::Bgra => {}
@@ -1571,7 +2045,7 @@ fn can_fuse_packed(
         .components
         .iter()
         .take(kept)
-        .all(|c| c.precision == 8)
+        .all(|c| (1..=31).contains(&c.precision))
 }
 
 /// Reconstructs the colour planes of the unfused 9/7 path, checking for
@@ -1633,11 +2107,13 @@ fn reconstruct_fused_packed_into(
     colour_count: usize,
     layout: PackedLayout,
     tiles: Vec<DecodedTileCoefficients>,
+    predecoded_aux: Option<&[u8]>,
     pixel_count: usize,
     target: &mut PackedWriteTarget<'_>,
     workers: usize,
     pool: &super::Jp2BufferPool,
     cancel: Option<&(dyn Fn() -> bool + Sync)>,
+    scratches: SynthScratches<'_>,
     stats: &mut StatsSink<'_>,
 ) -> Result<()> {
     debug_assert_eq!(colour_count, 3);
@@ -1646,43 +2122,64 @@ fn reconstruct_fused_packed_into(
     let colour_tiles: Vec<DecodedTileCoefficients> =
         tiles_iter.by_ref().take(colour_count).collect();
     let aux_tile = tiles_iter.next();
+    let is_windowed = colour_tiles.first().is_some_and(|t| {
+        matches!(
+            t.plane,
+            CoefficientPlane::WindowedInteger(_) | CoefficientPlane::WindowedReal(_)
+        )
+    });
+    let plane_width = if is_windowed {
+        target.width
+    } else {
+        header.siz.width as usize
+    };
+    let precisions = [
+        header.siz.components[0].precision,
+        header.siz.components[1].precision,
+        header.siz.components[2].precision,
+    ];
 
     match header.cod.transform {
         WaveletTransform::Irreversible97 => {
             if cancel.is_some_and(|f| f()) {
                 return Err(Jp2LamError::Cancelled);
             }
-            let aux_u8 = match aux_tile {
-                Some(tile) => Some(reconstruct_aux_component_u8(header, tile, pool, stats)?),
-                None => None,
+            let owned_aux = match (predecoded_aux, aux_tile) {
+                (Some(_), _) => None,
+                (None, Some(tile)) => Some(reconstruct_aux_component_u8(header, tile, pool, stats)?),
+                (None, None) => None,
             };
+            let aux_slice = predecoded_aux.or(owned_aux.as_deref());
             if fused_final_level_applies(header, &colour_tiles, pixel_count, target) {
                 return reconstruct_irreversible_97_fused_pack(
                     header,
                     colour_tiles,
-                    aux_u8.as_deref(),
+                    aux_slice,
                     apply_mct,
+                    precisions,
                     layout,
                     channels,
                     target,
                     workers,
                     pool,
                     cancel,
+                    scratches.s97,
                     stats,
                 );
             }
             let planes = reconstruct_97_colour_planes(header, colour_tiles, pool, cancel, stats)?;
             let start = stats.start();
-            let res = fuse_pack_f32_into_cancellable(
+            let res = fuse_pack_f32_precisions_cancellable(
                 &planes[0],
                 &planes[1],
                 &planes[2],
-                aux_u8.as_deref(),
+                aux_slice,
                 apply_mct,
+                precisions,
                 layout,
                 channels,
                 pixel_count,
-                header.siz.width as usize,
+                plane_width,
                 target,
                 workers,
                 cancel,
@@ -1697,39 +2194,42 @@ fn reconstruct_fused_packed_into(
             if cancel.is_some_and(|f| f()) {
                 return Err(Jp2LamError::Cancelled);
             }
-            // Convert any auxiliary (alpha / CMYK K) plane to 1 B/px first so
-            // its 4 B/px coefficient buffer drops before colour synthesis.
-            let aux_u8 = match aux_tile {
-                Some(tile) => Some(reconstruct_aux_component_u8(header, tile, pool, stats)?),
-                None => None,
+            let owned_aux = match (predecoded_aux, aux_tile) {
+                (Some(_), _) => None,
+                (None, Some(tile)) => Some(reconstruct_aux_component_u8(header, tile, pool, stats)?),
+                (None, None) => None,
             };
+            let aux_slice = predecoded_aux.or(owned_aux.as_deref());
             if fused_final_level_53_applies(header, &colour_tiles, pixel_count, target, apply_mct) {
                 return reconstruct_reversible_53_fused_pack(
                     header,
                     colour_tiles,
-                    aux_u8.as_deref(),
+                    aux_slice,
                     apply_mct,
+                    precisions,
                     layout,
                     channels,
                     target,
                     workers,
                     pool,
                     cancel,
+                    scratches.s53,
                     stats,
                 );
             }
             let planes = reconstruct_53_colour_planes(header, colour_tiles, pool, cancel, stats)?;
             let start = stats.start();
-            let res = fuse_pack_i32_into_cancellable(
+            let res = fuse_pack_i32_precisions_cancellable(
                 &planes[0],
                 &planes[1],
                 &planes[2],
-                aux_u8.as_deref(),
+                aux_slice,
                 apply_mct,
+                precisions,
                 layout,
                 channels,
                 pixel_count,
-                header.siz.width as usize,
+                plane_width,
                 target,
                 workers,
                 cancel,
@@ -1923,7 +2423,7 @@ fn finalize_centered_i32_u8(sample: i32) -> u8 {
 }
 
 #[inline]
-fn store_rgb_layout(
+pub(crate) fn store_rgb_layout(
     out: &mut [u8],
     layout: PackedLayout,
     channels: usize,
@@ -2027,6 +2527,113 @@ fn fuse_pack_f32_into(
     )
 }
 
+pub(crate) fn pack_row_f32_scaled(
+    y: &[f32],
+    cb: &[f32],
+    cr: &[f32],
+    aux: Option<&[u8]>,
+    apply_ict: bool,
+    precisions: [u8; 3],
+    layout: PackedLayout,
+    channels: usize,
+    out: &mut [u8],
+) {
+    let shift0 = (1u32 << (precisions[0] - 1)) as f32;
+    let max0 = (1u32 << precisions[0]) - 1;
+    let shift1 = (1u32 << (precisions[1] - 1)) as f32;
+    let max1 = (1u32 << precisions[1]) - 1;
+    let shift2 = (1u32 << (precisions[2] - 1)) as f32;
+    let max2 = (1u32 << precisions[2]) - 1;
+    for x in 0..y.len() {
+        let (rf, gf, bf) = if apply_ict {
+            (
+                y[x] + 1.402f32 * cr[x],
+                y[x] - 0.344_13f32 * cb[x] - 0.714_14f32 * cr[x],
+                y[x] + 1.772f32 * cb[x],
+            )
+        } else {
+            (y[x], cb[x], cr[x])
+        };
+        let r = scale_unsigned_to_u8(
+            (rf + shift0 + 0.5).clamp(0.0, max0 as f32) as u32,
+            max0,
+        );
+        let g = scale_unsigned_to_u8(
+            (gf + shift1 + 0.5).clamp(0.0, max1 as f32) as u32,
+            max1,
+        );
+        let b = scale_unsigned_to_u8(
+            (bf + shift2 + 0.5).clamp(0.0, max2 as f32) as u32,
+            max2,
+        );
+        let a = aux.map_or(255, |p| p[x]);
+        store_rgb_layout(
+            &mut out[x * channels..(x + 1) * channels],
+            layout,
+            channels,
+            r,
+            g,
+            b,
+            a,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fuse_pack_f32_precisions_cancellable(
+    y: &[f32],
+    cb: &[f32],
+    cr: &[f32],
+    aux: Option<&[u8]>,
+    apply_ict: bool,
+    precisions: [u8; 3],
+    layout: PackedLayout,
+    channels: usize,
+    pixel_count: usize,
+    plane_width: usize,
+    target: &mut PackedWriteTarget<'_>,
+    workers: usize,
+    cancel: Option<&(dyn Fn() -> bool + Sync)>,
+) -> Result<()> {
+    if precisions == [8, 8, 8] {
+        return fuse_pack_f32_into_cancellable(
+            y,
+            cb,
+            cr,
+            aux,
+            apply_ict,
+            layout,
+            channels,
+            pixel_count,
+            plane_width,
+            target,
+            workers,
+            cancel,
+        );
+    }
+    let w = target.width;
+    let h = target.height;
+    for py in 0..h {
+        if (py & 63) == 0 && cancel.is_some_and(|f| f()) {
+            return Err(Jp2LamError::Cancelled);
+        }
+        let i0 = target.source_index(0, py, plane_width);
+        let off = target.pixel_offset(0, py);
+        pack_row_f32_scaled(
+            &y[i0..i0 + w],
+            &cb[i0..i0 + w],
+            &cr[i0..i0 + w],
+            aux.map(|p| &p[i0..i0 + w]),
+            apply_ict,
+            precisions,
+            layout,
+            channels,
+            &mut target.data[off..off + w * channels],
+        );
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn fuse_pack_f32_into_cancellable(
     y: &[f32],
@@ -2052,14 +2659,10 @@ fn fuse_pack_f32_into_cancellable(
     }
     let w = target.width;
     let h = target.height;
+    let x0 = target.origin_x;
+    let sx = target.source_x;
+    let sy = target.source_y;
     let stride = target.stride;
-    let tight = target.source_x == 0
-        && target.source_y == 0
-        && w * h == pixel_count
-        && target.origin_x == 0
-        && target.origin_y == 0
-        && stride == w * channels
-        && pixel_count >= FUSED_PACK_PARALLEL_SAMPLES;
     let row = PackRowParams {
         apply_ict,
         layout,
@@ -2067,55 +2670,30 @@ fn fuse_pack_f32_into_cancellable(
         kernel: PRIMITIVES.kernel,
     };
 
-    if tight {
-        let rows_per_job = h.div_ceil(workers.max(1) * 2).max(16);
-        for_each_chunk_budgeted(
-            &mut target.data[..h * stride],
-            rows_per_job * stride,
-            workers,
-            cancel,
-            || (),
-            |job, chunk, ()| {
-                let first_row = job * rows_per_job;
-                for (k, out_row) in chunk.chunks_exact_mut(stride).enumerate() {
-                    let i0 = (first_row + k) * w;
-                    pack_row_f32(
-                        &y[i0..i0 + w],
-                        &cb[i0..i0 + w],
-                        &cr[i0..i0 + w],
-                        aux.map(|p| &p[i0..i0 + w]),
-                        row,
-                        out_row,
-                    );
-                }
-            },
-        )?;
-    } else {
-        for py in 0..h {
-            if (py & 63) == 0 && cancel.is_some_and(|f| f()) {
-                return Err(Jp2LamError::Cancelled);
+    if w > 0 && h > 0 {
+        for_each_row_band_cancellable(target, workers, cancel, || (), |first_row, band, ()| {
+            for (k, out_row) in band.chunks_mut(stride).enumerate() {
+                let i0 = (sy + first_row + k) * plane_width + sx;
+                pack_row_f32(
+                    &y[i0..i0 + w],
+                    &cb[i0..i0 + w],
+                    &cr[i0..i0 + w],
+                    aux.map(|p| &p[i0..i0 + w]),
+                    row,
+                    &mut out_row[x0 * channels..(x0 + w) * channels],
+                );
             }
-            let i0 = target.source_index(0, py, plane_width);
-            let off = target.pixel_offset(0, py);
-            pack_row_f32(
-                &y[i0..i0 + w],
-                &cb[i0..i0 + w],
-                &cr[i0..i0 + w],
-                aux.map(|p| &p[i0..i0 + w]),
-                row,
-                &mut target.data[off..off + w * channels],
-            );
-        }
+        })?;
     }
     Ok(())
 }
 
 #[derive(Clone, Copy)]
-struct PackRowParams {
-    apply_ict: bool,
-    layout: PackedLayout,
-    channels: usize,
-    kernel: Kernel,
+pub(crate) struct PackRowParams {
+    pub(crate) apply_ict: bool,
+    pub(crate) layout: PackedLayout,
+    pub(crate) channels: usize,
+    pub(crate) kernel: Kernel,
 }
 
 /// Byte interleave of [`pack_row_f32`]'s `wide` path: stores eight finished
@@ -2186,7 +2764,7 @@ fn interleave_eight(
 /// sequence, evaluated eight pixels at a time with plain IEEE single
 /// multiplies and adds in the same order, so the bytes are identical to the
 /// scalar path. Only the final RGB(A) byte interleave is scalar.
-fn pack_row_f32(
+pub(crate) fn pack_row_f32(
     y: &[f32],
     cb: &[f32],
     cr: &[f32],
@@ -2204,8 +2782,12 @@ fn pack_row_f32(
         // AVX2 (`simd::x86`).
         x = unsafe { pack_avx2::pack_row_prefix(y, cb, cr, aux, params, out) };
     }
+    #[cfg(target_arch = "aarch64")]
+    if params.kernel == Kernel::Neon {
+        x = crate::simd::neon::pack_row_f32_prefix(y, cb, cr, aux, params, out);
+    }
     #[cfg(feature = "simd")]
-    if params.kernel != Kernel::Scalar {
+    if params.kernel == Kernel::Wide {
         use wide::f32x8;
         let lanes = |s: &[f32]| f32x8::new(s.try_into().expect("8 lanes"));
         let c_r = f32x8::splat(1.402f32);
@@ -2406,14 +2988,14 @@ mod pack_i32_avx2 {
 }
 
 #[derive(Clone, Copy)]
-struct PackRowI32Params {
-    apply_rct: bool,
-    layout: PackedLayout,
-    channels: usize,
-    kernel: Kernel,
+pub(crate) struct PackRowI32Params {
+    pub(crate) apply_rct: bool,
+    pub(crate) layout: PackedLayout,
+    pub(crate) channels: usize,
+    pub(crate) kernel: Kernel,
 }
 
-fn pack_row_i32(
+pub(crate) fn pack_row_i32(
     y: &[i32],
     db: &[i32],
     dr: &[i32],
@@ -2429,6 +3011,10 @@ fn pack_row_i32(
     if params.kernel == Kernel::Avx2 {
         // SAFETY: `Kernel::Avx2` is only selected after runtime AVX2 detection.
         x = unsafe { pack_i32_avx2::pack_row_prefix(y, db, dr, aux, params, out) };
+    }
+    #[cfg(target_arch = "aarch64")]
+    if params.kernel == Kernel::Neon {
+        x = crate::simd::neon::pack_row_i32_prefix(y, db, dr, aux, params, out);
     }
     while x < width {
         let (r, g, b) = if params.apply_rct {
@@ -2485,6 +3071,101 @@ fn fuse_pack_i32_into(
     )
 }
 
+pub(crate) fn pack_row_i32_scaled(
+    y: &[i32],
+    db: &[i32],
+    dr: &[i32],
+    aux: Option<&[u8]>,
+    apply_rct: bool,
+    precisions: [u8; 3],
+    layout: PackedLayout,
+    channels: usize,
+    out: &mut [u8],
+) {
+    let shift0 = 1i32 << (precisions[0] - 1);
+    let max0 = (1i32 << precisions[0]) - 1;
+    let shift1 = 1i32 << (precisions[1] - 1);
+    let max1 = (1i32 << precisions[1]) - 1;
+    let shift2 = 1i32 << (precisions[2] - 1);
+    let max2 = (1i32 << precisions[2]) - 1;
+    for x in 0..y.len() {
+        let (rc, gc, bc) = if apply_rct {
+            let g = y[x] - ((db[x] + dr[x]) >> 2);
+            (dr[x] + g, g, db[x] + g)
+        } else {
+            (y[x], db[x], dr[x])
+        };
+        let r = scale_unsigned_to_u8(rc.saturating_add(shift0).clamp(0, max0) as u32, max0 as u32);
+        let g = scale_unsigned_to_u8(gc.saturating_add(shift1).clamp(0, max1) as u32, max1 as u32);
+        let b = scale_unsigned_to_u8(bc.saturating_add(shift2).clamp(0, max2) as u32, max2 as u32);
+        let a = aux.map_or(255, |p| p[x]);
+        store_rgb_layout(
+            &mut out[x * channels..(x + 1) * channels],
+            layout,
+            channels,
+            r,
+            g,
+            b,
+            a,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fuse_pack_i32_precisions_cancellable(
+    y: &[i32],
+    db: &[i32],
+    dr: &[i32],
+    aux: Option<&[u8]>,
+    apply_rct: bool,
+    precisions: [u8; 3],
+    layout: PackedLayout,
+    channels: usize,
+    pixel_count: usize,
+    plane_width: usize,
+    target: &mut PackedWriteTarget<'_>,
+    workers: usize,
+    cancel: Option<&(dyn Fn() -> bool + Sync)>,
+) -> Result<()> {
+    if precisions == [8, 8, 8] {
+        return fuse_pack_i32_into_cancellable(
+            y,
+            db,
+            dr,
+            aux,
+            apply_rct,
+            layout,
+            channels,
+            pixel_count,
+            plane_width,
+            target,
+            workers,
+            cancel,
+        );
+    }
+    let w = target.width;
+    let h = target.height;
+    for py in 0..h {
+        if (py & 63) == 0 && cancel.is_some_and(|f| f()) {
+            return Err(Jp2LamError::Cancelled);
+        }
+        let i0 = target.source_index(0, py, plane_width);
+        let off = target.pixel_offset(0, py);
+        pack_row_i32_scaled(
+            &y[i0..i0 + w],
+            &db[i0..i0 + w],
+            &dr[i0..i0 + w],
+            aux.map(|p| &p[i0..i0 + w]),
+            apply_rct,
+            precisions,
+            layout,
+            channels,
+            &mut target.data[off..off + w * channels],
+        );
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn fuse_pack_i32_into_cancellable(
     y: &[i32],
@@ -2510,14 +3191,10 @@ fn fuse_pack_i32_into_cancellable(
     }
     let w = target.width;
     let h = target.height;
+    let x0 = target.origin_x;
+    let sx = target.source_x;
+    let sy = target.source_y;
     let stride = target.stride;
-    let tight = target.source_x == 0
-        && target.source_y == 0
-        && w * h == pixel_count
-        && target.origin_x == 0
-        && target.origin_y == 0
-        && stride == w * channels
-        && pixel_count >= FUSED_PACK_PARALLEL_SAMPLES;
     let row = PackRowI32Params {
         apply_rct,
         layout,
@@ -2525,45 +3202,20 @@ fn fuse_pack_i32_into_cancellable(
         kernel: PRIMITIVES.kernel,
     };
 
-    if tight {
-        let rows_per_job = h.div_ceil(workers.max(1) * 2).max(16);
-        for_each_chunk_budgeted(
-            &mut target.data[..h * stride],
-            rows_per_job * stride,
-            workers,
-            cancel,
-            || (),
-            |job, chunk, ()| {
-                let first_row = job * rows_per_job;
-                for (k, out_row) in chunk.chunks_exact_mut(stride).enumerate() {
-                    let i0 = (first_row + k) * w;
-                    pack_row_i32(
-                        &y[i0..i0 + w],
-                        &db[i0..i0 + w],
-                        &dr[i0..i0 + w],
-                        aux.map(|p| &p[i0..i0 + w]),
-                        row,
-                        out_row,
-                    );
-                }
-            },
-        )?;
-    } else {
-        for py in 0..h {
-            if (py & 63) == 0 && cancel.is_some_and(|f| f()) {
-                return Err(Jp2LamError::Cancelled);
+    if w > 0 && h > 0 {
+        for_each_row_band_cancellable(target, workers, cancel, || (), |first_row, band, ()| {
+            for (k, out_row) in band.chunks_mut(stride).enumerate() {
+                let i0 = (sy + first_row + k) * plane_width + sx;
+                pack_row_i32(
+                    &y[i0..i0 + w],
+                    &db[i0..i0 + w],
+                    &dr[i0..i0 + w],
+                    aux.map(|p| &p[i0..i0 + w]),
+                    row,
+                    &mut out_row[x0 * channels..(x0 + w) * channels],
+                );
             }
-            let i0 = target.source_index(0, py, plane_width);
-            let off = target.pixel_offset(0, py);
-            pack_row_i32(
-                &y[i0..i0 + w],
-                &db[i0..i0 + w],
-                &dr[i0..i0 + w],
-                aux.map(|p| &p[i0..i0 + w]),
-                row,
-                &mut target.data[off..off + w * channels],
-            );
-        }
+        })?;
     }
     Ok(())
 }
@@ -2573,16 +3225,475 @@ fn fuse_pack_i32_into_cancellable(
 /// Planes are finalized (level-shifted) at native component resolution; chroma
 /// is nearest-neighbour sampled at `(x/dx, y/dy)` while applying OpenJPEG's
 /// `sycc_to_rgb` integer formula.
+enum ChannelRowSource {
+    Prefix97 {
+        prefix: SynthesisPrefix,
+        precision: u8,
+        width: usize,
+        height: usize,
+    },
+    Prefix53 {
+        prefix: SynthesisPrefix53,
+        precision: u8,
+        width: usize,
+        height: usize,
+    },
+    FlatF32 {
+        data: Vec<f32>,
+        precision: u8,
+        width: usize,
+        height: usize,
+    },
+    FlatI32 {
+        data: Vec<i32>,
+        precision: u8,
+        width: usize,
+        height: usize,
+    },
+}
+
+impl ChannelRowSource {
+    fn from_tile(
+        header: &CodestreamHeader,
+        tile: DecodedTileCoefficients,
+        kernel: Kernel,
+        pool: &super::Jp2BufferPool,
+        stats: &mut StatsSink<'_>,
+    ) -> Result<Self> {
+        let comp = tile.component;
+        let precision = header.siz.components[comp].precision;
+        let levels = header.cod.decomposition_levels;
+        let common_even = levels >= 1 && use_common_even_dwt(header);
+        match header.transform_for(comp) {
+            WaveletTransform::Reversible53
+                if common_even && i32_lifting_is_safe(tile.max_abs, levels, false) =>
+            {
+                let dwt_start = stats.start();
+                let prefix = build_prefix_53(tile, levels, kernel, pool, stats)?;
+                record_dwt_time(stats, dwt_start);
+                let (width, height) = (prefix.width(), prefix.height());
+                Ok(Self::Prefix53 {
+                    prefix,
+                    precision,
+                    width,
+                    height,
+                })
+            }
+            WaveletTransform::Reversible53 => {
+                let (width, height) = (tile.width, tile.height);
+                let data = reconstruct_reversible_53_tile_centered(header, tile, pool, stats)?;
+                Ok(Self::FlatI32 {
+                    data,
+                    precision,
+                    width,
+                    height,
+                })
+            }
+            WaveletTransform::Irreversible97 if common_even => {
+                let dwt_start = stats.start();
+                let prefix = build_prefix_97(tile, levels, kernel, pool, stats)?;
+                record_dwt_time(stats, dwt_start);
+                let (width, height) = (prefix.width(), prefix.height());
+                Ok(Self::Prefix97 {
+                    prefix,
+                    precision,
+                    width,
+                    height,
+                })
+            }
+            WaveletTransform::Irreversible97 => {
+                let (width, height) = (tile.width, tile.height);
+                let data = reconstruct_irreversible_97_tile_centered(header, tile, pool, stats)?;
+                Ok(Self::FlatF32 {
+                    data,
+                    precision,
+                    width,
+                    height,
+                })
+            }
+        }
+    }
+
+    fn dims(&self) -> (usize, usize) {
+        match *self {
+            Self::Prefix97 { width, height, .. }
+            | Self::Prefix53 { width, height, .. }
+            | Self::FlatF32 { width, height, .. }
+            | Self::FlatI32 { width, height, .. } => (width, height),
+        }
+    }
+
+    fn recycle(self, pool: &super::Jp2BufferPool) {
+        match self {
+            Self::Prefix97 { prefix, .. } => prefix.recycle(pool),
+            Self::Prefix53 { prefix, .. } => prefix.recycle(pool),
+            Self::FlatF32 { data, .. } => pool.park_f32(data),
+            Self::FlatI32 { data, .. } => pool.park_i32(data),
+        }
+    }
+}
+
+enum ChannelRowPull<'a> {
+    Synth97 {
+        synth: crate::dwt::LevelSynthBorrowed<'a>,
+        precision: u8,
+    },
+    Synth53 {
+        synth: crate::dwt::LevelSynth53Borrowed<'a>,
+        precision: u8,
+    },
+    FlatF32 {
+        data: &'a [f32],
+        precision: u8,
+        width: usize,
+        row: usize,
+    },
+    FlatI32 {
+        data: &'a [i32],
+        precision: u8,
+        width: usize,
+        row: usize,
+    },
+}
+
+pub(crate) fn finalize_row_i32_into(src: &[i32], precision: u8, dst: &mut [i32]) {
+    let shift = 1i32 << (precision - 1);
+    let max_sample = (1i32 << precision) - 1;
+    for (d, &s) in dst.iter_mut().zip(src) {
+        *d = s.saturating_add(shift).clamp(0, max_sample);
+    }
+}
+
+pub(crate) fn finalize_row_f32_into(src: &[f32], precision: u8, dst: &mut [i32]) {
+    let shift = (1u32 << (precision - 1)) as f32;
+    let max_sample = ((1u32 << precision) - 1) as f32;
+    for (d, &s) in dst.iter_mut().zip(src) {
+        *d = (s + shift + 0.5).clamp(0.0, max_sample) as i32;
+    }
+}
+
+impl<'a> ChannelRowPull<'a> {
+    fn new(
+        source: &'a ChannelRowSource,
+        kernel: Kernel,
+        first_row: usize,
+        s97: &'a mut crate::dwt::LevelSynthScratch,
+        s53: &'a mut crate::dwt::LevelSynth53Scratch,
+    ) -> Self {
+        match source {
+            ChannelRowSource::Prefix97 {
+                prefix, precision, ..
+            } => Self::Synth97 {
+                synth: prefix.final_level_with_scratch(kernel, first_row, s97),
+                precision: *precision,
+            },
+            ChannelRowSource::Prefix53 {
+                prefix, precision, ..
+            } => Self::Synth53 {
+                synth: prefix.final_level_with_scratch(kernel, first_row, s53),
+                precision: *precision,
+            },
+            ChannelRowSource::FlatF32 {
+                data,
+                precision,
+                width,
+                ..
+            } => Self::FlatF32 {
+                data,
+                precision: *precision,
+                width: *width,
+                row: first_row,
+            },
+            ChannelRowSource::FlatI32 {
+                data,
+                precision,
+                width,
+                ..
+            } => Self::FlatI32 {
+                data,
+                precision: *precision,
+                width: *width,
+                row: first_row,
+            },
+        }
+    }
+
+    fn pull_next_row_into(&mut self, out: &mut [i32]) {
+        match self {
+            Self::Synth97 { synth, precision } => {
+                let row = synth.next_row();
+                finalize_row_f32_into(row, *precision, out);
+            }
+            Self::Synth53 { synth, precision } => {
+                let row = synth.next_row();
+                finalize_row_i32_into(row, *precision, out);
+            }
+            Self::FlatF32 {
+                data,
+                precision,
+                width,
+                row,
+            } => {
+                let off = (*row) * (*width);
+                *row += 1;
+                finalize_row_f32_into(&data[off..off + *width], *precision, out);
+            }
+            Self::FlatI32 {
+                data,
+                precision,
+                width,
+                row,
+            } => {
+                let off = (*row) * (*width);
+                *row += 1;
+                finalize_row_i32_into(&data[off..off + *width], *precision, out);
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn write_sycc_row(
+    y_row: &[i32],
+    cb_row: &[i32],
+    cr_row: &[i32],
+    source_x: usize,
+    dx1: usize,
+    cbw: usize,
+    offset: i32,
+    max_sample: i32,
+    channels: usize,
+    layout: PackedLayout,
+    out: &mut [u8],
+) {
+    let max_u = max_sample as u32;
+    let w = out.len() / channels;
+    let mut x = 0usize;
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    if PRIMITIVES.kernel == Kernel::Avx2 && max_sample == 255 {
+        // SAFETY: `Kernel::Avx2` is only selected after runtime AVX2 detection.
+        x = unsafe {
+            sycc_avx2::write_sycc_row_prefix(
+                y_row, cb_row, cr_row, source_x, dx1, cbw, offset, channels, layout, out,
+            )
+        };
+    }
+    while x < w {
+        let sx = source_x + x;
+        let cx = (sx / dx1).min(cbw.saturating_sub(1));
+        let yy = y_row[sx];
+        let cb = cb_row[cx] - offset;
+        let cr = cr_row[cx] - offset;
+        let r_i = (yy + (1.402 * cr as f32) as i32).clamp(0, max_sample) as u32;
+        let g_i = (yy - (0.344 * cb as f32 + 0.714 * cr as f32) as i32).clamp(0, max_sample) as u32;
+        let b_i = (yy + (1.772 * cb as f32) as i32).clamp(0, max_sample) as u32;
+        store_rgb_layout(
+            &mut out[x * channels..(x + 1) * channels],
+            layout,
+            channels,
+            scale_unsigned_to_u8(r_i, max_u),
+            scale_unsigned_to_u8(g_i, max_u),
+            scale_unsigned_to_u8(b_i, max_u),
+            255,
+        );
+        x += 1;
+    }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+mod sycc_avx2 {
+    use super::PackedLayout;
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn sycc_to_rgb_in_place_prefix(
+        y_plane: &mut [i32],
+        cb_plane: &mut [i32],
+        cr_plane: &mut [i32],
+        offset: i32,
+        max_sample: i32,
+    ) -> usize {
+        let n = y_plane.len().min(cb_plane.len()).min(cr_plane.len());
+        let count = n & !7;
+        if count == 0 {
+            return 0;
+        }
+        let v_off = _mm256_set1_epi32(offset);
+        let v_zero = _mm256_setzero_si256();
+        let v_max = _mm256_set1_epi32(max_sample);
+        let c1402 = _mm256_set1_ps(1.402f32);
+        let c0344 = _mm256_set1_ps(0.344f32);
+        let c0714 = _mm256_set1_ps(0.714f32);
+        let c1772 = _mm256_set1_ps(1.772f32);
+        let mut i = 0usize;
+        while i < count {
+            // SAFETY: `i + 8 <= count <= n` for all three planes.
+            unsafe {
+                let y = _mm256_loadu_si256(y_plane.as_ptr().add(i).cast::<__m256i>());
+                let cb = _mm256_sub_epi32(
+                    _mm256_loadu_si256(cb_plane.as_ptr().add(i).cast::<__m256i>()),
+                    v_off,
+                );
+                let cr = _mm256_sub_epi32(
+                    _mm256_loadu_si256(cr_plane.as_ptr().add(i).cast::<__m256i>()),
+                    v_off,
+                );
+                let cb_f = _mm256_cvtepi32_ps(cb);
+                let cr_f = _mm256_cvtepi32_ps(cr);
+                let r_raw = _mm256_add_epi32(y, _mm256_cvttps_epi32(_mm256_mul_ps(c1402, cr_f)));
+                let g_sum =
+                    _mm256_add_ps(_mm256_mul_ps(c0344, cb_f), _mm256_mul_ps(c0714, cr_f));
+                let g_raw = _mm256_sub_epi32(y, _mm256_cvttps_epi32(g_sum));
+                let b_raw = _mm256_add_epi32(y, _mm256_cvttps_epi32(_mm256_mul_ps(c1772, cb_f)));
+                let r = _mm256_min_epi32(_mm256_max_epi32(r_raw, v_zero), v_max);
+                let g = _mm256_min_epi32(_mm256_max_epi32(g_raw, v_zero), v_max);
+                let b = _mm256_min_epi32(_mm256_max_epi32(b_raw, v_zero), v_max);
+                _mm256_storeu_si256(y_plane.as_mut_ptr().add(i).cast::<__m256i>(), r);
+                _mm256_storeu_si256(cb_plane.as_mut_ptr().add(i).cast::<__m256i>(), g);
+                _mm256_storeu_si256(cr_plane.as_mut_ptr().add(i).cast::<__m256i>(), b);
+            }
+            i += 8;
+        }
+        count
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn write_sycc_row_prefix(
+        y_row: &[i32],
+        cb_row: &[i32],
+        cr_row: &[i32],
+        source_x: usize,
+        dx1: usize,
+        cbw: usize,
+        offset: i32,
+        channels: usize,
+        layout: PackedLayout,
+        out: &mut [u8],
+    ) -> usize {
+        if cbw == 0 || !matches!(dx1, 1 | 2) || (dx1 == 2 && !source_x.is_multiple_of(2)) {
+            return 0;
+        }
+        let bgra = match (layout, channels) {
+            (PackedLayout::Sequential, 3) => false,
+            (PackedLayout::Sequential | PackedLayout::Rgbx, 4) => false,
+            (PackedLayout::Bgra, 4) => true,
+            _ => return 0,
+        };
+        let w = out.len() / channels;
+        let max_y = y_row.len().saturating_sub(source_x);
+        let max_c = if dx1 == 1 {
+            cbw.min(cb_row.len()).min(cr_row.len()).saturating_sub(source_x)
+        } else {
+            cbw.min(cb_row.len()).min(cr_row.len()).saturating_sub(source_x / 2) * 2
+        };
+        let limit = w.min(max_y).min(max_c);
+        let count = if channels == 3 {
+            if limit >= 10 { ((limit - 10) / 8 + 1) * 8 } else { 0 }
+        } else {
+            limit & !7
+        };
+        if count == 0 {
+            return 0;
+        }
+        let v_off = _mm256_set1_epi32(offset);
+        let v_zero = _mm256_setzero_si256();
+        let v_255 = _mm256_set1_epi32(255);
+        let opaque = _mm256_set1_epi32(0xff << 24);
+        let c1402 = _mm256_set1_ps(1.402f32);
+        let c0344 = _mm256_set1_ps(0.344f32);
+        let c0714 = _mm256_set1_ps(0.714f32);
+        let c1772 = _mm256_set1_ps(1.772f32);
+        #[rustfmt::skip]
+        let rgb_shuffle = _mm256_setr_epi8(
+            0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, -1, -1, -1, -1,
+            0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, -1, -1, -1, -1,
+        );
+        let mut x = 0usize;
+        while x < count {
+            let sx = source_x + x;
+            // SAFETY: `count <= limit <= w, max_y, max_c` and `channels == 3` keeps 28B in bounds.
+            unsafe {
+                let y = _mm256_loadu_si256(y_row.as_ptr().add(sx).cast::<__m256i>());
+                let (cb_raw, cr_raw) = if dx1 == 1 {
+                    (
+                        _mm256_loadu_si256(cb_row.as_ptr().add(sx).cast::<__m256i>()),
+                        _mm256_loadu_si256(cr_row.as_ptr().add(sx).cast::<__m256i>()),
+                    )
+                } else {
+                    let cx = sx / 2;
+                    let cb4 = _mm_loadu_si128(cb_row.as_ptr().add(cx).cast::<__m128i>());
+                    let cr4 = _mm_loadu_si128(cr_row.as_ptr().add(cx).cast::<__m128i>());
+                    (
+                        _mm256_set_m128i(_mm_unpackhi_epi32(cb4, cb4), _mm_unpacklo_epi32(cb4, cb4)),
+                        _mm256_set_m128i(_mm_unpackhi_epi32(cr4, cr4), _mm_unpacklo_epi32(cr4, cr4)),
+                    )
+                };
+                let cb_f = _mm256_cvtepi32_ps(_mm256_sub_epi32(cb_raw, v_off));
+                let cr_f = _mm256_cvtepi32_ps(_mm256_sub_epi32(cr_raw, v_off));
+                let r = _mm256_min_epi32(
+                    _mm256_max_epi32(
+                        _mm256_add_epi32(y, _mm256_cvttps_epi32(_mm256_mul_ps(c1402, cr_f))),
+                        v_zero,
+                    ),
+                    v_255,
+                );
+                let g_sum =
+                    _mm256_add_ps(_mm256_mul_ps(c0344, cb_f), _mm256_mul_ps(c0714, cr_f));
+                let g = _mm256_min_epi32(
+                    _mm256_max_epi32(_mm256_sub_epi32(y, _mm256_cvttps_epi32(g_sum)), v_zero),
+                    v_255,
+                );
+                let b = _mm256_min_epi32(
+                    _mm256_max_epi32(
+                        _mm256_add_epi32(y, _mm256_cvttps_epi32(_mm256_mul_ps(c1772, cb_f))),
+                        v_zero,
+                    ),
+                    v_255,
+                );
+                let g8 = _mm256_slli_epi32(g, 8);
+                if channels == 3 {
+                    let px = _mm256_or_si256(_mm256_or_si256(r, g8), _mm256_slli_epi32(b, 16));
+                    let packed = _mm256_shuffle_epi8(px, rgb_shuffle);
+                    let dst = out.as_mut_ptr().add(3 * x);
+                    _mm_storeu_si128(dst.cast::<__m128i>(), _mm256_castsi256_si128(packed));
+                    _mm_storeu_si128(
+                        dst.add(12).cast::<__m128i>(),
+                        _mm256_extracti128_si256(packed, 1),
+                    );
+                } else {
+                    let (c0, c2) = if bgra { (b, r) } else { (r, b) };
+                    let px = _mm256_or_si256(
+                        _mm256_or_si256(c0, g8),
+                        _mm256_or_si256(_mm256_slli_epi32(c2, 16), opaque),
+                    );
+                    _mm256_storeu_si256(out.as_mut_ptr().add(4 * x).cast::<__m256i>(), px);
+                }
+            }
+            x += 8;
+        }
+        count
+    }
+}
+
+/// Streaming sYCC → packed sRGB without full-frame `Vec<i32>` planes or full-res
+/// chroma expansion; supports both 8-bit and >8-bit streams and 4:2:0/4:2:2/4:4:4.
+#[allow(clippy::too_many_arguments)]
 fn reconstruct_sycc_packed_into(
     header: &CodestreamHeader,
     channels: usize,
     layout: PackedLayout,
     mut tiles: Vec<DecodedTileCoefficients>,
     target: PackedWriteTarget<'_>,
+    _workers: usize,
     pool: &super::Jp2BufferPool,
+    cancel: Option<&(dyn Fn() -> bool + Sync)>,
+    scratches: &mut SynthScratches<'_>,
     stats: &mut StatsSink<'_>,
 ) -> Result<()> {
-    let _ = channels; // used via target.channels / store_rgb_layout
     if tiles.len() != 3 || header.siz.components.len() != 3 {
         return Err(invalid("sYCC packed output requires three components"));
     }
@@ -2595,13 +3706,9 @@ fn reconstruct_sycc_packed_into(
             return Err(invalid("decoded sYCC components are not contiguous"));
         }
     }
-    let full_w = header.siz.width as usize;
-    let full_h = header.siz.height as usize;
     let precision = header.siz.components[0].precision;
-    if precision != 8 || header.siz.components.iter().any(|c| c.precision != 8) {
-        return Err(invalid(
-            "packed sYCC path currently requires 8-bit components",
-        ));
+    if !(1..=31).contains(&precision) {
+        return Err(invalid("sYCC precision out of supported range"));
     }
     let dx1 = usize::from(header.siz.components[1].dx.max(1));
     let dy1 = usize::from(header.siz.components[1].dy.max(1));
@@ -2610,73 +3717,377 @@ fn reconstruct_sycc_packed_into(
     if dx1 != dx2 || dy1 != dy2 {
         return Err(invalid("sYCC chroma sample factors differ"));
     }
-
-    // Finalize each component at native resolution (no full-size chroma expand).
-    let mut native: Vec<(Vec<i32>, usize, usize)> = Vec::with_capacity(3);
-    for tile in tiles {
-        let c = tile.component;
-        let (cw, ch) = (tile.width, tile.height);
-        let precision = header.siz.components[c].precision;
-        let data = match header.transform_for(c) {
-            WaveletTransform::Reversible53 => {
-                let centered = reconstruct_reversible_53_tile_centered(header, tile, pool, stats)?;
-                finalize_i32_samples(centered, precision)
-            }
-            WaveletTransform::Irreversible97 => {
-                let centered =
-                    reconstruct_irreversible_97_tile_centered(header, tile, pool, stats)?;
-                finalize_f32_samples_with_pool(centered, precision, pool)
-            }
-        };
-        if data.len() != cw * ch {
-            return Err(invalid("sYCC native plane size mismatch"));
-        }
-        native.push((data, cw, ch));
-    }
-    let (y_plane, yw, yh) = &native[0];
-    let (cb_plane, cbw, cbh) = &native[1];
-    let (cr_plane, crw, _crh) = &native[2];
-    if *yw != full_w || *yh != full_h {
-        return Err(invalid("sYCC luma plane is not full resolution"));
+    let full_w = header.siz.width as usize;
+    let full_h = header.siz.height as usize;
+    let kernel = PRIMITIVES.kernel;
+    let [y_tile, cb_tile, cr_tile]: [DecodedTileCoefficients; 3] = tiles
+        .try_into()
+        .map_err(|_| invalid("sYCC reconstruction expects three colour tiles"))?;
+    let is_windowed = matches!(
+        y_tile.plane,
+        CoefficientPlane::WindowedReal(_) | CoefficientPlane::WindowedInteger(_)
+    );
+    let expected_w = if is_windowed { target.width } else { full_w };
+    let expected_h = if is_windowed { target.height } else { full_h };
+    let y_src = ChannelRowSource::from_tile(header, y_tile, kernel, pool, stats)?;
+    let cb_src = ChannelRowSource::from_tile(header, cb_tile, kernel, pool, stats)?;
+    let cr_src = ChannelRowSource::from_tile(header, cr_tile, kernel, pool, stats)?;
+    let (yw, yh) = y_src.dims();
+    let (cbw, cbh) = cb_src.dims();
+    let (crw, crh) = cr_src.dims();
+    if yw != expected_w
+        || yh != expected_h
+        || target.source_x.saturating_add(target.width) > yw
+        || target.source_y.saturating_add(target.height) > yh
+        || cbw == 0
+        || cbh == 0
+        || cbw != crw
+        || cbh != crh
+    {
+        y_src.recycle(pool);
+        cb_src.recycle(pool);
+        cr_src.recycle(pool);
+        return Err(invalid("sYCC native plane dimensions invalid"));
     }
 
     let start = stats.start();
-    let offset = 1i32 << (precision.saturating_sub(1));
-    let max_sample = (1i32 << precision) - 1;
-    for y in 0..target.height {
-        let source_y = target.source_y + y;
-        let cy = (source_y / dy1).min(cbh.saturating_sub(1));
-        for x in 0..target.width {
-            let source_x = target.source_x + x;
-            let cx = (source_x / dx1).min(cbw.saturating_sub(1));
-            let yy = y_plane[source_y * full_w + source_x];
-            let cb = cb_plane[cy * cbw + cx] - offset;
-            let cr = cr_plane[cy * crw + cx] - offset;
-            // OpenJPEG sycc_to_rgb bit-exact (truncation toward zero).
-            let r = (yy + (1.402 * cr as f32) as i32).clamp(0, max_sample) as u8;
-            let g =
-                (yy - (0.344 * cb as f32 + 0.714 * cr as f32) as i32).clamp(0, max_sample) as u8;
-            let b = (yy + (1.772 * cb as f32) as i32).clamp(0, max_sample) as u8;
-            let off = target.pixel_offset(x, y);
-            store_rgb_layout(
-                &mut target.data[off..off + channels],
-                layout,
+    if scratches.s97.len() < 3 {
+        scratches.s97.resize_with(3, crate::dwt::LevelSynthScratch::new);
+    }
+    if scratches.s53.len() < 3 {
+        scratches
+            .s53
+            .resize_with(3, crate::dwt::LevelSynth53Scratch::new);
+    }
+    let [s97_y, s97_cb, s97_cr] = &mut scratches.s97[..3] else {
+        unreachable!()
+    };
+    let [s53_y, s53_cb, s53_cr] = &mut scratches.s53[..3] else {
+        unreachable!()
+    };
+    let first_cy = (target.source_y / dy1).min(cbh.saturating_sub(1));
+    let mut y_buf = vec![0i32; yw];
+    let mut cb_buf = vec![0i32; cbw];
+    let mut cr_buf = vec![0i32; crw];
+    let res = {
+        let mut pull_y = ChannelRowPull::new(&y_src, kernel, target.source_y, s97_y, s53_y);
+        let mut pull_cb = ChannelRowPull::new(&cb_src, kernel, first_cy, s97_cb, s53_cb);
+        let mut pull_cr = ChannelRowPull::new(&cr_src, kernel, first_cy, s97_cr, s53_cr);
+        let mut loaded_cy: Option<usize> = None;
+        let offset = 1i32 << (precision.saturating_sub(1));
+        let max_sample = (1i32 << precision) - 1;
+        let w = target.width;
+        let mut status = Ok(());
+        for y in 0..target.height {
+            if (y & 63) == 0 && cancel.is_some_and(|f| f()) {
+                status = Err(Jp2LamError::Cancelled);
+                break;
+            }
+            let sy = target.source_y + y;
+            let cy = (sy / dy1).min(cbh.saturating_sub(1));
+            if loaded_cy != Some(cy) {
+                pull_cb.pull_next_row_into(&mut cb_buf);
+                pull_cr.pull_next_row_into(&mut cr_buf);
+                loaded_cy = Some(cy);
+            }
+            pull_y.pull_next_row_into(&mut y_buf);
+            let off = target.pixel_offset(0, y);
+            write_sycc_row(
+                &y_buf,
+                &cb_buf,
+                &cr_buf,
+                target.source_x,
+                dx1,
+                cbw,
+                offset,
+                max_sample,
                 channels,
-                r,
-                g,
-                b,
-                255,
+                layout,
+                &mut target.data[off..off + w * channels],
             );
         }
-    }
-    for (plane, _, _) in native {
-        pool.park_i32(plane);
-    }
+        status
+    };
+    y_src.recycle(pool);
+    cb_src.recycle(pool);
+    cr_src.recycle(pool);
+    res?;
     record_finalize_time(stats, start);
     stats.update(|stats| {
         stats.output_pixels = stats
             .output_pixels
             .saturating_add((target.width * target.height) as u64);
+    });
+    Ok(())
+}
+
+pub(crate) fn build_packed_palette_lut(
+    palette: &super::jp2_parse::Palette,
+    channels: usize,
+    layout: PackedLayout,
+) -> Result<(Vec<u8>, usize)> {
+    let cols = &palette.output_columns;
+    let valid = match layout {
+        PackedLayout::Rgbx | PackedLayout::Bgra => cols.len() >= 3 && channels == 4,
+        PackedLayout::Sequential => cols.len() >= channels,
+    };
+    if !valid || cols.is_empty() {
+        return Err(invalid(format!(
+            "palette has {} columns, incompatible with packed {layout:?} ({channels} channels)",
+            cols.len()
+        )));
+    }
+    let num_entries = cols[0].values.len();
+    if num_entries == 0 {
+        return Err(invalid("palette has empty output column"));
+    }
+    let col_byte = |col_idx: usize, entry: usize| -> u8 {
+        let col = &cols[col_idx];
+        let val = col.values.get(entry).copied().unwrap_or(0);
+        let sample = val.max(0) as u64;
+        let max_sample = (1u64 << col.precision.min(31)) - 1;
+        scale_unsigned_to_u8(sample.min(u64::from(u32::MAX)) as u32, max_sample as u32)
+    };
+    let mut lut = vec![0u8; num_entries * channels];
+    for entry in 0..num_entries {
+        let dst = &mut lut[entry * channels..(entry + 1) * channels];
+        match layout {
+            PackedLayout::Bgra => {
+                dst[0] = col_byte(2, entry);
+                dst[1] = col_byte(1, entry);
+                dst[2] = col_byte(0, entry);
+                dst[3] = if cols.len() > 3 { col_byte(3, entry) } else { 255 };
+            }
+            PackedLayout::Rgbx => {
+                dst[0] = col_byte(0, entry);
+                dst[1] = col_byte(1, entry);
+                dst[2] = col_byte(2, entry);
+                dst[3] = 255;
+            }
+            PackedLayout::Sequential => {
+                for c in 0..channels {
+                    dst[c] = col_byte(c, entry);
+                }
+            }
+        }
+    }
+    Ok((lut, num_entries))
+}
+
+pub(crate) fn map_palette_row_i32(
+    out: &mut [u8],
+    row: &[i32],
+    shift: i32,
+    max_sample: i32,
+    lut: &[u8],
+    max_idx: i32,
+    channels: usize,
+) {
+    for (dst, &sample) in out.chunks_exact_mut(channels).zip(row) {
+        let finalized = sample.saturating_add(shift).clamp(0, max_sample);
+        let idx = finalized.clamp(0, max_idx) as usize;
+        dst.copy_from_slice(&lut[idx * channels..(idx + 1) * channels]);
+    }
+}
+
+pub(crate) fn map_palette_row_f32(
+    out: &mut [u8],
+    row: &[f32],
+    shift: f32,
+    max_sample: f32,
+    lut: &[u8],
+    max_idx: i32,
+    channels: usize,
+) {
+    for (dst, &sample) in out.chunks_exact_mut(channels).zip(row) {
+        let finalized = (sample + shift + 0.5).clamp(0.0, max_sample) as i32;
+        let idx = finalized.clamp(0, max_idx) as usize;
+        dst.copy_from_slice(&lut[idx * channels..(idx + 1) * channels]);
+    }
+}
+
+/// Stream a `pclr`+`cmap` single-component index plane directly into `target`
+/// via a compact precomputed packed LUT without allocating intermediate planar
+/// buffers or expanding full-resolution RGBA planes.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn reconstruct_palette_packed_u8_into(
+    header: &CodestreamHeader,
+    tile: DecodedTileCoefficients,
+    palette: &super::jp2_parse::Palette,
+    channels: usize,
+    layout: PackedLayout,
+    mut target: PackedWriteTarget<'_>,
+    workers: usize,
+    pool: &super::Jp2BufferPool,
+    cancel: Option<&(dyn Fn() -> bool + Sync)>,
+    scratches: SynthScratches<'_>,
+    stats: &mut StatsSink<'_>,
+) -> Result<()> {
+    target.validate()?;
+    if tile.component != 0 {
+        return Err(invalid("palette packed decode requires component 0"));
+    }
+    let component = header
+        .siz
+        .components
+        .first()
+        .ok_or_else(|| invalid("missing index component header"))?;
+    let is_windowed = matches!(
+        tile.plane,
+        CoefficientPlane::WindowedInteger(_) | CoefficientPlane::WindowedReal(_)
+    );
+    let width = if is_windowed {
+        tile.width
+    } else {
+        header.siz.width as usize
+    };
+    let height = if is_windowed {
+        tile.height
+    } else {
+        header.siz.height as usize
+    };
+    if tile.width != width
+        || tile.height != height
+        || (is_windowed && (target.width != width || target.height != height))
+    {
+        return Err(invalid("palette index plane dimensions mismatch"));
+    }
+    let (lut, num_entries) = build_packed_palette_lut(palette, channels, layout)?;
+    let max_idx = (num_entries.saturating_sub(1)) as i32;
+    let levels = header.cod.decomposition_levels;
+    let common_even = levels >= 1 && use_common_even_dwt(header);
+    let kernel = PRIMITIVES.kernel;
+    let (w, sx, sy) = (target.width, target.source_x, target.source_y);
+    let (x0, stride) = (target.origin_x, target.stride);
+
+    let start = stats.start();
+    match header.transform_for(0) {
+        WaveletTransform::Reversible53
+            if common_even && i32_lifting_is_safe(tile.max_abs, levels, false) =>
+        {
+            let dwt_start = stats.start();
+            let prefix = build_prefix_53_with_workers(tile, levels, kernel, workers, pool, stats)?;
+            record_dwt_time(stats, dwt_start);
+            let shift = 1i32 << (component.precision - 1);
+            let max_sample = (1i32 << component.precision) - 1;
+            let res = for_each_row_band_cancellable_cached(
+                &mut target,
+                workers,
+                1,
+                cancel,
+                scratches.s53,
+                LevelSynth53Scratch::new,
+                |first_row, band, scratch| {
+                    let mut synth =
+                        prefix.final_level_with_scratch(kernel, sy + first_row, &mut scratch[0]);
+                    for out in band.chunks_mut(stride) {
+                        let row = synth.next_row();
+                        map_palette_row_i32(
+                            &mut out[x0 * channels..(x0 + w) * channels],
+                            &row[sx..sx + w],
+                            shift,
+                            max_sample,
+                            &lut,
+                            max_idx,
+                            channels,
+                        );
+                    }
+                },
+            );
+            prefix.recycle(pool);
+            res?;
+        }
+        WaveletTransform::Reversible53 => {
+            let centered = reconstruct_reversible_53_tile_centered(header, tile, pool, stats)?;
+            let shift = 1i32 << (component.precision - 1);
+            let max_sample = (1i32 << component.precision) - 1;
+            let res = for_each_row_band_cancellable(
+                &mut target,
+                workers,
+                cancel,
+                || (),
+                |first_row, band, ()| {
+                    for (row, out) in band.chunks_mut(stride).enumerate() {
+                        let src = (sy + first_row + row) * width + sx;
+                        map_palette_row_i32(
+                            &mut out[x0 * channels..(x0 + w) * channels],
+                            &centered[src..src + w],
+                            shift,
+                            max_sample,
+                            &lut,
+                            max_idx,
+                            channels,
+                        );
+                    }
+                },
+            );
+            pool.park_i32(centered);
+            res?;
+        }
+        WaveletTransform::Irreversible97 if common_even => {
+            let dwt_start = stats.start();
+            let prefix = build_prefix_97_with_workers(tile, levels, kernel, workers, pool, stats)?;
+            record_dwt_time(stats, dwt_start);
+            let shift = (1u32 << (component.precision - 1)) as f32;
+            let max_sample = ((1u32 << component.precision) - 1) as f32;
+            let res = for_each_row_band_cancellable_cached(
+                &mut target,
+                workers,
+                1,
+                cancel,
+                scratches.s97,
+                LevelSynthScratch::new,
+                |first_row, band, scratch| {
+                    let mut synth =
+                        prefix.final_level_with_scratch(kernel, sy + first_row, &mut scratch[0]);
+                    for out in band.chunks_mut(stride) {
+                        let row = synth.next_row();
+                        map_palette_row_f32(
+                            &mut out[x0 * channels..(x0 + w) * channels],
+                            &row[sx..sx + w],
+                            shift,
+                            max_sample,
+                            &lut,
+                            max_idx,
+                            channels,
+                        );
+                    }
+                },
+            );
+            prefix.recycle(pool);
+            res?;
+        }
+        WaveletTransform::Irreversible97 => {
+            let centered = reconstruct_irreversible_97_tile_centered(header, tile, pool, stats)?;
+            let shift = (1u32 << (component.precision - 1)) as f32;
+            let max_sample = ((1u32 << component.precision) - 1) as f32;
+            let res = for_each_row_band_cancellable(
+                &mut target,
+                workers,
+                cancel,
+                || (),
+                |first_row, band, ()| {
+                    for (row, out) in band.chunks_mut(stride).enumerate() {
+                        let src = (sy + first_row + row) * width + sx;
+                        map_palette_row_f32(
+                            &mut out[x0 * channels..(x0 + w) * channels],
+                            &centered[src..src + w],
+                            shift,
+                            max_sample,
+                            &lut,
+                            max_idx,
+                            channels,
+                        );
+                    }
+                },
+            );
+            pool.park_f32(centered);
+            res?;
+        }
+    }
+    record_finalize_time(stats, start);
+    stats.update(|stats| {
+        stats.output_pixels = stats.output_pixels.saturating_add((w * target.height) as u64);
     });
     Ok(())
 }
@@ -2768,7 +4179,7 @@ fn reconstruct_colour_u8(
 }
 
 /// Reconstruct one auxiliary (non-MCT) component to u8 under its own transform.
-fn reconstruct_aux_component_u8(
+pub(crate) fn reconstruct_aux_component_u8(
     header: &CodestreamHeader,
     tile: DecodedTileCoefficients,
     pool: &super::Jp2BufferPool,
@@ -2788,7 +4199,7 @@ fn reconstruct_aux_component_u8(
     })
 }
 
-fn scale_unsigned_to_u8(sample: u32, max_sample: u32) -> u8 {
+pub(crate) fn scale_unsigned_to_u8(sample: u32, max_sample: u32) -> u8 {
     if max_sample == 255 {
         sample.min(255) as u8
     } else {
@@ -2820,6 +4231,12 @@ fn reconstruct_srgb_image(
         }
     }
 
+    let width = tiles
+        .first()
+        .map_or(header.siz.width, |tile| tile.width as u32);
+    let height = tiles
+        .first()
+        .map_or(header.siz.height, |tile| tile.height as u32);
     let alpha_tile = if ncomp == 4 { tiles.pop() } else { None };
     let mut planes = reconstruct_color_planes_finalized(header, tiles, pool, stats)?;
     if let Some(alpha) = alpha_tile {
@@ -2828,8 +4245,6 @@ fn reconstruct_srgb_image(
         )?);
     }
 
-    let width = header.siz.width;
-    let height = header.siz.height;
     stats.update(|stats| {
         stats.output_pixels = stats
             .output_pixels
@@ -2894,6 +4309,24 @@ fn reconstruct_reversible_53_tile_centered(
                     )
                 }
             }
+            CoefficientPlane::WindowedInteger(win) => {
+                if stats.is_enabled() {
+                    let mut timing = crate::dwt::InverseDwtTiming::default();
+                    let out = crate::dwt::inverse_53_2d_even_windowed_with_pool(
+                        win,
+                        levels,
+                        kernel,
+                        Some(&mut timing),
+                        pool,
+                    );
+                    record_dwt_breakdown(stats, timing);
+                    out
+                } else {
+                    crate::dwt::inverse_53_2d_even_windowed_with_pool(
+                        win, levels, kernel, None, pool,
+                    )
+                }
+            }
             CoefficientPlane::Integer(data) => {
                 if stats.is_enabled() {
                     let mut timing = crate::dwt::InverseDwtTiming::default();
@@ -2914,7 +4347,9 @@ fn reconstruct_reversible_53_tile_centered(
                     )
                 }
             }
-            CoefficientPlane::Real(_) | CoefficientPlane::SplitReal(_) => {
+            CoefficientPlane::Real(_)
+            | CoefficientPlane::SplitReal(_)
+            | CoefficientPlane::WindowedReal(_) => {
                 return Err(invalid(
                     "reversible reconstruction requested for an irreversible coefficient plane",
                 ));
@@ -2967,6 +4402,24 @@ fn reconstruct_irreversible_97_tile_centered(
                     )
                 }
             }
+            CoefficientPlane::WindowedReal(win) => {
+                if stats.is_enabled() {
+                    let mut timing = crate::dwt::InverseDwtTiming::default();
+                    let out = crate::dwt::inverse_97_2d_even_windowed_with_pool(
+                        win,
+                        levels,
+                        kernel,
+                        Some(&mut timing),
+                        pool,
+                    );
+                    record_dwt_breakdown(stats, timing);
+                    out
+                } else {
+                    crate::dwt::inverse_97_2d_even_windowed_with_pool(
+                        win, levels, kernel, None, pool,
+                    )
+                }
+            }
             CoefficientPlane::Real(data) => {
                 if stats.is_enabled() {
                     let mut timing = crate::dwt::InverseDwtTiming::default();
@@ -2987,7 +4440,9 @@ fn reconstruct_irreversible_97_tile_centered(
                     )
                 }
             }
-            CoefficientPlane::Integer(_) | CoefficientPlane::SplitInteger(_) => {
+            CoefficientPlane::Integer(_)
+            | CoefficientPlane::SplitInteger(_)
+            | CoefficientPlane::WindowedInteger(_) => {
                 return Err(invalid(
                     "irreversible reconstruction requested for a reversible coefficient plane",
                 ));
@@ -3101,9 +4556,9 @@ fn inverse_rct_centered(planes: &mut [Vec<i32>]) -> Result<()> {
 }
 
 /// Whether the three colour planes can take the fused finest-level path:
-/// lattice-aligned origin, at least one level, and every plane exactly the
-/// packed source geometry (one tile, no subsampling), so a row of each plane
-/// maps to one row of the target.
+/// lattice-aligned origin, at least one level, and every plane matches either
+/// the full-tile or windowed-ROI geometry, so a row of each plane maps to one
+/// row of the target.
 fn fused_final_level_applies(
     header: &CodestreamHeader,
     colour_tiles: &[DecodedTileCoefficients],
@@ -3115,16 +4570,23 @@ fn fused_final_level_applies(
         && use_common_even_dwt(header)
         && colour_tiles.len() == 3
         && colour_tiles.iter().all(|tile| {
-            tile.width == plane_width
+            let valid_dims = match tile.plane {
+                CoefficientPlane::WindowedReal(_) => {
+                    target.source_x == 0
+                        && target.source_y == 0
+                        && tile.width == target.width
+                        && tile.height == target.height
+                }
+                CoefficientPlane::Real(_) | CoefficientPlane::SplitReal(_) => {
+                    tile.width == plane_width && tile.width * tile.height == pixel_count
+                }
+                _ => false,
+            };
+            valid_dims
                 && tile.width > 0
                 && tile.height > 0
-                && tile.width * tile.height == pixel_count
                 && target.source_x + target.width <= tile.width
                 && target.source_y + target.height <= tile.height
-                && matches!(
-                    tile.plane,
-                    CoefficientPlane::Real(_) | CoefficientPlane::SplitReal(_)
-                )
         })
 }
 
@@ -3141,19 +4603,54 @@ fn fused_final_level_53_applies(
         && use_common_even_dwt(header)
         && colour_tiles.len() == 3
         && colour_tiles.iter().all(|tile| {
-            tile.width == plane_width
+            let valid_dims = match tile.plane {
+                CoefficientPlane::WindowedInteger(_) => {
+                    target.source_x == 0
+                        && target.source_y == 0
+                        && tile.width == target.width
+                        && tile.height == target.height
+                }
+                CoefficientPlane::Integer(_) | CoefficientPlane::SplitInteger(_) => {
+                    tile.width == plane_width && tile.width * tile.height == pixel_count
+                }
+                _ => false,
+            };
+            valid_dims
                 && tile.width > 0
                 && tile.height > 0
-                && tile.width * tile.height == pixel_count
                 && target.source_x + target.width <= tile.width
                 && target.source_y + target.height <= tile.height
                 && header.quant_for(tile.component).style == QuantizationStyle::NoQuantization
-                && matches!(
-                    tile.plane,
-                    CoefficientPlane::Integer(_) | CoefficientPlane::SplitInteger(_)
-                )
                 && i32_lifting_is_safe(tile.max_abs, levels, apply_rct)
         })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pack_row_f32_dispatch(
+    y_row: &[f32],
+    cb_row: &[f32],
+    cr_row: &[f32],
+    a_row: Option<&[u8]>,
+    all_u8: bool,
+    params: PackRowParams,
+    precisions: [u8; 3],
+    out_row: &mut [u8],
+) {
+    if all_u8 {
+        pack_row_f32(y_row, cb_row, cr_row, a_row, params, out_row);
+    } else {
+        pack_row_f32_scaled(
+            y_row,
+            cb_row,
+            cr_row,
+            a_row,
+            params.apply_ict,
+            precisions,
+            params.layout,
+            params.channels,
+            out_row,
+        );
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3162,18 +4659,27 @@ fn reconstruct_irreversible_97_fused_pack(
     colour_tiles: Vec<DecodedTileCoefficients>,
     aux: Option<&[u8]>,
     apply_ict: bool,
+    precisions: [u8; 3],
     layout: PackedLayout,
     channels: usize,
     target: &mut PackedWriteTarget<'_>,
     workers: usize,
     pool: &super::Jp2BufferPool,
     cancel: Option<&(dyn Fn() -> bool + Sync)>,
+    cached: &mut Vec<LevelSynthScratch>,
     stats: &mut StatsSink<'_>,
 ) -> Result<()> {
     let levels = header.cod.decomposition_levels;
     let kernel = PRIMITIVES.kernel;
+    let is_windowed = colour_tiles
+        .first()
+        .is_some_and(|t| matches!(t.plane, CoefficientPlane::WindowedReal(_)));
+    let aux_stride = if is_windowed {
+        target.width
+    } else {
+        header.siz.width as usize
+    };
     let dwt_start = stats.start();
-    let plane_width = header.siz.width as usize;
     let prefixes: Vec<SynthesisPrefix> = if stats.is_enabled() {
         build_prefixes_97_timed(colour_tiles, levels, kernel, pool, cancel, stats)?
     } else {
@@ -3209,9 +4715,11 @@ fn reconstruct_irreversible_97_fused_pack(
     let start = stats.start();
     let w = target.width;
     let h = target.height;
+    let x0 = target.origin_x;
     let stride = target.stride;
     let sx = target.source_x;
     let sy = target.source_y;
+    let all_u8 = precisions == [8, 8, 8];
     let params = PackRowParams {
         apply_ict,
         layout,
@@ -3219,74 +4727,44 @@ fn reconstruct_irreversible_97_fused_pack(
         kernel: PRIMITIVES.kernel,
     };
     let aux_row = |py_: usize| {
-        aux.map(|p| &p[(sy + py_) * plane_width + sx..(sy + py_) * plane_width + sx + w])
+        aux.map(|p| &p[(sy + py_) * aux_stride + sx..(sy + py_) * aux_stride + sx + w])
     };
-    let tight = target.origin_x == 0
-        && target.origin_y == 0
-        && stride == w * channels
-        && pixel_count >= FUSED_PACK_PARALLEL_SAMPLES
-        && workers > 1;
-    let pack_res = if tight {
-        let rows_per_band = h.div_ceil(workers.max(1) * 2).max(16);
-        for_each_chunk_budgeted(
-            &mut target.data[..h * stride],
-            rows_per_band * stride,
+    let pack_res = if w == 0 || h == 0 {
+        Ok(())
+    } else {
+        for_each_row_band_cancellable_cached(
+            target,
             workers,
+            3,
             cancel,
-            || {
-                (
-                    LevelSynthScratch::new(),
-                    LevelSynthScratch::new(),
-                    LevelSynthScratch::new(),
-                )
-            },
-            |band, chunk, (sy_s, scb_s, scr_s)| {
-                let first = sy + band * rows_per_band;
+            cached,
+            LevelSynthScratch::new,
+            |first_row, band, scratches| {
+                let [sy_s, scb_s, scr_s] = scratches else {
+                    unreachable!()
+                };
+                let first = sy + first_row;
                 let mut sy_ = py.final_level_with_scratch(kernel, first, sy_s);
                 let mut scb = pcb.final_level_with_scratch(kernel, first, scb_s);
                 let mut scr = pcr.final_level_with_scratch(kernel, first, scr_s);
-                for (k, out_row) in chunk.chunks_exact_mut(stride).enumerate() {
+                for (k, out_row) in band.chunks_mut(stride).enumerate() {
                     let y_row = sy_.next_row();
                     let cb_row = scb.next_row();
                     let cr_row = scr.next_row();
-                    pack_row_f32(
+                    let a_row = aux_row(first_row + k);
+                    pack_row_f32_dispatch(
                         &y_row[sx..sx + w],
                         &cb_row[sx..sx + w],
                         &cr_row[sx..sx + w],
-                        aux_row(band * rows_per_band + k),
+                        a_row,
+                        all_u8,
                         params,
-                        out_row,
+                        precisions,
+                        &mut out_row[x0 * channels..(x0 + w) * channels],
                     );
                 }
             },
         )
-    } else {
-        let mut sy_s = LevelSynthScratch::new();
-        let mut scb_s = LevelSynthScratch::new();
-        let mut scr_s = LevelSynthScratch::new();
-        let mut sy_ = py.final_level_with_scratch(kernel, sy, &mut sy_s);
-        let mut scb = pcb.final_level_with_scratch(kernel, sy, &mut scb_s);
-        let mut scr = pcr.final_level_with_scratch(kernel, sy, &mut scr_s);
-        let mut loop_res = Ok(());
-        for py_ in 0..h {
-            if (py_ & 63) == 0 && cancel.is_some_and(|f| f()) {
-                loop_res = Err(Jp2LamError::Cancelled);
-                break;
-            }
-            let off = target.pixel_offset(0, py_);
-            let y_row = sy_.next_row();
-            let cb_row = scb.next_row();
-            let cr_row = scr.next_row();
-            pack_row_f32(
-                &y_row[sx..sx + w],
-                &cb_row[sx..sx + w],
-                &cr_row[sx..sx + w],
-                aux_row(py_),
-                params,
-                &mut target.data[off..off + w * channels],
-            );
-        }
-        loop_res
     };
     py.recycle(pool);
     pcb.recycle(pool);
@@ -3305,23 +4783,60 @@ fn reconstruct_irreversible_97_fused_pack(
 /// finest level of all three components streams row-by-row through inverse RCT
 /// and AVX2 byte packing directly into `target`.
 #[allow(clippy::too_many_arguments)]
+fn pack_row_i32_dispatch(
+    y_row: &[i32],
+    db_row: &[i32],
+    dr_row: &[i32],
+    a_row: Option<&[u8]>,
+    all_u8: bool,
+    params: PackRowI32Params,
+    precisions: [u8; 3],
+    out_row: &mut [u8],
+) {
+    if all_u8 {
+        pack_row_i32(y_row, db_row, dr_row, a_row, params, out_row);
+    } else {
+        pack_row_i32_scaled(
+            y_row,
+            db_row,
+            dr_row,
+            a_row,
+            params.apply_rct,
+            precisions,
+            params.layout,
+            params.channels,
+            out_row,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn reconstruct_reversible_53_fused_pack(
     header: &CodestreamHeader,
     colour_tiles: Vec<DecodedTileCoefficients>,
     aux: Option<&[u8]>,
     apply_rct: bool,
+    precisions: [u8; 3],
     layout: PackedLayout,
     channels: usize,
     target: &mut PackedWriteTarget<'_>,
     workers: usize,
     pool: &super::Jp2BufferPool,
     cancel: Option<&(dyn Fn() -> bool + Sync)>,
+    cached: &mut Vec<LevelSynth53Scratch>,
     stats: &mut StatsSink<'_>,
 ) -> Result<()> {
     let levels = header.cod.decomposition_levels;
     let kernel = PRIMITIVES.kernel;
+    let is_windowed = colour_tiles
+        .first()
+        .is_some_and(|t| matches!(t.plane, CoefficientPlane::WindowedInteger(_)));
+    let aux_stride = if is_windowed {
+        target.width
+    } else {
+        header.siz.width as usize
+    };
     let dwt_start = stats.start();
-    let plane_width = header.siz.width as usize;
     let prefixes: Vec<SynthesisPrefix53> = if stats.is_enabled() {
         build_prefixes_53_timed(colour_tiles, levels, kernel, pool, cancel, stats)?
     } else {
@@ -3357,9 +4872,11 @@ fn reconstruct_reversible_53_fused_pack(
     let start = stats.start();
     let w = target.width;
     let h = target.height;
+    let x0 = target.origin_x;
     let stride = target.stride;
     let sx = target.source_x;
     let sy = target.source_y;
+    let all_u8 = precisions == [8, 8, 8];
     let params = PackRowI32Params {
         apply_rct,
         layout,
@@ -3367,74 +4884,44 @@ fn reconstruct_reversible_53_fused_pack(
         kernel: PRIMITIVES.kernel,
     };
     let aux_row = |py_: usize| {
-        aux.map(|p| &p[(sy + py_) * plane_width + sx..(sy + py_) * plane_width + sx + w])
+        aux.map(|p| &p[(sy + py_) * aux_stride + sx..(sy + py_) * aux_stride + sx + w])
     };
-    let tight = target.origin_x == 0
-        && target.origin_y == 0
-        && stride == w * channels
-        && pixel_count >= FUSED_PACK_PARALLEL_SAMPLES
-        && workers > 1;
-    let pack_res = if tight {
-        let rows_per_band = h.div_ceil(workers.max(1) * 2).max(16);
-        for_each_chunk_budgeted(
-            &mut target.data[..h * stride],
-            rows_per_band * stride,
+    let pack_res = if w == 0 || h == 0 {
+        Ok(())
+    } else {
+        for_each_row_band_cancellable_cached(
+            target,
             workers,
+            3,
             cancel,
-            || {
-                (
-                    LevelSynth53Scratch::new(),
-                    LevelSynth53Scratch::new(),
-                    LevelSynth53Scratch::new(),
-                )
-            },
-            |band, chunk, (sy_s, sdb_s, sdr_s)| {
-                let first = sy + band * rows_per_band;
+            cached,
+            LevelSynth53Scratch::new,
+            |first_row, band, scratches| {
+                let [sy_s, sdb_s, sdr_s] = scratches else {
+                    unreachable!()
+                };
+                let first = sy + first_row;
                 let mut sy_ = py.final_level_with_scratch(kernel, first, sy_s);
                 let mut sdb = pdb.final_level_with_scratch(kernel, first, sdb_s);
                 let mut sdr = pdr.final_level_with_scratch(kernel, first, sdr_s);
-                for (k, out_row) in chunk.chunks_exact_mut(stride).enumerate() {
+                for (k, out_row) in band.chunks_mut(stride).enumerate() {
                     let y_row = sy_.next_row();
                     let db_row = sdb.next_row();
                     let dr_row = sdr.next_row();
-                    pack_row_i32(
+                    let a_row = aux_row(first_row + k);
+                    pack_row_i32_dispatch(
                         &y_row[sx..sx + w],
                         &db_row[sx..sx + w],
                         &dr_row[sx..sx + w],
-                        aux_row(band * rows_per_band + k),
+                        a_row,
+                        all_u8,
                         params,
-                        out_row,
+                        precisions,
+                        &mut out_row[x0 * channels..(x0 + w) * channels],
                     );
                 }
             },
         )
-    } else {
-        let mut sy_s = LevelSynth53Scratch::new();
-        let mut sdb_s = LevelSynth53Scratch::new();
-        let mut sdr_s = LevelSynth53Scratch::new();
-        let mut sy_ = py.final_level_with_scratch(kernel, sy, &mut sy_s);
-        let mut sdb = pdb.final_level_with_scratch(kernel, sy, &mut sdb_s);
-        let mut sdr = pdr.final_level_with_scratch(kernel, sy, &mut sdr_s);
-        let mut loop_res = Ok(());
-        for py_ in 0..h {
-            if (py_ & 63) == 0 && cancel.is_some_and(|f| f()) {
-                loop_res = Err(Jp2LamError::Cancelled);
-                break;
-            }
-            let off = target.pixel_offset(0, py_);
-            let y_row = sy_.next_row();
-            let db_row = sdb.next_row();
-            let dr_row = sdr.next_row();
-            pack_row_i32(
-                &y_row[sx..sx + w],
-                &db_row[sx..sx + w],
-                &dr_row[sx..sx + w],
-                aux_row(py_),
-                params,
-                &mut target.data[off..off + w * channels],
-            );
-        }
-        loop_res
     };
     py.recycle(pool);
     pdb.recycle(pool);
@@ -4223,5 +5710,112 @@ mod tests {
             finalize_f32_samples(vec![-129.0, -128.5, -127.5, 0.49, 0.5, 127.6, 200.0], 8),
             vec![0, 0, 1, 128, 129, 255, 255]
         );
+    }
+
+    #[test]
+    fn avx2_gray_and_sycc_parity() {
+        for len in (0..=67).chain(300..=305) {
+            let f_row: Vec<f32> = (0..len)
+                .map(|i| match i % 11 {
+                    0 => f32::NAN,
+                    1 => -200.0,
+                    2 => 200.0,
+                    _ => ((i * 19 % 256) as f32) - 128.25,
+                })
+                .collect();
+            let mut got_f = vec![0x55u8; len];
+            finalize_gray_row_f32(&mut got_f, &f_row, 128.0, 255);
+            let exp_f: Vec<u8> = f_row
+                .iter()
+                .map(|&s| (s + 128.0 + 0.5).clamp(0.0, 255.0) as u8)
+                .collect();
+            assert_eq!(got_f, exp_f, "finalize_gray_row_f32 len={len}");
+
+            let i_row: Vec<i32> = (0..len)
+                .map(|i| match i % 13 {
+                    0 => i32::MIN,
+                    1 => i32::MAX,
+                    2 => -129,
+                    3 => 128,
+                    _ => ((i * 23 % 320) as i32) - 160,
+                })
+                .collect();
+            let mut got_i = vec![0x55u8; len];
+            finalize_gray_row_i32(&mut got_i, &i_row, 128, 255);
+            let exp_i: Vec<u8> = i_row
+                .iter()
+                .map(|&s| s.saturating_add(128).clamp(0, 255) as u8)
+                .collect();
+            assert_eq!(got_i, exp_i, "finalize_gray_row_i32 len={len}");
+
+            let y_in: Vec<i32> = (0..len).map(|i| (i * 17 % 280) as i32 - 10).collect();
+            let cb_in: Vec<i32> = (0..len).map(|i| (i * 31 % 280) as i32 - 10).collect();
+            let cr_in: Vec<i32> = (0..len).map(|i| (i * 43 % 280) as i32 - 10).collect();
+            let mut got_planes = vec![y_in.clone(), cb_in.clone(), cr_in.clone()];
+            sycc_to_rgb_in_place(&mut got_planes, 8);
+            for k in 0..len {
+                let y = y_in[k];
+                let cb = cb_in[k] - 128;
+                let cr = cr_in[k] - 128;
+                assert_eq!(got_planes[0][k], (y + (1.402 * cr as f32) as i32).clamp(0, 255));
+                assert_eq!(
+                    got_planes[1][k],
+                    (y - (0.344 * cb as f32 + 0.714 * cr as f32) as i32).clamp(0, 255)
+                );
+                assert_eq!(got_planes[2][k], (y + (1.772 * cb as f32) as i32).clamp(0, 255));
+            }
+
+            if len > 0 {
+                assert_write_sycc_row_len(len, &y_in, &cb_in, &cr_in);
+            }
+        }
+    }
+
+    fn assert_write_sycc_row_len(len: usize, y_in: &[i32], cb_in: &[i32], cr_in: &[i32]) {
+        for &dx1 in &[1usize, 2usize] {
+            for &(layout, channels) in &[
+                (PackedLayout::Sequential, 3usize),
+                (PackedLayout::Sequential, 4),
+                (PackedLayout::Rgbx, 4),
+                (PackedLayout::Bgra, 4),
+            ] {
+                let cbw = len.div_ceil(dx1);
+                let mut got = vec![0u8; len * channels];
+                write_sycc_row(
+                    y_in,
+                    &cb_in[..cbw],
+                    &cr_in[..cbw],
+                    0,
+                    dx1,
+                    cbw,
+                    128,
+                    255,
+                    channels,
+                    layout,
+                    &mut got,
+                );
+                let mut exp = vec![0u8; len * channels];
+                for x in 0..len {
+                    let cx = (x / dx1).min(cbw - 1);
+                    let y = y_in[x];
+                    let cb = cb_in[cx] - 128;
+                    let cr = cr_in[cx] - 128;
+                    let r = (y + (1.402 * cr as f32) as i32).clamp(0, 255) as u8;
+                    let g = (y - (0.344 * cb as f32 + 0.714 * cr as f32) as i32)
+                        .clamp(0, 255) as u8;
+                    let b = (y + (1.772 * cb as f32) as i32).clamp(0, 255) as u8;
+                    store_rgb_layout(
+                        &mut exp[x * channels..(x + 1) * channels],
+                        layout,
+                        channels,
+                        r,
+                        g,
+                        b,
+                        255,
+                    );
+                }
+                assert_eq!(got, exp, "write_sycc_row len={len} dx1={dx1} {layout:?}");
+            }
+        }
     }
 }

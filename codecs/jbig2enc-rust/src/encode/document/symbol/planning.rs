@@ -9,18 +9,22 @@ use super::super::{
     Jbig2Encoder, PageData, SYM_UNIFY_STRONG_ANCHOR_MIN_PAGE_SPAN,
     SYM_UNIFY_STRONG_ANCHOR_MIN_USAGE,
 };
-use super::dictionary::{encode_symbol_dictionary_segments, plan_symbol_dictionary_layout};
+use super::dictionary::{
+    EncodedDictionarySegments, encode_subset_dictionary_with_imports,
+    encode_subset_staged_dictionary_with_imports, encode_symbol_dictionary_segments,
+    encode_symbol_dictionary_segments_staged, plan_symbol_dictionary_layout,
+};
 use super::residual::MAX_RESIDUAL_REGIONS;
-use super::text_region::encode_text_region_mapped;
+use super::text_region::{encode_text_region_mapped, log2up};
 use super::text_region_refine::encode_text_region_with_refinement;
 use super::types::{
-    BuiltPage, CounterfactualProbeStats, DetailedCompareProbeStats, EncodedSymbolDictionary,
-    PlannedDocument, PlannedPage, PlannedPageLayout, RefinementPlan, ResidualReasonCode,
-    ResidualReasonStats, ResidualShapeKind, ResidualSymbolTrace, SymUnifyAnchorCandidate,
-    SymUnifyAnchorDecision, SymbolDictLayout, SymbolInstance, anchor_map_dictionary_bytes,
-    bitmap_proxy_bytes, classify_residual_shape, encoder_diagnostics_enabled,
-    indexed_symbol_dictionary_bytes, record_counterfactual_probe, record_detailed_compare_probe,
-    record_labeled_counterfactual_probe, relaxed_compare_probe_max_err, update_best_reject,
+    BuiltPage, CounterfactualProbeStats, DetailedCompareProbeStats, PlannedDocument, PlannedPage,
+    PlannedPageLayout, RefinementPlan, ResidualReasonCode, ResidualReasonStats, ResidualShapeKind,
+    ResidualSymbolTrace, SymUnifyAnchorCandidate, SymUnifyAnchorDecision, SymbolDictLayout,
+    SymbolInstance, anchor_map_dictionary_bytes, bitmap_proxy_bytes, classify_residual_shape,
+    encoder_diagnostics_enabled, indexed_symbol_dictionary_bytes, record_counterfactual_probe,
+    record_detailed_compare_probe, record_labeled_counterfactual_probe,
+    relaxed_compare_probe_max_err, update_best_reject,
 };
 use crate::debug;
 use crate::jbig2classify::{
@@ -28,7 +32,7 @@ use crate::jbig2classify::{
 };
 use crate::jbig2comparator::Comparator;
 use crate::jbig2structs::{
-    FileHeader, LossySymbolMode, PageInfo, PdfDictionaryPolicy, Segment, SegmentType,
+    FileHeader, Jbig2Config, LossySymbolMode, PageInfo, PdfDictionaryPolicy, Segment, SegmentType,
 };
 use crate::jbig2sym::BitImage;
 use anyhow::Result;
@@ -49,8 +53,6 @@ struct ResidualPlacementStats {
     anchor_score_rescue_count: usize,
     local_anchor_attach_sample: Vec<(usize, usize, usize)>,
     anchor_attach_sample: Vec<(usize, usize, usize)>,
-    local_rescue_count: usize,
-    local_rescue_sample: Vec<(usize, usize, usize, usize)>,
     residual_symbol_traces: FxHashMap<usize, ResidualSymbolTrace>,
     counterfactual_local_dim_relax2: CounterfactualProbeStats,
     counterfactual_global_overlap_skip: CounterfactualProbeStats,
@@ -59,7 +61,6 @@ struct ResidualPlacementStats {
 /// What placing one page's one-off symbols needs to know about that page.
 struct PageResidualContext<'p> {
     page_num: usize,
-    page: &'p PageData,
     local_use_counts: HashMap<usize, usize>,
     local_anchor_candidates: Vec<usize>,
     anchor_map: Option<&'p FxHashMap<FamilyBucketKey, Vec<usize>>>,
@@ -201,20 +202,6 @@ fn sorted_probe_outcomes(
             .then_with(|| lhs.0.cmp(rhs.0))
     });
     sorted
-}
-
-/// Records, for each symbol of `subset`, its position in the exported
-/// dictionary; symbols the dictionary does not export keep `u32::MAX`.
-fn fill_dictionary_positions(
-    positions: &mut [u32],
-    subset: &[usize],
-    encoded_dict: &EncodedSymbolDictionary,
-) {
-    for (refs_idx, &dict_pos) in encoded_dict.input_to_exported_pos.iter().enumerate() {
-        if dict_pos != u32::MAX {
-            positions[subset[refs_idx]] = dict_pos;
-        }
-    }
 }
 
 /// Logs any dictionary position past the end of the exported dictionary.
@@ -437,7 +424,8 @@ impl<'a> Jbig2Encoder<'a> {
     pub(crate) fn plan_document(&mut self, include_header: bool) -> Result<PlannedDocument> {
         #[cfg(feature = "symboldict")]
         if self.config.optimize_exact_symbols || self.config.optimize_lossy_symbols {
-            return self.plan_optimized_exact_document(include_header);
+            let plan = self.plan_optimized_exact_document(include_header)?;
+            return Ok(self.finish_dense_residual_numbering(plan));
         }
         debug!("Symbol stats before encoding: {}", self.get_symbol_stats());
         let diagnostics_enabled = encoder_diagnostics_enabled();
@@ -461,7 +449,7 @@ impl<'a> Jbig2Encoder<'a> {
         let global_symbol_indices = self.multi_page_global_candidates(legacy_pdf);
         let global_set: HashSet<usize> = global_symbol_indices.iter().copied().collect();
         if diagnostics_enabled {
-            self.record_global_selection_diagnostics(&global_symbol_indices, &global_set);
+            self.record_global_selection_diagnostics(&global_symbol_indices);
         }
 
         let mut page_local_symbols: Vec<Vec<usize>> = if legacy_pdf {
@@ -564,31 +552,23 @@ impl<'a> Jbig2Encoder<'a> {
         )?;
 
         let mut current_segment_number = self.next_segment_number;
-        let (global_segments, encoded_global_dict, global_refinement_map) = self
-            .encode_planned_global_dictionary(
+        let (global_segments, global_plan, global_refinement_map) = self
+            .encode_planned_global_plan(
                 &global_symbol_indices,
                 diagnostics_enabled,
                 &mut current_segment_number,
             )?;
 
-        let mut global_sym_to_dict_pos = vec![u32::MAX; self.global_symbols.len()];
-        fill_dictionary_positions(
-            &mut global_sym_to_dict_pos,
-            &global_symbol_indices,
-            &encoded_global_dict,
-        );
-        let num_global_dict_symbols = encoded_global_dict.exported_symbol_count;
-
         // Debug: check for out-of-range mappings
         if self.state.pdf_mode {
             warn_out_of_range_dictionary_positions(
-                &global_sym_to_dict_pos,
-                num_global_dict_symbols,
+                &global_plan.combined_sym_to_pos,
+                global_plan.combined_exported_count,
             );
         }
 
         let mut planned_local_export_count = 0usize;
-        self.metrics.symbol_stats.global_symbol_count = num_global_dict_symbols as usize;
+        self.metrics.symbol_stats.global_symbol_count = global_plan.combined_exported_count as usize;
 
         let page_segment_start = current_segment_number;
         let mut page_layouts = Vec::with_capacity(self.pages.len());
@@ -605,43 +585,54 @@ impl<'a> Jbig2Encoder<'a> {
             current_segment_number += 1;
             let local_dict_layout =
                 self.page_local_dictionary_layout(page, &page_local_symbols[page_num])?;
-            let mut local_dict_segment_numbers = Vec::new();
+            let use_generic_region = page_uses_generic_region[page_num];
+            let iaex_subset = if use_generic_region {
+                None
+            } else {
+                plan_page_iaex_subset(
+                    page,
+                    &page_residual_symbols[page_num],
+                    &page_residual_anchor_remaps[page_num],
+                    local_dict_layout.as_ref(),
+                    &global_plan,
+                    &self.config,
+                    self.pages.len(),
+                )
+            };
+            let local_seg_count = planned_local_dict_segment_count(
+                local_dict_layout.as_ref(),
+                iaex_subset.is_some(),
+                &self.config,
+            );
+            let mut local_dict_segment_numbers = Vec::with_capacity(local_seg_count);
+            for _ in 0..local_seg_count {
+                local_dict_segment_numbers.push(current_segment_number);
+                current_segment_number += 1;
+            }
             if let Some(local_dict_layout) = &local_dict_layout {
                 if diagnostics_enabled {
-                    self.state.decision_debug_lines.push(format!(
-                        "page {} local dict layout: families={} singletons={} refined_members={} exported_members={}",
-                        page_num + 1,
-                        local_dict_layout.diagnostics.family_count,
-                        local_dict_layout.diagnostics.singleton_family_count,
-                        local_dict_layout.diagnostics.refined_member_count,
-                        local_dict_layout.diagnostics.exported_member_count
-                    ));
-                    self.state.decision_debug_lines.extend(
-                        local_dict_layout
-                            .diagnostics
-                            .sample_lines
-                            .iter()
-                            .take(16)
-                            .cloned(),
+                    record_local_dict_diagnostics(
+                        &mut self.state.decision_debug_lines,
+                        page_num,
+                        local_dict_layout,
                     );
                 }
-                for _ in 0..local_dict_layout.segment_count() {
-                    local_dict_segment_numbers.push(current_segment_number);
-                    current_segment_number += 1;
-                }
-                planned_local_export_count += local_dict_layout.export_input_indices.len();
+                planned_local_export_count += local_dict_layout.diagnostics.exported_member_count;
             }
             let region_segment_number = current_segment_number;
             current_segment_number += 1;
             let has_residual_region = !page_residual_symbols[page_num].is_empty()
-                && !page_uses_generic_region[page_num]
+                && !use_generic_region
                 && page.symbol_instances.iter().any(|inst| {
                     global_set.contains(&inst.symbol_index)
+                        || page_residual_anchor_remaps[page_num].contains_key(&inst.symbol_index)
                         || page_local_symbols[page_num].contains(&inst.symbol_index)
                 });
             let residual_region_segment_number = if has_residual_region {
                 let number = current_segment_number;
-                current_segment_number += if self.config.pack_residuals {
+                current_segment_number += if self.config.pack_residuals
+                    || (self.config.symbol_mode && self.config.uses_v064_symbol_optimizations())
+                {
                     MAX_RESIDUAL_REGIONS as u32
                 } else {
                     1
@@ -652,7 +643,6 @@ impl<'a> Jbig2Encoder<'a> {
             };
             let end_of_page_segment_number = current_segment_number;
             current_segment_number += 1;
-            let use_generic_region = page_uses_generic_region[page_num];
             if diagnostics_enabled {
                 self.state.decision_debug_lines.push(format!(
                     "page {} plan: full_generic={} residual_region={} local_symbols={} residual_symbols={} anchor_remaps={} instances={}",
@@ -695,10 +685,9 @@ impl<'a> Jbig2Encoder<'a> {
 
         self.metrics.symbol_mode.planning += planning_start.elapsed();
 
-        let built_pages = self.build_planned_pages(
+        let built_pages = self.build_planned_pages_with_plan(
             &page_layouts,
-            &global_sym_to_dict_pos,
-            num_global_dict_symbols,
+            &global_plan,
             &global_refinement_map,
         );
 
@@ -724,7 +713,7 @@ impl<'a> Jbig2Encoder<'a> {
         });
         current_segment_number += 1;
 
-        Ok(PlannedDocument {
+        let plan = PlannedDocument {
             file_header: if include_header {
                 Some(FileHeader {
                     // Sequential organisation matches the on-disk layout this
@@ -742,15 +731,29 @@ impl<'a> Jbig2Encoder<'a> {
             next_segment_number: current_segment_number,
             global_bitmap_bytes: super::super::resources::dictionary_storage(
                 &self.global_symbols,
-                &global_sym_to_dict_pos,
+                &global_plan.combined_sym_to_pos,
             )
             .0,
             global_dictionary_pixels: super::super::resources::dictionary_storage(
                 &self.global_symbols,
-                &global_sym_to_dict_pos,
+                &global_plan.combined_sym_to_pos,
             )
             .1,
-        })
+        };
+        Ok(self.finish_dense_residual_numbering(plan))
+    }
+
+    fn finish_dense_residual_numbering(&self, mut plan: PlannedDocument) -> PlannedDocument {
+        if self.config.symbol_mode
+            && (self.config.pack_residuals || self.config.uses_v064_symbol_optimizations())
+        {
+            renumber_planned_document_densely(
+                &mut plan,
+                self.next_segment_number,
+                self.state.pdf_mode,
+            );
+        }
+        plan
     }
 
     /// The symbols the global dictionary carries: every symbol under the
@@ -771,49 +774,15 @@ impl<'a> Jbig2Encoder<'a> {
             .collect()
     }
 
-    /// Logs the selected global symbols and the multi-page candidates left
-    /// out of the global dictionary.
-    fn record_global_selection_diagnostics(
-        &mut self,
-        global_symbol_indices: &[usize],
-        global_set: &HashSet<usize>,
-    ) {
-        // Every multi-page candidate is currently selected, so the
-        // non-global remainder is empty; the lines keep their shape for when
-        // the selection becomes selective.
-        let multi_page_candidates = global_symbol_indices;
+    /// Logs the selected global symbols.
+    fn record_global_selection_diagnostics(&mut self, global_symbol_indices: &[usize]) {
         let estimated_global_dict_bytes =
             indexed_symbol_dictionary_bytes(&self.global_symbols, global_symbol_indices);
-        let low_value_global_candidates: Vec<(usize, usize, usize, i64)> = multi_page_candidates
-            .iter()
-            .copied()
-            .filter(|symbol_index| !global_set.contains(symbol_index))
-            .map(|symbol_index| {
-                (
-                    symbol_index,
-                    self.symbol_usage[symbol_index],
-                    self.symbol_page_count[symbol_index],
-                    self.estimate_global_symbol_gain(symbol_index),
-                )
-            })
-            .take(16)
-            .collect();
-        let multi_page_non_global = multi_page_candidates
-            .len()
-            .saturating_sub(global_symbol_indices.len());
         self.state.decision_debug_lines.push(format!(
-            "planning globals: selected={} multi_page_non_global={} estimated_dict_bytes={} low_value_candidates={}",
+            "planning globals: selected={} estimated_dict_bytes={}",
             global_symbol_indices.len(),
-            multi_page_non_global,
-            estimated_global_dict_bytes,
-            low_value_global_candidates.len()
+            estimated_global_dict_bytes
         ));
-        for (symbol_index, usage, page_span, gain) in low_value_global_candidates {
-            self.state.decision_debug_lines.push(format!(
-                "planning global candidate: symbol={} usage={} page_span={} estimated_global_gain={}",
-                symbol_index, usage, page_span, gain
-            ));
-        }
     }
 
     /// Groups the anchor-ready global symbols by family bucket, for symbol
@@ -858,14 +827,10 @@ impl<'a> Jbig2Encoder<'a> {
         let local_anchor_candidates: Vec<usize> = local_symbols
             .iter()
             .copied()
-            .filter(|&symbol_index| {
-                local_use_counts.get(&symbol_index).copied().unwrap_or(0) > 1
-                    || self.should_keep_text_local_symbol(page, symbol_index)
-            })
+            .filter(|&symbol_index| local_use_counts.get(&symbol_index).copied().unwrap_or(0) > 1)
             .collect();
         PageResidualContext {
             page_num,
-            page,
             local_use_counts,
             local_anchor_candidates,
             anchor_map,
@@ -913,18 +878,6 @@ impl<'a> Jbig2Encoder<'a> {
             .copied()
             .unwrap_or(0);
         if local_use_count > 1 {
-            return LocalSymbolPlacement::Keep;
-        }
-        if self.should_keep_text_local_symbol(context.page, symbol_index) {
-            placement.local_rescue_count += 1;
-            if placement.local_rescue_sample.len() < 16 {
-                placement.local_rescue_sample.push((
-                    page_num + 1,
-                    symbol_index,
-                    self.global_symbols[symbol_index].width,
-                    self.global_symbols[symbol_index].height,
-                ));
-            }
             return LocalSymbolPlacement::Keep;
         }
 
@@ -1201,20 +1154,13 @@ impl<'a> Jbig2Encoder<'a> {
         }
         let lines = &mut self.state.decision_debug_lines;
         lines.push(format!(
-            "sym_unify planning symbol rescues: local_kept={} local_anchor_remaps={} global_anchor_remaps={} local_score_rescues={} global_score_rescues={} anchor_ready_bytes={}",
-            placement.local_rescue_count,
+            "sym_unify planning symbol rescues: local_anchor_remaps={} global_anchor_remaps={} local_score_rescues={} global_score_rescues={} anchor_ready_bytes={}",
             placement.local_anchor_attach_count,
             placement.anchor_attach_count,
             placement.local_score_rescue_count,
             placement.anchor_score_rescue_count,
             sym_unify_global_anchor_bytes,
         ));
-        if !placement.local_rescue_sample.is_empty() {
-            lines.push(format!(
-                "sym_unify planning local rescue sample: {:?}",
-                placement.local_rescue_sample
-            ));
-        }
         if !placement.local_anchor_attach_sample.is_empty() {
             lines.push(format!(
                 "sym_unify planning local-anchor sample: {:?}",
@@ -1937,38 +1883,423 @@ impl<'a> Jbig2Encoder<'a> {
             CrossPageMatch::None
         }
     }
+}
 
-    /// Plans and encodes the global symbol dictionary, assigning its segment
-    /// number, and returns its segments, its encoding and the refinement
-    /// plans of its family members.
-    fn encode_planned_global_dictionary(
+#[derive(Clone)]
+pub(crate) struct GlobalDictBucket {
+    pub(crate) sym_to_pos: Vec<u32>,
+    pub(crate) exported_count: u32,
+    pub(crate) text_ref_segment: u32,
+}
+
+#[derive(Clone)]
+pub(crate) struct GlobalDictPlan {
+    pub(crate) hot: Option<GlobalDictBucket>,
+    pub(crate) cold: Option<GlobalDictBucket>,
+    pub(crate) combined_sym_to_pos: Vec<u32>,
+    pub(crate) combined_exported_count: u32,
+}
+
+impl GlobalDictPlan {
+    pub(crate) fn from_single(
+        text_ref_segment: Option<u32>,
+        sym_to_pos: &[u32],
+        exported_count: u32,
+    ) -> Self {
+        let hot = text_ref_segment.map(|seg| GlobalDictBucket {
+            sym_to_pos: sym_to_pos.to_vec(),
+            exported_count,
+            text_ref_segment: seg,
+        });
+        Self {
+            hot,
+            cold: None,
+            combined_sym_to_pos: sym_to_pos.to_vec(),
+            combined_exported_count: exported_count,
+        }
+    }
+}
+
+pub(crate) struct PageIaexSubsetPlan {
+    pub(crate) referred_global_segments: Vec<u32>,
+    pub(crate) imported_exports: Vec<bool>,
+    pub(crate) exported_global_positions: Vec<(usize, u32)>,
+}
+
+fn count_iaex_runs(flags: &[bool]) -> usize {
+    let mut runs = 0usize;
+    let mut current = false;
+    let mut idx = 0usize;
+    while idx < flags.len() {
+        while idx < flags.len() && flags[idx] == current {
+            idx += 1;
+        }
+        runs += 1;
+        current = !current;
+    }
+    runs
+}
+
+pub(crate) fn planned_local_dict_segment_count(
+    local_dict_layout: Option<&SymbolDictLayout>,
+    iaex_subset: bool,
+    config: &Jbig2Config,
+) -> usize {
+    match local_dict_layout {
+        Some(layout) => {
+            if config.uses_v064_symbol_optimizations()
+                && layout.refinements.iter().any(Option::is_some)
+            {
+                2
+            } else {
+                layout.segment_count()
+            }
+        }
+        None if iaex_subset => 1,
+        None => 0,
+    }
+}
+
+fn collect_page_text_global_usage(
+    page: &PageData,
+    residual_symbols: &[usize],
+    residual_anchor_remaps: &FxHashMap<usize, usize>,
+    global_plan: &GlobalDictPlan,
+) -> (Vec<usize>, bool, bool, usize) {
+    let residual_set: HashSet<usize> = residual_symbols.iter().copied().collect();
+    let mut used_set = FxHashSet::default();
+    let mut uses_hot = false;
+    let mut uses_cold = false;
+    let mut text_instances = 0usize;
+
+    for inst in &page.symbol_instances {
+        let sym_idx = if let Some(&anchor) = residual_anchor_remaps.get(&inst.symbol_index) {
+            anchor
+        } else if residual_set.contains(&inst.symbol_index) {
+            continue;
+        } else {
+            inst.symbol_index
+        };
+        text_instances += 1;
+        let in_hot = global_plan
+            .hot
+            .as_ref()
+            .is_some_and(|b| b.sym_to_pos.get(sym_idx).copied().unwrap_or(u32::MAX) != u32::MAX);
+        let in_cold = global_plan
+            .cold
+            .as_ref()
+            .is_some_and(|b| b.sym_to_pos.get(sym_idx).copied().unwrap_or(u32::MAX) != u32::MAX);
+        if in_hot {
+            uses_hot = true;
+            used_set.insert(sym_idx);
+        } else if in_cold {
+            uses_cold = true;
+            used_set.insert(sym_idx);
+        }
+    }
+    let used_globals: Vec<usize> = used_set.into_iter().collect();
+    (used_globals, uses_hot, uses_cold, text_instances)
+}
+
+pub(crate) fn plan_page_iaex_subset(
+    page: &PageData,
+    residual_symbols: &[usize],
+    residual_anchor_remaps: &FxHashMap<usize, usize>,
+    local_dict_layout: Option<&SymbolDictLayout>,
+    global_plan: &GlobalDictPlan,
+    config: &Jbig2Config,
+    page_count: usize,
+) -> Option<PageIaexSubsetPlan> {
+    if !config.uses_v064_symbol_optimizations()
+        || page_count <= 1
+        || config.pdf_dictionary_policy != PdfDictionaryPolicy::SharedGlobalWithLocal
+        || global_plan.combined_exported_count == 0
+    {
+        return None;
+    }
+
+    let (used_globals, uses_hot, uses_cold, text_instances) =
+        collect_page_text_global_usage(page, residual_symbols, residual_anchor_remaps, global_plan);
+    if used_globals.is_empty() || text_instances == 0 {
+        return None;
+    }
+
+    let local_exported = local_dict_layout.map_or(0, |l| l.diagnostics.exported_member_count) as u32;
+    let hot_count = if uses_hot {
+        global_plan.hot.as_ref().map_or(0, |b| b.exported_count)
+    } else {
+        0
+    };
+    let cold_count = if uses_cold {
+        global_plan.cold.as_ref().map_or(0, |b| b.exported_count)
+    } else {
+        0
+    };
+    let direct_syms = hot_count + local_exported + cold_count;
+    let subset_syms = used_globals.len() as u32 + local_exported;
+
+    let direct_bits = log2up(direct_syms.max(1));
+    let subset_bits = log2up(subset_syms.max(1));
+    if subset_bits >= direct_bits {
+        return None;
+    }
+
+    let (referred_global_segments, imported_exports, exported_global_positions) =
+        build_iaex_import_bitmap(&used_globals, uses_hot, uses_cold, global_plan);
+    let num_runs = count_iaex_runs(&imported_exports);
+    let overhead_bytes = (if local_dict_layout.is_none() { 26 } else { 0 }) + num_runs * 2 + 4;
+    let saved_bytes = ((direct_bits - subset_bits) as usize * text_instances) / 8;
+    if saved_bytes <= overhead_bytes + 4 {
+        return None;
+    }
+
+    Some(PageIaexSubsetPlan {
+        referred_global_segments,
+        imported_exports,
+        exported_global_positions,
+    })
+}
+
+fn build_iaex_import_bitmap(
+    used_globals: &[usize],
+    uses_hot: bool,
+    uses_cold: bool,
+    global_plan: &GlobalDictPlan,
+) -> (Vec<u32>, Vec<bool>, Vec<(usize, u32)>) {
+    let mut referred_global_segments = Vec::with_capacity(2);
+    let mut total_imported = 0usize;
+    let mut hot_offset = 0usize;
+    if uses_hot && let Some(hot) = &global_plan.hot {
+        referred_global_segments.push(hot.text_ref_segment);
+        total_imported += hot.exported_count as usize;
+        hot_offset = hot.exported_count as usize;
+    }
+    if uses_cold && let Some(cold) = &global_plan.cold {
+        referred_global_segments.push(cold.text_ref_segment);
+        total_imported += cold.exported_count as usize;
+    }
+
+    let mut imported_exports = vec![false; total_imported];
+    let mut active_slots: Vec<(usize, usize)> = Vec::with_capacity(used_globals.len());
+    for &sym_idx in used_globals {
+        if uses_hot
+            && let Some(hot) = &global_plan.hot
+            && let Some(&pos) = hot.sym_to_pos.get(sym_idx)
+            && pos != u32::MAX
+        {
+            imported_exports[pos as usize] = true;
+            active_slots.push((pos as usize, sym_idx));
+            continue;
+        }
+        if uses_cold
+            && let Some(cold) = &global_plan.cold
+            && let Some(&pos) = cold.sym_to_pos.get(sym_idx)
+            && pos != u32::MAX
+        {
+            let slot = hot_offset + pos as usize;
+            imported_exports[slot] = true;
+            active_slots.push((slot, sym_idx));
+        }
+    }
+    active_slots.sort_unstable_by_key(|&(slot, _)| slot);
+    let exported_global_positions: Vec<(usize, u32)> = active_slots
+        .into_iter()
+        .enumerate()
+        .map(|(exported_id, (_, sym_idx))| (sym_idx, exported_id as u32))
+        .collect();
+    (
+        referred_global_segments,
+        imported_exports,
+        exported_global_positions,
+    )
+}
+
+#[inline]
+fn segment_region_pixels(segment: &Segment) -> u64 {
+    let Some(w_bytes) = segment.payload.get(0..4).and_then(|s| s.try_into().ok()) else {
+        return 0;
+    };
+    let Some(h_bytes) = segment.payload.get(4..8).and_then(|s| s.try_into().ok()) else {
+        return 0;
+    };
+    let width = u32::from_be_bytes(w_bytes) as u64;
+    let height = u32::from_be_bytes(h_bytes) as u64;
+    width.saturating_mul(height)
+}
+
+fn record_local_dict_diagnostics(
+    lines: &mut Vec<String>,
+    page_num: usize,
+    layout: &SymbolDictLayout,
+) {
+    lines.push(format!(
+        "page {} local dict layout: families={} singletons={} refined_members={} exported_members={}",
+        page_num + 1,
+        layout.diagnostics.family_count,
+        layout.diagnostics.singleton_family_count,
+        layout.diagnostics.refined_member_count,
+        layout.diagnostics.exported_member_count
+    ));
+    lines.extend(layout.diagnostics.sample_lines.iter().take(16).cloned());
+}
+
+impl<'a> Jbig2Encoder<'a> {
+
+    /// Splits global symbols into `[hot (32..=64), cold]` when `> 64` symbols exist on
+    /// non-legacy configs (S4), preserving strict T.88 `(H, W)` monotonicity per dictionary.
+    fn split_global_hot_cold(&self, global_symbol_indices: &[usize]) -> (Vec<usize>, Vec<usize>) {
+        if !self.config.uses_v064_symbol_optimizations() || global_symbol_indices.len() <= 64 {
+            return (global_symbol_indices.to_vec(), Vec::new());
+        }
+        let k_hot = if global_symbol_indices.len() <= 128 {
+            32
+        } else {
+            64
+        };
+        let mut ranked = global_symbol_indices.to_vec();
+        ranked.sort_by_key(|&idx| {
+            (
+                std::cmp::Reverse(self.symbol_usage[idx]),
+                std::cmp::Reverse(self.symbol_page_count[idx]),
+                idx,
+            )
+        });
+        let hot = ranked[..k_hot].to_vec();
+        let cold = ranked[k_hot..].to_vec();
+        (hot, cold)
+    }
+
+    fn encode_global_bucket(
+        &self,
+        indices: &[usize],
+        dict_layout: &SymbolDictLayout,
+        current_segment_number: &mut u32,
+        global_segments: &mut Vec<Segment>,
+    ) -> Result<GlobalDictBucket> {
+        let refs: Vec<&BitImage> = indices.iter().map(|&i| &self.global_symbols[i]).collect();
+        let payloads_and_map = if self.config.uses_v064_symbol_optimizations() {
+            encode_symbol_dictionary_segments_staged(&refs, &self.config, dict_layout)?
+        } else {
+            let encoded = encode_symbol_dictionary_segments(&refs, &self.config, dict_layout)?;
+            EncodedDictionarySegments {
+                payloads: vec![encoded.payload],
+                input_to_exported_pos: encoded.input_to_exported_pos,
+                exported_symbol_count: encoded.exported_symbol_count,
+            }
+        };
+
+        let mut sym_to_pos = vec![u32::MAX; self.global_symbols.len()];
+        for (idx_in_subset, &pos) in payloads_and_map.input_to_exported_pos.iter().enumerate() {
+            if pos != u32::MAX {
+                sym_to_pos[indices[idx_in_subset]] = pos;
+            }
+        }
+
+        let mut prev_seg: Option<u32> = None;
+        for payload in payloads_and_map.payloads {
+            let seg_num = *current_segment_number;
+            *current_segment_number += 1;
+            let referred_to = prev_seg.map_or_else(Vec::new, |p| vec![p]);
+            global_segments.push(Segment {
+                number: seg_num,
+                seg_type: SegmentType::SymbolDictionary,
+                deferred_non_retain: false,
+                retain_flags: 0,
+                page_association_type: 2,
+                referred_to,
+                page: None,
+                payload,
+            });
+            prev_seg = Some(seg_num);
+        }
+
+        let text_ref_segment = prev_seg.unwrap_or(0);
+        Ok(GlobalDictBucket {
+            sym_to_pos,
+            exported_count: payloads_and_map.exported_symbol_count,
+            text_ref_segment,
+        })
+    }
+
+    /// Plans and encodes the global symbol dictionary (or `[hot, cold]` pair for S4),
+    /// assigning segment numbers and returning the segments, `GlobalDictPlan`, and
+    /// any non-staged refinement plans.
+    fn encode_planned_global_plan(
         &mut self,
         global_symbol_indices: &[usize],
         diagnostics_enabled: bool,
         current_segment_number: &mut u32,
-    ) -> Result<(
-        Vec<Segment>,
-        EncodedSymbolDictionary,
-        Vec<Option<RefinementPlan>>,
-    )> {
+    ) -> Result<(Vec<Segment>, GlobalDictPlan, Vec<Option<RefinementPlan>>)> {
         let mut global_segments = Vec::new();
         self.global_dict_segment_numbers.clear();
         let mut global_refinement_map = vec![None; self.global_symbols.len()];
         if global_symbol_indices.is_empty() {
+            let empty_map = vec![u32::MAX; self.global_symbols.len()];
             return Ok((
                 global_segments,
-                EncodedSymbolDictionary::default(),
+                GlobalDictPlan::from_single(None, &empty_map, 0),
                 global_refinement_map,
             ));
         }
-        let refs: Vec<&BitImage> = global_symbol_indices
-            .iter()
-            .map(|&i| &self.global_symbols[i])
-            .collect();
-        let dict_usage: Vec<usize> = global_symbol_indices
-            .iter()
-            .map(|&i| self.symbol_usage[i])
-            .collect();
+
+        let (hot_indices, cold_indices) = self.split_global_hot_cold(global_symbol_indices);
+        let dict_start = Instant::now();
+        let hot_bucket = self.plan_and_encode_global_bucket(
+            &hot_indices,
+            diagnostics_enabled,
+            current_segment_number,
+            &mut global_segments,
+            &mut global_refinement_map,
+        )?;
+        let cold_bucket = if cold_indices.is_empty() {
+            None
+        } else {
+            Some(self.plan_and_encode_global_bucket(
+                &cold_indices,
+                diagnostics_enabled,
+                current_segment_number,
+                &mut global_segments,
+                &mut global_refinement_map,
+            )?)
+        };
+        self.metrics.symbol_mode.symbol_dict_encoding += dict_start.elapsed();
+
+        let mut combined_sym_to_pos = vec![u32::MAX; self.global_symbols.len()];
+        for (idx, &pos) in hot_bucket.sym_to_pos.iter().enumerate() {
+            if pos != u32::MAX {
+                combined_sym_to_pos[idx] = pos;
+            }
+        }
+        let mut combined_exported_count = hot_bucket.exported_count;
+        if let Some(cold) = &cold_bucket {
+            for (idx, &pos) in cold.sym_to_pos.iter().enumerate() {
+                if pos != u32::MAX {
+                    combined_sym_to_pos[idx] = combined_exported_count + pos;
+                }
+            }
+            combined_exported_count += cold.exported_count;
+        }
+
+        self.global_dict_segment_numbers = global_segments.iter().map(|s| s.number).collect();
+        let plan = GlobalDictPlan {
+            hot: Some(hot_bucket),
+            cold: cold_bucket,
+            combined_sym_to_pos,
+            combined_exported_count,
+        };
+        Ok((global_segments, plan, global_refinement_map))
+    }
+
+    fn plan_and_encode_global_bucket(
+        &mut self,
+        indices: &[usize],
+        diagnostics_enabled: bool,
+        current_segment_number: &mut u32,
+        global_segments: &mut Vec<Segment>,
+        global_refinement_map: &mut [Option<RefinementPlan>],
+    ) -> Result<GlobalDictBucket> {
+        let refs: Vec<&BitImage> = indices.iter().map(|&i| &self.global_symbols[i]).collect();
+        let dict_usage: Vec<usize> = indices.iter().map(|&i| self.symbol_usage[i]).collect();
         let dict_layout = plan_symbol_dictionary_layout(&refs, &self.config, Some(&dict_usage))?;
         if diagnostics_enabled {
             self.state.decision_debug_lines.push(format!(
@@ -1987,29 +2318,16 @@ impl<'a> Jbig2Encoder<'a> {
                     .cloned(),
             );
         }
-        let dict_start = Instant::now();
-        let encoded_global_dict =
-            encode_symbol_dictionary_segments(&refs, &self.config, &dict_layout)?;
-        self.metrics.symbol_mode.symbol_dict_encoding += dict_start.elapsed();
-        record_refinement_plans(
-            &mut global_refinement_map,
-            global_symbol_indices,
-            &dict_layout.refinements,
-        );
-        let segment_number = *current_segment_number;
-        *current_segment_number += 1;
-        self.global_dict_segment_numbers.push(segment_number);
-        global_segments.push(Segment {
-            number: segment_number,
-            seg_type: SegmentType::SymbolDictionary,
-            deferred_non_retain: false,
-            retain_flags: 0,
-            page_association_type: 2,
-            referred_to: Vec::new(),
-            page: None,
-            payload: encoded_global_dict.payload.clone(),
-        });
-        Ok((global_segments, encoded_global_dict, global_refinement_map))
+        let bucket = self.encode_global_bucket(
+            indices,
+            &dict_layout,
+            current_segment_number,
+            global_segments,
+        )?;
+        if !self.config.uses_v064_symbol_optimizations() {
+            record_refinement_plans(global_refinement_map, indices, &dict_layout.refinements);
+        }
+        Ok(bucket)
     }
 
     /// Plans the page's local symbol dictionary, weighting each symbol by
@@ -2047,11 +2365,10 @@ impl<'a> Jbig2Encoder<'a> {
 
     /// Builds every planned page, in parallel across pages when the
     /// `parallel` feature is on and there is more than one independent page.
-    fn build_planned_pages(
+    fn build_planned_pages_with_plan(
         &self,
         page_layouts: &[PlannedPageLayout],
-        global_sym_to_dict_pos: &[u32],
-        num_global_dict_symbols: u32,
+        global_plan: &GlobalDictPlan,
         global_refinement_map: &[Option<RefinementPlan>],
     ) -> Vec<Result<BuiltPage>> {
         #[cfg(feature = "parallel")]
@@ -2059,12 +2376,7 @@ impl<'a> Jbig2Encoder<'a> {
             return page_layouts
                 .par_iter()
                 .map(|layout| {
-                    self.build_planned_page(
-                        layout,
-                        global_sym_to_dict_pos,
-                        num_global_dict_symbols,
-                        global_refinement_map,
-                    )
+                    self.build_planned_page_with_plan(layout, global_plan, global_refinement_map)
                 })
                 .collect::<Vec<_>>();
         }
@@ -2072,21 +2384,29 @@ impl<'a> Jbig2Encoder<'a> {
         page_layouts
             .iter()
             .map(|layout| {
-                self.build_planned_page(
-                    layout,
-                    global_sym_to_dict_pos,
-                    num_global_dict_symbols,
-                    global_refinement_map,
-                )
+                self.build_planned_page_with_plan(layout, global_plan, global_refinement_map)
             })
             .collect::<Vec<_>>()
     }
 
+    #[cfg(test)]
     pub(crate) fn build_planned_page(
         &self,
         layout: &PlannedPageLayout,
         global_sym_to_dict_pos: &[u32],
         num_global_dict_symbols: u32,
+        global_refinement_map: &[Option<RefinementPlan>],
+    ) -> Result<BuiltPage> {
+        let single_seg = self.global_dict_segment_numbers.last().copied();
+        let plan =
+            GlobalDictPlan::from_single(single_seg, global_sym_to_dict_pos, num_global_dict_symbols);
+        self.build_planned_page_with_plan(layout, &plan, global_refinement_map)
+    }
+
+    pub(crate) fn build_planned_page_with_plan(
+        &self,
+        layout: &PlannedPageLayout,
+        global_plan: &GlobalDictPlan,
         global_refinement_map: &[Option<RefinementPlan>],
     ) -> Result<BuiltPage> {
         let page = &self.pages[layout.page_index];
@@ -2098,175 +2418,72 @@ impl<'a> Jbig2Encoder<'a> {
         let mut symbol_dict_time = Duration::default();
         let mut text_region_time = Duration::default();
         let mut generic_region_time = Duration::default();
-        #[cfg(feature = "symboldict")]
         let mut topology_refinement_count = 0;
-        #[cfg(not(feature = "symboldict"))]
-        let topology_refinement_count = 0;
 
-        let page_info_payload = PageInfo {
-            width: page.image.width as u32,
-            height: page.image.height as u32,
-            default_pixel: false,
-            // Keep the legacy generic API's page flags byte-identical.
-            is_lossless: self.config.is_lossless && self.config.symbol_mode,
-            xres: self.config.generic.dpi,
-            yres: self.config.generic.dpi,
-            ..Default::default()
-        }
-        .to_bytes();
-
-        page_segments.push(Segment {
-            number: layout.page_info_segment_number,
-            seg_type: SegmentType::PageInformation,
-            deferred_non_retain: false,
-            retain_flags: 0,
-            page_association_type: 0,
-            referred_to: vec![],
-            page: Some(layout.page_number),
-            payload: page_info_payload,
-        });
+        page_segments.push(self.build_page_info_segment(layout, page));
 
         if self.config.symbol_mode
             && !page.symbol_instances.is_empty()
             && !layout.use_generic_region
         {
-            // Refer to the actual dictionaries present, including when a PDF
-            // page has only a local dictionary and no /JBIG2Globals stream.
-            let mut referred_to_for_text_region = self.global_dict_segment_numbers.clone();
             let residual_set: HashSet<usize> = layout.residual_symbols.iter().copied().collect();
-            let residual_anchor_remaps = &layout.residual_anchor_remaps;
+            let iaex_subset = plan_page_iaex_subset(
+                page,
+                &layout.residual_symbols,
+                &layout.residual_anchor_remaps,
+                layout.local_dict_layout.as_ref(),
+                global_plan,
+                &self.config,
+                self.pages.len(),
+            );
 
             let mut local_sym_to_dict_pos = vec![u32::MAX; self.global_symbols.len()];
             let mut local_refinement_map = vec![None; self.global_symbols.len()];
-            let num_local_dict_symbols = match &layout.local_dict_layout {
-                Some(local_dict_layout) => {
-                    let dict_start = Instant::now();
-                    let encoded_local_dict =
-                        self.symbol_dictionary_for(&layout.local_symbols, local_dict_layout)?;
-                    symbol_dict_time += dict_start.elapsed();
+            let (referred_dicts_for_text, local_exported_count, text_dict_maps) = self
+                .emit_page_dictionaries_and_maps(
+                    layout,
+                    global_plan,
+                    iaex_subset.as_ref(),
+                    &mut page_segments,
+                    &mut local_sym_to_dict_pos,
+                    &mut local_refinement_map,
+                    &mut resources,
+                    &mut symbol_dict_time,
+                )?;
+            let _ = local_exported_count;
 
-                    fill_dictionary_positions(
-                        &mut local_sym_to_dict_pos,
-                        &layout.local_symbols,
-                        &encoded_local_dict,
-                    );
-                    (
-                        resources.local_dictionary_bitmap_bytes,
-                        resources.local_dictionary_pixels,
-                    ) = super::super::resources::dictionary_storage(
-                        &self.global_symbols,
-                        &local_sym_to_dict_pos,
-                    );
-                    record_refinement_plans(
-                        &mut local_refinement_map,
-                        &layout.local_symbols,
-                        &local_dict_layout.refinements,
-                    );
-
-                    page_segments.extend(local_dictionary_segments(
-                        layout,
-                        &encoded_local_dict.payload,
-                    ));
-                    referred_to_for_text_region
-                        .extend(layout.local_dict_segment_numbers.iter().copied());
-                    encoded_local_dict.exported_symbol_count
-                }
-                None => 0,
-            };
-
-            let mut planned_instances = Vec::with_capacity(page.symbol_instances.len());
-            let mut residual_instances = Vec::new();
-            for instance in &page.symbol_instances {
-                if let Some(&anchor_index) = residual_anchor_remaps.get(&instance.symbol_index) {
-                    let mut remapped = instance.clone();
-                    remapped.symbol_index = anchor_index;
-                    remapped.needs_refinement = false;
-                    remapped.refinement_dx = 0;
-                    remapped.refinement_dy = 0;
-                    planned_instances.push(remapped);
-                } else if residual_set.contains(&instance.symbol_index) {
-                    residual_instances.push(instance);
-                } else {
-                    planned_instances.push(instance.clone());
-                }
-            }
-            let mut needs_family_refinement = false;
-            for instance in &mut planned_instances {
-                if let Some(refinement) = local_refinement_map[instance.symbol_index] {
-                    instance.symbol_index = refinement.prototype_input_index;
-                    instance.needs_refinement = true;
-                    instance.refinement_dx = refinement.refinement_dx;
-                    instance.refinement_dy = refinement.refinement_dy;
-                    needs_family_refinement = true;
-                } else if let Some(refinement) = global_refinement_map[instance.symbol_index] {
-                    instance.symbol_index = refinement.prototype_input_index;
-                    instance.needs_refinement = true;
-                    instance.refinement_dx = refinement.refinement_dx;
-                    instance.refinement_dy = refinement.refinement_dy;
-                    needs_family_refinement = true;
-                }
-                #[cfg(feature = "symboldict")]
-                if self.config.topology_safe_substitution
-                    && !instance.needs_refinement
-                    && !super::topology::substitution_preserves_topology(
-                        &instance.instance_bitmap,
-                        &self.global_symbols[instance.symbol_index],
-                    )
-                {
-                    // This guard runs after every remapping stage, including
-                    // clustering, unification and residual-anchor rescue.
-                    instance.needs_refinement = true;
-                    instance.refinement_dx = 0;
-                    instance.refinement_dy = 0;
-                    topology_refinement_count += 1;
-                }
-            }
-
-            for instance in &planned_instances {
-                let source_area = super::super::resources::pixels(&instance.instance_bitmap);
-                resources.text_work_pixels = resources.text_work_pixels.saturating_add(source_area);
-                if instance.needs_refinement {
-                    resources.refined_instances += 1;
-                    resources.text_work_pixels =
-                        resources
-                            .text_work_pixels
-                            .saturating_add(super::super::resources::pixels(
-                                &self.global_symbols[instance.symbol_index],
-                            ));
-                } else if instance.instance_bitmap == self.global_symbols[instance.symbol_index] {
-                    resources.exact_instances += 1;
-                } else {
-                    resources.substituted_instances += 1;
-                }
-            }
-            resources.generic_instances = residual_instances.len();
-            resources.generic_source_ink_pixels = residual_instances
-                .iter()
-                .map(|instance| instance.instance_bitmap.count_ones() as u64)
-                .sum();
-
-            // NOTE: PDF-embedded text regions previously stripped all per-instance
-            // refinement here ("until global dictionary encoding is fixed"). That
-            // turned every lossy symbol match into a hard substitution (e.g. "i"
-            // rendered as "'"). Per-instance refinement (SBREFINE=1) round-trips
-            // correctly through jbig2dec in embedded/PDF mode, so the refinement is
-            // now retained and the lossy match is corrected at decode time.
+            let (mut planned_instances, residual_instances) =
+                split_page_instances(page, &residual_set, &layout.residual_anchor_remaps);
+            let needs_family_refinement = self.apply_page_instance_refinements(
+                &mut planned_instances,
+                &local_refinement_map,
+                global_refinement_map,
+                &mut topology_refinement_count,
+            );
+            self.record_text_and_residual_resources(
+                &planned_instances,
+                &residual_instances,
+                &mut resources,
+            );
 
             if !planned_instances.is_empty() {
                 let text_start = Instant::now();
                 let has_instance_refinement = planned_instances
                     .iter()
                     .any(|instance| instance.needs_refinement);
+                let legacy_forced_refinement = !self.config.is_lossless
+                    && !self.config.uses_lossy_symbol_dictionary()
+                    && !self.config.canonical_arithmetic_termination
+                    && self.config.pdf_dictionary_policy == PdfDictionaryPolicy::AllGlobal
+                    && (self.config.text_refine || self.config.refine);
                 let use_refinement_text_region = has_instance_refinement
-                    || (!self.config.uses_lossy_symbol_dictionary()
-                        && (self.config.text_refine
-                            || self.config.refine
-                            || needs_family_refinement));
+                    || needs_family_refinement
+                    || legacy_forced_refinement;
                 let dictionaries = TextRegionDictionaries {
-                    global_sym_to_dict_pos,
-                    num_global_dict_symbols,
-                    local_sym_to_dict_pos: &local_sym_to_dict_pos,
-                    num_local_dict_symbols,
+                    global_sym_to_dict_pos: &text_dict_maps.global_pos,
+                    num_global_dict_symbols: text_dict_maps.num_global,
+                    local_sym_to_dict_pos: &text_dict_maps.local_pos,
+                    num_local_dict_symbols: text_dict_maps.num_local,
                 };
                 let region_payload = self.page_text_region_payload(
                     layout,
@@ -2286,7 +2503,7 @@ impl<'a> Jbig2Encoder<'a> {
                     deferred_non_retain: false,
                     retain_flags: 0,
                     page_association_type: 0,
-                    referred_to: referred_to_for_text_region,
+                    referred_to: referred_dicts_for_text,
                     page: Some(layout.page_number),
                     payload: region_payload,
                 });
@@ -2340,17 +2557,21 @@ impl<'a> Jbig2Encoder<'a> {
                         | SegmentType::ImmediateLosslessGenericRegion
                 )
             })
-            .map(|segment| {
-                let width = u32::from_be_bytes(segment.payload[0..4].try_into().unwrap()) as u64;
-                let height = u32::from_be_bytes(segment.payload[4..8].try_into().unwrap()) as u64;
-                width.saturating_mul(height)
-            })
+            .map(segment_region_pixels)
             .sum();
 
-        // For PDF split mode, skip EndOfPage segment - not needed for PDF embedding
         if !self.state.pdf_mode {
+            let end_of_page_number = if self.config.pack_residuals
+                || (self.config.symbol_mode && self.config.uses_v064_symbol_optimizations())
+            {
+                page_segments
+                    .last()
+                    .map_or(layout.end_of_page_segment_number, |seg| seg.number + 1)
+            } else {
+                layout.end_of_page_segment_number
+            };
             page_segments.push(Segment {
-                number: layout.end_of_page_segment_number,
+                number: end_of_page_number,
                 seg_type: SegmentType::EndOfPage,
                 deferred_non_retain: false,
                 retain_flags: 0,
@@ -2372,6 +2593,356 @@ impl<'a> Jbig2Encoder<'a> {
             generic_region_time,
             topology_refinement_count,
         })
+    }
+
+    fn build_page_info_segment(&self, layout: &PlannedPageLayout, page: &PageData) -> Segment {
+        let page_info_payload = PageInfo {
+            width: page.image.width as u32,
+            height: page.image.height as u32,
+            default_pixel: false,
+            is_lossless: self.config.is_lossless && self.config.symbol_mode,
+            xres: self.config.generic.dpi,
+            yres: self.config.generic.dpi,
+            ..Default::default()
+        }
+        .to_bytes();
+
+        Segment {
+            number: layout.page_info_segment_number,
+            seg_type: SegmentType::PageInformation,
+            deferred_non_retain: false,
+            retain_flags: 0,
+            page_association_type: 0,
+            referred_to: vec![],
+            page: Some(layout.page_number),
+            payload: page_info_payload,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_page_dictionaries_and_maps(
+        &self,
+        layout: &PlannedPageLayout,
+        global_plan: &GlobalDictPlan,
+        iaex_subset: Option<&PageIaexSubsetPlan>,
+        page_segments: &mut Vec<Segment>,
+        local_sym_to_dict_pos: &mut [u32],
+        local_refinement_map: &mut [Option<RefinementPlan>],
+        resources: &mut super::super::PageResourceMetrics,
+        symbol_dict_time: &mut Duration,
+    ) -> Result<(Vec<u32>, u32, ResolvedTextDictMaps)> {
+        if let Some(subset) = iaex_subset
+            && !layout.local_dict_segment_numbers.is_empty()
+        {
+            return self.emit_iaex_subset_local_dict(
+                layout,
+                subset,
+                page_segments,
+                local_sym_to_dict_pos,
+                resources,
+                symbol_dict_time,
+            );
+        }
+
+        let mut num_local_dict_symbols = 0u32;
+        let mut local_text_seg = None;
+        if let Some(local_dict_layout) = &layout.local_dict_layout {
+            let dict_start = Instant::now();
+            let staged = if self.config.uses_v064_symbol_optimizations()
+                && local_dict_layout.refinements.iter().any(Option::is_some)
+            {
+                let refs: Vec<&BitImage> = layout
+                    .local_symbols
+                    .iter()
+                    .map(|&i| &self.global_symbols[i])
+                    .collect();
+                encode_symbol_dictionary_segments_staged(&refs, &self.config, local_dict_layout)?
+            } else {
+                let encoded = self.symbol_dictionary_for(&layout.local_symbols, local_dict_layout)?;
+                EncodedDictionarySegments {
+                    payloads: vec![encoded.payload],
+                    input_to_exported_pos: encoded.input_to_exported_pos,
+                    exported_symbol_count: encoded.exported_symbol_count,
+                }
+            };
+            *symbol_dict_time += dict_start.elapsed();
+
+            for (subset_idx, &pos) in staged.input_to_exported_pos.iter().enumerate() {
+                if pos != u32::MAX {
+                    local_sym_to_dict_pos[layout.local_symbols[subset_idx]] = pos;
+                }
+            }
+            (
+                resources.local_dictionary_bitmap_bytes,
+                resources.local_dictionary_pixels,
+            ) = super::super::resources::dictionary_storage(
+                &self.global_symbols,
+                local_sym_to_dict_pos,
+            );
+            if !self.config.uses_v064_symbol_optimizations() {
+                record_refinement_plans(
+                    local_refinement_map,
+                    &layout.local_symbols,
+                    &local_dict_layout.refinements,
+                );
+            }
+
+            let mut prev_seg = None;
+            for (&seg_num, payload) in layout
+                .local_dict_segment_numbers
+                .iter()
+                .zip(staged.payloads)
+            {
+                let referred_to = prev_seg.map_or_else(Vec::new, |p| vec![p]);
+                page_segments.push(Segment {
+                    number: seg_num,
+                    seg_type: SegmentType::SymbolDictionary,
+                    deferred_non_retain: false,
+                    retain_flags: 0,
+                    page_association_type: 0,
+                    referred_to,
+                    page: Some(layout.page_number),
+                    payload,
+                });
+                prev_seg = Some(seg_num);
+            }
+            local_text_seg = prev_seg;
+            num_local_dict_symbols = staged.exported_symbol_count;
+        }
+
+        let (referred_to, text_maps) = self.resolve_direct_text_dicts(
+            &self.pages[layout.page_index],
+            &layout.residual_symbols,
+            &layout.residual_anchor_remaps,
+            global_plan,
+            local_text_seg,
+            local_sym_to_dict_pos,
+            num_local_dict_symbols,
+        );
+        Ok((referred_to, num_local_dict_symbols, text_maps))
+    }
+
+    fn emit_iaex_subset_local_dict(
+        &self,
+        layout: &PlannedPageLayout,
+        subset: &PageIaexSubsetPlan,
+        page_segments: &mut Vec<Segment>,
+        local_sym_to_dict_pos: &mut [u32],
+        resources: &mut super::super::PageResourceMetrics,
+        symbol_dict_time: &mut Duration,
+    ) -> Result<(Vec<u32>, u32, ResolvedTextDictMaps)> {
+        let dict_start = Instant::now();
+        let local_refs: Vec<&BitImage> = layout
+            .local_symbols
+            .iter()
+            .map(|&i| &self.global_symbols[i])
+            .collect();
+        let is_staged = layout
+            .local_dict_layout
+            .as_ref()
+            .is_some_and(|l| l.refinements.iter().any(Option::is_some))
+            && layout.local_dict_segment_numbers.len() >= 2;
+
+        let (payloads, local_subset_pos, total_exported) = if is_staged
+            && let Some(local_dict_layout) = &layout.local_dict_layout
+        {
+            encode_subset_staged_dictionary_with_imports(
+                &subset.imported_exports,
+                &local_refs,
+                &self.config,
+                local_dict_layout,
+            )?
+        } else {
+            let (payload, new_order) = encode_subset_dictionary_with_imports(
+                &subset.imported_exports,
+                &local_refs,
+                &self.config,
+            )?;
+            let active_globals = subset.imported_exports.iter().filter(|&&b| b).count() as u32;
+            let mut pos_map = vec![u32::MAX; local_refs.len()];
+            for (pos, &idx) in new_order.iter().enumerate() {
+                pos_map[idx] = active_globals + pos as u32;
+            }
+            (vec![payload], pos_map, active_globals + new_order.len() as u32)
+        };
+        *symbol_dict_time += dict_start.elapsed();
+
+        let mut local_only_map = vec![u32::MAX; self.global_symbols.len()];
+        for (idx_in_subset, &pos) in local_subset_pos.iter().enumerate() {
+            if pos != u32::MAX {
+                let gs_idx = layout.local_symbols[idx_in_subset];
+                local_sym_to_dict_pos[gs_idx] = pos;
+                local_only_map[gs_idx] = pos;
+            }
+        }
+        (
+            resources.local_dictionary_bitmap_bytes,
+            resources.local_dictionary_pixels,
+        ) = super::super::resources::dictionary_storage(&self.global_symbols, &local_only_map);
+
+        for &(gs_idx, pos) in &subset.exported_global_positions {
+            local_sym_to_dict_pos[gs_idx] = pos;
+        }
+
+        let last_seg = emit_iaex_local_segments(
+            layout,
+            &subset.referred_global_segments,
+            payloads,
+            page_segments,
+        );
+        let maps = ResolvedTextDictMaps {
+            global_pos: vec![u32::MAX; self.global_symbols.len()],
+            num_global: 0,
+            local_pos: local_sym_to_dict_pos.to_vec(),
+            num_local: total_exported,
+        };
+        Ok((vec![last_seg], total_exported, maps))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_direct_text_dicts(
+        &self,
+        page: &PageData,
+        residual_symbols: &[usize],
+        residual_anchor_remaps: &FxHashMap<usize, usize>,
+        global_plan: &GlobalDictPlan,
+        local_text_seg: Option<u32>,
+        local_sym_to_dict_pos: &[u32],
+        num_local_dict_symbols: u32,
+    ) -> (Vec<u32>, ResolvedTextDictMaps) {
+        let (_, mut uses_hot, mut uses_cold, _) = if self.config.uses_v064_symbol_optimizations() {
+            collect_page_text_global_usage(page, residual_symbols, residual_anchor_remaps, global_plan)
+        } else {
+            (
+                Vec::new(),
+                global_plan.hot.is_some(),
+                global_plan.cold.is_some(),
+                1,
+            )
+        };
+        if !self.config.uses_v064_symbol_optimizations() {
+            uses_hot = global_plan.hot.is_some();
+            uses_cold = global_plan.cold.is_some();
+        }
+
+        let mut referred_to = Vec::with_capacity(3);
+        let mut global_pos = vec![u32::MAX; self.global_symbols.len()];
+        let mut local_pos = vec![u32::MAX; self.global_symbols.len()];
+
+        let hot_count = if uses_hot && let Some(hot) = &global_plan.hot {
+            referred_to.push(hot.text_ref_segment);
+            global_pos.copy_from_slice(&hot.sym_to_pos);
+            hot.exported_count
+        } else {
+            0
+        };
+
+        if let Some(l_seg) = local_text_seg {
+            referred_to.push(l_seg);
+            local_pos.copy_from_slice(local_sym_to_dict_pos);
+        }
+
+        let cold_count = if uses_cold && let Some(cold) = &global_plan.cold {
+            referred_to.push(cold.text_ref_segment);
+            let cold_base = hot_count + num_local_dict_symbols;
+            for (idx, &pos) in cold.sym_to_pos.iter().enumerate() {
+                if pos != u32::MAX {
+                    global_pos[idx] = cold_base + pos;
+                }
+            }
+            cold.exported_count
+        } else {
+            0
+        };
+
+        // Keep legacy `global_dict_segment_numbers` behavior when not v064-optimized.
+        if !self.config.uses_v064_symbol_optimizations() && global_plan.cold.is_none() {
+            referred_to = self.global_dict_segment_numbers.clone();
+            if let Some(l_seg) = local_text_seg {
+                referred_to.push(l_seg);
+            }
+        }
+
+        (
+            referred_to,
+            ResolvedTextDictMaps {
+                global_pos,
+                num_global: hot_count,
+                local_pos,
+                num_local: num_local_dict_symbols + cold_count,
+            },
+        )
+    }
+
+    fn apply_page_instance_refinements(
+        &self,
+        planned_instances: &mut [SymbolInstance],
+        local_refinement_map: &[Option<RefinementPlan>],
+        global_refinement_map: &[Option<RefinementPlan>],
+        topology_refinement_count: &mut usize,
+    ) -> bool {
+        let mut needs_family_refinement = false;
+        for instance in planned_instances {
+            if let Some(refinement) = local_refinement_map[instance.symbol_index] {
+                instance.symbol_index = refinement.prototype_input_index;
+                instance.needs_refinement = true;
+                instance.refinement_dx = refinement.refinement_dx;
+                instance.refinement_dy = refinement.refinement_dy;
+                needs_family_refinement = true;
+            } else if let Some(refinement) = global_refinement_map[instance.symbol_index] {
+                instance.symbol_index = refinement.prototype_input_index;
+                instance.needs_refinement = true;
+                instance.refinement_dx = refinement.refinement_dx;
+                instance.refinement_dy = refinement.refinement_dy;
+                needs_family_refinement = true;
+            }
+            #[cfg(feature = "symboldict")]
+            if self.config.topology_safe_substitution
+                && !instance.needs_refinement
+                && !super::topology::substitution_preserves_topology(
+                    &instance.instance_bitmap,
+                    &self.global_symbols[instance.symbol_index],
+                )
+            {
+                instance.needs_refinement = true;
+                instance.refinement_dx = 0;
+                instance.refinement_dy = 0;
+                *topology_refinement_count += 1;
+            }
+        }
+        #[cfg(not(feature = "symboldict"))]
+        let _ = topology_refinement_count;
+        needs_family_refinement
+    }
+
+    fn record_text_and_residual_resources(
+        &self,
+        planned_instances: &[SymbolInstance],
+        residual_instances: &[&SymbolInstance],
+        resources: &mut super::super::PageResourceMetrics,
+    ) {
+        for instance in planned_instances {
+            let source_area = super::super::resources::pixels(&instance.instance_bitmap);
+            resources.text_work_pixels = resources.text_work_pixels.saturating_add(source_area);
+            if instance.needs_refinement {
+                resources.refined_instances += 1;
+                resources.text_work_pixels =
+                    resources
+                        .text_work_pixels
+                        .saturating_add(super::super::resources::pixels(
+                            &self.global_symbols[instance.symbol_index],
+                        ));
+            } else if instance.instance_bitmap == self.global_symbols[instance.symbol_index] {
+                resources.exact_instances += 1;
+            } else {
+                resources.substituted_instances += 1;
+            }
+        }
+        resources.generic_instances = residual_instances.len();
+        resources.generic_source_ink_pixels = residual_instances
+            .iter()
+            .map(|instance| instance.instance_bitmap.count_ones() as u64)
+            .sum();
     }
 
     /// Codes a page's text region, or returns the payload an earlier trial
@@ -2405,6 +2976,19 @@ impl<'a> Jbig2Encoder<'a> {
                 dictionaries.global_sym_to_dict_pos,
                 dictionaries.num_global_dict_symbols,
                 dictionaries.local_sym_to_dict_pos,
+                dictionaries.num_local_dict_symbols,
+            )?
+        } else if self.config.text_refine {
+            let mut region_cfg = self.config.as_ref().clone();
+            region_cfg.text_refine = false;
+            encode_text_region_mapped(
+                planned_instances,
+                &region_cfg,
+                &self.global_symbols,
+                dictionaries.global_sym_to_dict_pos,
+                dictionaries.num_global_dict_symbols,
+                dictionaries.local_sym_to_dict_pos,
+                layout.page_index,
                 dictionaries.num_local_dict_symbols,
             )?
         } else {
@@ -2479,6 +3063,51 @@ impl<'a> Jbig2Encoder<'a> {
     }
 }
 
+/// Assigns dense sequential segment numbers across pages and `EndOfFile` after
+/// variable-count residual regions have been emitted.
+fn renumber_planned_document_densely(
+    plan: &mut PlannedDocument,
+    first_segment_number: u32,
+    pdf_mode: bool,
+) {
+    let page_start = plan
+        .global_segments
+        .last()
+        .map_or(first_segment_number, |seg| seg.number + 1);
+    let mut cursor = page_start;
+    let mut max_end = page_start;
+
+    for page in &mut plan.pages {
+        if pdf_mode {
+            cursor = page_start;
+        }
+        renumber_page_segments_densely(&mut page.segments, &mut cursor);
+        max_end = max_end.max(cursor);
+    }
+
+    if let Some(eof) = &mut plan.eof_segment {
+        eof.number = max_end;
+        plan.next_segment_number = max_end + 1;
+    } else {
+        plan.next_segment_number = max_end;
+    }
+}
+
+fn renumber_page_segments_densely(segments: &mut [Segment], cursor: &mut u32) {
+    let mut remap = FxHashMap::default();
+    for seg in segments {
+        let new_number = *cursor;
+        *cursor += 1;
+        remap.insert(seg.number, new_number);
+        seg.number = new_number;
+        for referred in &mut seg.referred_to {
+            if let Some(&mapped) = remap.get(referred) {
+                *referred = mapped;
+            }
+        }
+    }
+}
+
 /// Checks that every segment a page segment refers to exists in the page's
 /// stream or in a globals stream that is actually emitted.
 fn check_page_segment_references(
@@ -2517,24 +3146,85 @@ struct TextRegionDictionaries<'d> {
     num_local_dict_symbols: u32,
 }
 
-/// The page's local symbol dictionary segments, one per planned segment
-/// number, each carrying the encoded dictionary.
-fn local_dictionary_segments<'l>(
-    layout: &'l PlannedPageLayout,
-    payload: &'l [u8],
-) -> impl Iterator<Item = Segment> + 'l {
-    layout
-        .local_dict_segment_numbers
-        .iter()
-        .copied()
-        .map(move |segment_number| Segment {
-            number: segment_number,
+struct ResolvedTextDictMaps {
+    global_pos: Vec<u32>,
+    num_global: u32,
+    local_pos: Vec<u32>,
+    num_local: u32,
+}
+
+fn split_page_instances<'p>(
+    page: &'p PageData,
+    residual_set: &HashSet<usize>,
+    residual_anchor_remaps: &FxHashMap<usize, usize>,
+) -> (Vec<SymbolInstance>, Vec<&'p SymbolInstance>) {
+    let mut planned_instances = Vec::with_capacity(page.symbol_instances.len());
+    let mut residual_instances = Vec::new();
+    for instance in &page.symbol_instances {
+        if let Some(&anchor_index) = residual_anchor_remaps.get(&instance.symbol_index) {
+            let mut remapped = instance.clone();
+            remapped.symbol_index = anchor_index;
+            remapped.needs_refinement = false;
+            remapped.refinement_dx = 0;
+            remapped.refinement_dy = 0;
+            planned_instances.push(remapped);
+        } else if residual_set.contains(&instance.symbol_index) {
+            residual_instances.push(instance);
+        } else {
+            planned_instances.push(instance.clone());
+        }
+    }
+    (planned_instances, residual_instances)
+}
+
+fn emit_iaex_local_segments(
+    layout: &PlannedPageLayout,
+    referred_global_segments: &[u32],
+    payloads: Vec<Vec<u8>>,
+    page_segments: &mut Vec<Segment>,
+) -> u32 {
+    if payloads.len() >= 2 && layout.local_dict_segment_numbers.len() >= 2 {
+        let seg0 = layout.local_dict_segment_numbers[0];
+        let seg1 = layout.local_dict_segment_numbers[1];
+        let mut iter = payloads.into_iter();
+        let p0 = iter.next().unwrap_or_default();
+        let p1 = iter.next().unwrap_or_default();
+        page_segments.push(Segment {
+            number: seg0,
             seg_type: SegmentType::SymbolDictionary,
             deferred_non_retain: false,
             retain_flags: 0,
             page_association_type: 0,
             referred_to: Vec::new(),
             page: Some(layout.page_number),
-            payload: payload.to_vec(),
-        })
+            payload: p0,
+        });
+        let mut ref1 = referred_global_segments.to_vec();
+        ref1.push(seg0);
+        page_segments.push(Segment {
+            number: seg1,
+            seg_type: SegmentType::SymbolDictionary,
+            deferred_non_retain: false,
+            retain_flags: 0,
+            page_association_type: 0,
+            referred_to: ref1,
+            page: Some(layout.page_number),
+            payload: p1,
+        });
+        return seg1;
+    }
+
+    let seg0 = layout.local_dict_segment_numbers[0];
+    let payload = payloads.into_iter().next().unwrap_or_default();
+    page_segments.push(Segment {
+        number: seg0,
+        seg_type: SegmentType::SymbolDictionary,
+        deferred_non_retain: false,
+        retain_flags: 0,
+        page_association_type: 0,
+        referred_to: referred_global_segments.to_vec(),
+        page: Some(layout.page_number),
+        payload,
+    });
+    seg0
 }

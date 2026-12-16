@@ -25,10 +25,12 @@ pub use content::{ContentClass, ContentStats, analyze as analyze_content, auto_q
 pub use decode::{
     DEFAULT_DECODE_BUFFER_POOL_BYTES, DecodeConcurrency, DecodeIntoInfo, DecodeLimits,
     DecodeMetadata, DecodeOutputFormat, DecodeRegion, DecodeRequest, DecodeResolution,
-    DecodeResult, DecodeTarget, DecodedRaster, InDataAlpha, Jp2BufferPool, Jp2DecodeStats,
-    Jp2Decoder, PreparedJp2, decode_from_reader, decode_from_reader_request, decode_jp2,
-    decode_jp2_request, decode_jp2_with_stats, inspect_jp2, inspect_jp2_header_for_reduction,
-    inspect_jp2_with_limits, prepare_jp2,
+    DecodeResult, DecodeTarget, DecodedRaster, ExtendedDecodeMetadata, InDataAlpha, Jp2BufferPool,
+    Jp2DecodeStats, Jp2Decoder, Jp2StripDecoder, PreparedJp2, decode_from_reader,
+    decode_from_reader_request,
+    decode_jp2, decode_jp2_request, decode_jp2_with_stats, inspect_jp2,
+    inspect_jp2_extended_with_limits, inspect_jp2_header_for_reduction, inspect_jp2_with_limits,
+    prepare_jp2,
 };
 #[cfg(feature = "counters")]
 pub use encode::counters::{
@@ -43,7 +45,8 @@ pub use encode::ssim_oracle::{
 };
 pub use encode::{
     EncodeMetrics, clear_timing_data, encode, encode_to_writer, encode_view, encode_view_to_writer,
-    encode_with_psnr, print_timing_data,
+    encode_view_to_writer_with_request, encode_view_with_request, encode_with_psnr,
+    encode_with_request, print_timing_data,
 };
 pub use error::{Jp2LamError, Result};
 #[cfg(feature = "image")]
@@ -55,9 +58,11 @@ pub use j2k::decode_markers::{CodeBlockStyle, ProgressionOrder};
 /// this string. Bumping it is an encoder-behaviour change.
 pub use jpxl_perceptual::METRIC_VERSION;
 pub use model::{
-    CodingOptions, ColorEncoding, ColorSpace, Component, ComponentSampleData, ComponentTransform,
-    ComponentView, ContentProfile, DisplayColor, DisplayProfile, EncodeOptions, IccComponentModel,
-    Image, ImageView, OutputFormat, PerceptualEffort, PerceptualObservation, PerceptualProbe,
-    PerceptualTarget, PerceptualTrace, Preset, QualityLayers, QualityStatus, RateControl,
-    ResourceLimits, SamplePrecision, TilePolicy,
+    ChannelRole, CodingOptions, ColorEncoding, ColorSpace, Component, ComponentSampleData,
+    ComponentTransform, ComponentView, ComponentWaveletOverride, ContainerConformance,
+    ContentProfile, DisplayColor, DisplayProfile, EncodeOptions, EncodeRequest,
+    ExtendedColorEncoding, ExtendedColorSpace, ExtendedIccComponentModel, IccComponentModel,
+    Image, ImageView, LinearSrgbTransform, OutputFormat, PerceptualEffort, PerceptualObservation,
+    PerceptualProbe, PerceptualTarget, PerceptualTrace, Preset, QualityLayers, QualityStatus,
+    RateControl, ResourceLimits, SamplePrecision, TilePolicy,
 };

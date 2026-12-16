@@ -191,13 +191,19 @@ impl<'a> Jbig2Encoder<'a> {
 
         // Select prototype deterministically by usage, then black pixels, then original index.
         let mut old_to_prototype: Vec<usize> = (0..n).collect();
+        let filter_refine = self.config.uses_v064_symbol_optimizations();
         for (_, members) in &clusters {
             if members.len() <= 1 {
                 continue;
             }
             let prototype = self.choose_cluster_prototype(members);
             for &m in members {
-                old_to_prototype[m] = prototype;
+                if !filter_refine
+                    || m == prototype
+                    || self.cluster_member_worth_refining(m, prototype, &mut comparator)
+                {
+                    old_to_prototype[m] = prototype;
+                }
             }
         }
 
@@ -277,6 +283,39 @@ impl<'a> Jbig2Encoder<'a> {
         );
 
         Ok(())
+    }
+
+    /// Returns `true` when collapsing `member` onto `prototype` in a non-legacy
+    /// cluster either produces an exact match or pays off its per-instance
+    /// refinement signaling overhead against the saved dictionary entry.
+    fn cluster_member_worth_refining(
+        &self,
+        member: usize,
+        prototype: usize,
+        comparator: &mut Comparator,
+    ) -> bool {
+        let m_sym = &self.global_symbols[member];
+        let p_sym = &self.global_symbols[prototype];
+        if m_sym == p_sym {
+            return true;
+        }
+        if !self.config.text_refine && !self.config.refine {
+            return false;
+        }
+        let max_err = (m_sym.width.saturating_mul(m_sym.height) as u32).max(1);
+        let Some((err, dx, dy)) = comparator.distance(m_sym, p_sym, max_err) else {
+            return false;
+        };
+        if err == 0 && dx == 0 && dy == 0 && m_sym.width == p_sym.width && m_sym.height == p_sym.height
+        {
+            return true;
+        }
+        let dict_cost = 4usize.saturating_add(m_sym.width.saturating_mul(m_sym.height).div_ceil(8));
+        let usage = self.symbol_usage[member].max(1);
+        let per_inst_cost = 4usize
+            .saturating_add((err as usize).div_ceil(2))
+            .saturating_add((dx.unsigned_abs() + dy.unsigned_abs()) as usize * 2);
+        usage.saturating_mul(per_inst_cost) < dict_cost
     }
 
     pub(crate) fn validate_symbol_instance_indices(&self) -> Result<()> {

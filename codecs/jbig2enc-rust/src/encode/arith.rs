@@ -502,7 +502,7 @@ impl Jbig2ArithCoder {
         let range_info = INT_ENC_RANGE
             .iter()
             .find(|r| r.bot <= value && r.top >= value)
-            .expect("Value out of range");
+            .ok_or_else(|| anyhow!("Integer value {} out of encodable range", value))?;
         let mut v = if value < 0 { -value } else { value } as u32;
         v = v.saturating_sub(range_info.delta);
 
@@ -571,13 +571,6 @@ impl Jbig2ArithCoder {
                 height,
                 template
             );
-
-            if template != 0 {
-                log::warn!(
-                    "template {} is not fully tested, only template 0 is well-supported",
-                    template
-                );
-            }
 
             if width == 0 || height == 0 {
                 log::warn!(
@@ -693,109 +686,185 @@ impl Jbig2ArithCoder {
         width: usize,
         height: usize,
         template: u8,
-        _at: &[(i8, i8); 4],
+        at: &[(i8, i8); 4],
     ) -> Result<()> {
-        // Only template 0 is implemented: the context builders below are
-        // hard-coded to its 16-pixel layout, so any other value yields a stream
-        // whose contexts do not match the template its region header declares.
-        // This check used to live inside the `debug_assertions` block, which
-        // left the shipping profile as the one profile that could not report
-        // the mismatch -- and left `template` unused there besides.
-        // Every caller currently passes 0 (the `Jbig2Config` defaults and the
-        // symbol dictionary all hard-code it), so this stays silent in practice.
-        // The matching "using template 0" line is left in the block below rather
-        // than hoisted with the rest: it fires once per symbol, and it says
-        // nothing a release log needs to hear.
-        match template {
-            0 => {}
-            1..=3 => log::warn!("Template {} is not fully tested", template),
-            _ => log::error!("Invalid template {}", template),
+        let at_wide = at.map(|(dx, dy)| (i16::from(dx), dy));
+        self.encode_generic_region_with_options(packed, width, height, template, &at_wide, false)
+    }
+
+    /// Encode a generic region with full template `0..=3`, wide `i16` horizontal
+    /// AT coordinates (e.g. `-HDPW` up to `-255` for pattern dictionaries), and
+    /// optional `TPGDON` typical prediction.
+    pub fn encode_generic_region_with_options(
+        &mut self,
+        packed: &[u32],
+        width: usize,
+        height: usize,
+        template: u8,
+        at: &[(i16, i8); 4],
+        tpgdon: bool,
+    ) -> Result<()> {
+        if template > 3 {
+            return Err(anyhow!("Invalid generic region template: {}", template));
         }
 
         #[cfg(debug_assertions)]
         log_generic_region_input(packed, width, height, template);
 
-        let words_per_row = (width + 31) / 32;
+        if width == 0 || height == 0 {
+            return Ok(());
+        }
 
-        #[cfg(debug_assertions)]
-        let mut context_distribution: HashMap<usize, usize> = HashMap::new();
-        #[cfg(debug_assertions)]
-        let mut last_reported_progress = -1;
+        let words_per_row = width.div_ceil(32);
+        let expected_words = words_per_row
+            .checked_mul(height)
+            .ok_or_else(|| anyhow!("generic region dimensions overflow"))?;
+        if packed.len() < expected_words {
+            return Err(anyhow!(
+                "packed generic bitmap too small: got {} words, expected {}",
+                packed.len(),
+                expected_words
+            ));
+        }
 
-        let contexts: &mut [u32; JBIG2_MAX_CTX] = self.context.as_mut_slice().try_into().unwrap();
+        let contexts: &mut [u32; JBIG2_MAX_CTX] = self
+            .context
+            .as_mut_slice()
+            .try_into()
+            .map_err(|_| anyhow!("generic context buffer size mismatch"))?;
         let registers = &mut self.registers;
+
+        const NOMINAL_AT0: [(i16, i8); 4] = [(3, -1), (-3, -1), (2, -2), (-2, -2)];
+        const NOMINAL_AT1: [(i16, i8); 3] = [(3, -1), (2, -1), (2, -1)];
+
+        match template {
+            0 if !tpgdon && *at == NOMINAL_AT0 => {
+                encode_generic_t0_nominal(registers, contexts, packed, width, height);
+            }
+            0 if *at == NOMINAL_AT0 => {
+                encode_generic_windowed::<0, false>(
+                    registers, contexts, packed, width, height, at, tpgdon,
+                );
+            }
+            0 => {
+                encode_generic_windowed::<0, true>(
+                    registers, contexts, packed, width, height, at, tpgdon,
+                );
+            }
+            1 if at[0] == NOMINAL_AT1[0] => {
+                encode_generic_windowed::<1, false>(
+                    registers, contexts, packed, width, height, at, tpgdon,
+                );
+            }
+            1 => {
+                encode_generic_windowed::<1, true>(
+                    registers, contexts, packed, width, height, at, tpgdon,
+                );
+            }
+            2 if at[0] == NOMINAL_AT1[1] => {
+                encode_generic_windowed::<2, false>(
+                    registers, contexts, packed, width, height, at, tpgdon,
+                );
+            }
+            2 => {
+                encode_generic_windowed::<2, true>(
+                    registers, contexts, packed, width, height, at, tpgdon,
+                );
+            }
+            _ if at[0] == NOMINAL_AT1[2] => {
+                encode_generic_windowed::<3, false>(
+                    registers, contexts, packed, width, height, at, tpgdon,
+                );
+            }
+            _ => {
+                encode_generic_windowed::<3, true>(
+                    registers, contexts, packed, width, height, at, tpgdon,
+                );
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Encode a generic region while skipping cells where `skip` is set
+    /// (`HENABLESKIP = 1`, T.88 §6.6.5.1). Skipped pixels are neither coded nor
+    /// read as non-zero in subsequent contexts.
+    pub fn encode_generic_region_skip(
+        &mut self,
+        packed: &[u32],
+        width: usize,
+        height: usize,
+        template: u8,
+        at: &[(i8, i8); 4],
+        skip: &crate::jbig2sym::BitImage,
+    ) -> Result<()> {
+        if template > 3 {
+            return Err(anyhow!("Invalid generic region template: {}", template));
+        }
+        if width == 0 || height == 0 {
+            return Ok(());
+        }
+        if skip.width < width || skip.height < height {
+            return Err(anyhow!(
+                "skip bitmap {}x{} smaller than region {}x{}",
+                skip.width,
+                skip.height,
+                width,
+                height
+            ));
+        }
+
+        let words_per_row = width.div_ceil(32);
+        let expected_words = words_per_row
+            .checked_mul(height)
+            .ok_or_else(|| anyhow!("generic region dimensions overflow"))?;
+        if packed.len() < expected_words {
+            return Err(anyhow!(
+                "packed generic bitmap too small: got {} words, expected {}",
+                packed.len(),
+                expected_words
+            ));
+        }
+
+        let mut masked = vec![0u32; expected_words];
+        let tail_mask = tail_word_mask(width);
         for y in 0..height {
-            #[cfg(debug_assertions)]
-            report_encoding_progress(
-                y,
-                height,
-                &mut last_reported_progress,
-                &mut context_distribution,
-            );
-
-            let row = &packed[y * words_per_row..(y + 1) * words_per_row];
-            let prev1 = if y > 0 {
-                Some(&packed[(y - 1) * words_per_row..y * words_per_row])
-            } else {
-                None
-            };
-            let prev2 = if y > 1 {
-                Some(&packed[(y - 2) * words_per_row..(y - 1) * words_per_row])
-            } else {
-                None
-            };
-
-            // Load future context bits once per word. The two 64-bit windows
-            // supply x+3/x+4 without a per-pixel index, shift count or bounds
-            // check. Tail masking keeps public packed input's padding invisible.
-            let tail_mask = match width & 31 {
-                0 => u32::MAX,
-                bits => u32::MAX << (32 - bits),
-            };
-            let word = |line: Option<&[u32]>, index: usize| -> u32 {
-                let value = line.and_then(|line| line.get(index)).copied().unwrap_or(0);
-                if index + 1 == words_per_row {
-                    value & tail_mask
-                } else {
-                    value
+            let row_src = &packed[y * words_per_row..(y + 1) * words_per_row];
+            let skip_row = skip.row_words(y);
+            let row_dst = &mut masked[y * words_per_row..(y + 1) * words_per_row];
+            for b in 0..words_per_row {
+                let mut w = row_src[b] & !skip_row[b];
+                if b + 1 == words_per_row {
+                    w &= tail_mask;
                 }
-            };
-            let mut context =
-                (((word(prev2, 0) >> 29) as u16) << 11) | (((word(prev1, 0) >> 28) as u16) << 4);
-            for block in 0..words_per_row {
-                let mut pixels = row[block];
-                let mut above2 =
-                    (((word(prev2, block) as u64) << 32) | word(prev2, block + 1) as u64) << 3;
-                let mut above1 =
-                    (((word(prev1, block) as u64) << 32) | word(prev1, block + 1) as u64) << 4;
-                let count = (width - block * 32).min(32);
-                // All pixels and incoming context bits are zero for this word.
-                // The context remains zero throughout, so batch the common MPS
-                // updates until the next required probability-state transition.
-                if context == 0 && pixels == 0 && (above1 >> 32) == 0 && (above2 >> 32) == 0 {
-                    registers.encode_zero_run(&mut contexts[0], count);
-                    #[cfg(debug_assertions)]
-                    count_context_uses(&mut context_distribution, 0, count);
+                row_dst[b] = w;
+            }
+        }
+
+        let contexts: &mut [u32; JBIG2_MAX_CTX] = self
+            .context
+            .as_mut_slice()
+            .try_into()
+            .map_err(|_| anyhow!("generic context buffer size mismatch"))?;
+        let registers = &mut self.registers;
+
+        for y in 0..height {
+            for x in 0..width {
+                if skip.get_usize(x, y) {
                     continue;
                 }
-                for _ in 0..count {
-                    let pixel = (pixels >> 31) as u16;
-                    let state = &mut contexts[context as usize];
-                    registers.encode_bitmap_bit(state, pixel != 0);
-                    #[cfg(debug_assertions)]
-                    count_context_uses(&mut context_distribution, context as usize, 1);
-                    context = ((context << 1) & 0xf7ee)
-                        | ((above2 >> 52) as u16 & 0x0800)
-                        | ((above1 >> 59) as u16 & 0x0010)
-                        | pixel;
-                    above2 <<= 1;
-                    above1 <<= 1;
-                    pixels <<= 1;
-                }
+                let cx = generic_pixel_context(
+                    template,
+                    &masked,
+                    width,
+                    words_per_row,
+                    y,
+                    x as isize,
+                    at,
+                );
+                let pixel = sample_packed_word(&masked, words_per_row, width, x as isize, y as isize);
+                registers.encode_bitmap_bit(&mut contexts[cx], pixel != 0);
             }
-
-            #[cfg(debug_assertions)]
-            log::trace!("Finished encoding line {}/{}", y + 1, height);
         }
 
         Ok(())
@@ -882,18 +951,8 @@ impl Jbig2ArithCoder {
 
     /// Encodes a refinement region using the JBIG2 generic refinement procedure (§6.3).
     ///
-    /// The target bitmap is encoded pixel-by-pixel using a 13-bit context formed
-    /// from 3 already-coded target pixels + 9 reference pixels (3×3 neighbourhood)
-    /// + 1 adaptive template (AT) pixel from the reference. This matches the
-    /// GRTEMPLATE=0 context layout from T.88 Table 12, verified against jbig2dec.
-    ///
-    /// # Arguments
-    /// * `target` - The bitmap to encode (the actual instance glyph)
-    /// * `reference` - The prototype/dictionary symbol used as predictor
-    /// * `grdx` - Horizontal offset: reference pos = target pos − (grdx, grdy)
-    /// * `grdy` - Vertical offset
-    /// * `template` - GRTEMPLATE (0 or 1). Only 0 is implemented.
-    /// * `grat` - Adaptive template pixel offsets; for GRTEMPLATE=0 supply one (x,y) pair
+    /// Supports both `GRTEMPLATE = 0` (13-bit context with `GRAT1` target AT)
+    /// and `GRTEMPLATE = 1` (10-bit context, T.88 Figure 13).
     pub fn encode_refinement_region(
         &mut self,
         target: &crate::jbig2sym::BitImage,
@@ -903,35 +962,19 @@ impl Jbig2ArithCoder {
         template: u8,
         grat: &[(i8, i8)],
     ) -> Result<()> {
-        // GRTEMPLATE=0: 13-bit context → 8192 possible contexts
-        // Context bit layout (matching jbig2dec for interoperability):
-        //   bit  0: ref(rx-1, ry-1)    upper-left in reference
-        //   bit  1: ref(rx,   ry-1)    upper-center
-        //   bit  2: ref(rx+1, ry-1)    upper-right
-        //   bit  3: ref(rx-1, ry)      middle-left
-        //   bit  4: ref(rx,   ry)      center (the prediction pixel)
-        //   bit  5: ref(rx+1, ry)      middle-right
-        //   bit  6: target(x-1, y)     left (already coded)
-        //   bit  7: ref(rx-1, ry+1)    lower-left
-        //   bit  8: ref(rx,   ry+1)    lower-center
-        //   bit  9: ref(rx+1, ry+1)    lower-right
-        //   bit 10: target(x+1, y-1)   above-right (already coded)
-        //   bit 11: target(x, y-1)     above (already coded)
-        //   bit 12: target AT pixel    adaptive template (GRAT1, nominal (-1,-1))
-        //
-        // T.88 §6.3.5.3 Figure 12: GRTEMPLATE=0 has TWO adaptive pixels — GRAT1 in
-        // the already-coded (target/GRREG) bitmap and GRAT2 in the reference. With
-        // nominal AT = (-1,-1), GRAT2 coincides with the fixed reference pixel at
-        // (rx-1, ry-1) (bit 0), so the distinct 13th pixel is the *target* GRAT1 at
-        // (x-1, y-1). Reading bit 12 from the reference instead duplicates a
-        // reference pixel and omits the target AT pixel, which mismatches jbig2dec's
-        // context (blank decode + arithmetic desync).
+        if template > 1 {
+            return Err(anyhow!("unsupported refinement template {}", template));
+        }
+        if template == 1 {
+            self.encode_refinement_region_t1(target, reference, grdx, grdy);
+            return Ok(());
+        }
 
         let grat_x = grat.first().map_or(-1i32, |g| i32::from(g.0));
         let grat_y = grat.first().map_or(-1i32, |g| i32::from(g.1));
         // With the nominal AT the 13th pixel is target(x-1, y-1), which is the
         // bit 11 value of the previous column; any other AT is read per pixel.
-        let nominal_at = template == 0 && grat_x == -1 && grat_y == -1;
+        let nominal_at = grat_x == -1 && grat_y == -1;
         let (target_width, target_height) = (target.width, target.height);
         let reference_width = reference.width;
         let target_row = |y: i32| -> Option<&[u32]> {
@@ -981,10 +1024,8 @@ impl Jbig2ArithCoder {
             for x in 0..target_width as i32 {
                 let at = if nominal_at {
                     at_previous
-                } else if template == 0 {
-                    bit(target_at, target_width, x.wrapping_add(grat_x))
                 } else {
-                    0
+                    bit(target_at, target_width, x.wrapping_add(grat_x))
                 };
                 let cx = window_above
                     | (window_middle << 3)
@@ -1013,6 +1054,74 @@ impl Jbig2ArithCoder {
         Ok(())
     }
 
+    /// Encodes a refinement region using GRTEMPLATE = 1 (10-bit context, T.88 Figure 13).
+    fn encode_refinement_region_t1(
+        &mut self,
+        target: &crate::jbig2sym::BitImage,
+        reference: &crate::jbig2sym::BitImage,
+        grdx: i32,
+        grdy: i32,
+    ) {
+        let (target_width, target_height) = (target.width, target.height);
+        let reference_width = reference.width;
+        let target_row = |y: i32| -> Option<&[u32]> {
+            ((y as u32) < target_height as u32).then(|| target.row_words(y as usize))
+        };
+        let reference_row = |y: i32| -> Option<&[u32]> {
+            ((y as u32) < reference.height as u32).then(|| reference.row_words(y as usize))
+        };
+        #[inline(always)]
+        fn bit(row: Option<&[u32]>, width: usize, x: i32) -> usize {
+            match row {
+                Some(words) if (x as u32) < width as u32 => {
+                    ((words[(x >> 5) as usize] >> (31 - (x & 31))) & 1) as usize
+                }
+                _ => 0,
+            }
+        }
+
+        for y in 0..target_height as i32 {
+            let ry = y.wrapping_sub(grdy);
+            let above = reference_row(ry.wrapping_sub(1));
+            let middle = reference_row(ry);
+            let below = reference_row(ry.wrapping_add(1));
+            let target_above = target_row(y.wrapping_sub(1));
+            let row = target_row(y);
+
+            let rx0 = 0i32.wrapping_sub(grdx);
+            let window_msb = |line: Option<&[u32]>| -> usize {
+                (bit(line, reference_width, rx0.wrapping_sub(1)) << 2)
+                    | (bit(line, reference_width, rx0) << 1)
+                    | bit(line, reference_width, rx0.wrapping_add(1))
+            };
+            let mut r_prev = window_msb(above);
+            let mut r_cur = window_msb(middle);
+            let mut r_next = window_msb(below);
+            let mut t_prev =
+                (bit(target_above, target_width, 0) << 1) | bit(target_above, target_width, 1);
+            let mut t_left = 0usize;
+
+            for x in 0..target_width as i32 {
+                let cx = t_left
+                    | (t_prev << 1)
+                    | ((r_next & 3) << 4)
+                    | (r_cur << 6)
+                    | (((r_prev >> 1) & 1) << 9);
+                let pixel = bit(row, target_width, x) != 0;
+                let next_state =
+                    self.encode_bit_with_state_idx(self.refinement_contexts[cx], pixel);
+                self.refinement_contexts[cx] = next_state;
+
+                let rx = x.wrapping_sub(grdx).wrapping_add(2);
+                t_left = pixel as usize;
+                r_prev = ((r_prev << 1) & 7) | bit(above, reference_width, rx);
+                r_cur = ((r_cur << 1) & 7) | bit(middle, reference_width, rx);
+                r_next = ((r_next << 1) & 7) | bit(below, reference_width, rx);
+                t_prev = ((t_prev << 1) & 7) | bit(target_above, target_width, x.wrapping_add(2));
+            }
+        }
+    }
+
     /// The per-pixel context formation the windowed coder replaced. Test
     /// oracle only: thirteen bounded reads per pixel.
     #[cfg(test)]
@@ -1032,27 +1141,43 @@ impl Jbig2ArithCoder {
                 let rx = x.wrapping_sub(grdx);
                 let ry = y.wrapping_sub(grdy);
                 let mut cx: usize = 0;
-                cx |= reference.get_pixel_safely(rx.wrapping_sub(1), ry.wrapping_sub(1)) as usize;
-                cx |= (reference.get_pixel_safely(rx, ry.wrapping_sub(1)) as usize) << 1;
-                cx |= (reference.get_pixel_safely(rx.wrapping_add(1), ry.wrapping_sub(1)) as usize)
-                    << 2;
-                cx |= (reference.get_pixel_safely(rx.wrapping_sub(1), ry) as usize) << 3;
-                cx |= (reference.get_pixel_safely(rx, ry) as usize) << 4;
-                cx |= (reference.get_pixel_safely(rx.wrapping_add(1), ry) as usize) << 5;
-                cx |= (target.get_pixel_safely(x.wrapping_sub(1), y) as usize) << 6;
-                cx |= (reference.get_pixel_safely(rx.wrapping_sub(1), ry.wrapping_add(1)) as usize)
-                    << 7;
-                cx |= (reference.get_pixel_safely(rx, ry.wrapping_add(1)) as usize) << 8;
-                cx |= (reference.get_pixel_safely(rx.wrapping_add(1), ry.wrapping_add(1)) as usize)
-                    << 9;
-                cx |= (target.get_pixel_safely(x + 1, y - 1) as usize) << 10;
-                cx |= (target.get_pixel_safely(x, y - 1) as usize) << 11;
                 if template == 0 {
+                    cx |= reference.get_pixel_safely(rx.wrapping_sub(1), ry.wrapping_sub(1)) as usize;
+                    cx |= (reference.get_pixel_safely(rx, ry.wrapping_sub(1)) as usize) << 1;
+                    cx |= (reference.get_pixel_safely(rx.wrapping_add(1), ry.wrapping_sub(1))
+                        as usize)
+                        << 2;
+                    cx |= (reference.get_pixel_safely(rx.wrapping_sub(1), ry) as usize) << 3;
+                    cx |= (reference.get_pixel_safely(rx, ry) as usize) << 4;
+                    cx |= (reference.get_pixel_safely(rx.wrapping_add(1), ry) as usize) << 5;
+                    cx |= (target.get_pixel_safely(x.wrapping_sub(1), y) as usize) << 6;
+                    cx |= (reference.get_pixel_safely(rx.wrapping_sub(1), ry.wrapping_add(1))
+                        as usize)
+                        << 7;
+                    cx |= (reference.get_pixel_safely(rx, ry.wrapping_add(1)) as usize) << 8;
+                    cx |= (reference.get_pixel_safely(rx.wrapping_add(1), ry.wrapping_add(1))
+                        as usize)
+                        << 9;
+                    cx |= (target.get_pixel_safely(x + 1, y - 1) as usize) << 10;
+                    cx |= (target.get_pixel_safely(x, y - 1) as usize) << 11;
                     cx |= (target.get_pixel_safely(
                         x.wrapping_add(grat_x as i32),
                         y.wrapping_add(grat_y as i32),
                     ) as usize)
                         << 12;
+                } else {
+                    cx |= target.get_pixel_safely(x.wrapping_sub(1), y) as usize;
+                    cx |= (target.get_pixel_safely(x + 1, y - 1) as usize) << 1;
+                    cx |= (target.get_pixel_safely(x, y - 1) as usize) << 2;
+                    cx |= (target.get_pixel_safely(x - 1, y - 1) as usize) << 3;
+                    cx |= (reference.get_pixel_safely(rx.wrapping_add(1), ry.wrapping_add(1))
+                        as usize)
+                        << 4;
+                    cx |= (reference.get_pixel_safely(rx, ry.wrapping_add(1)) as usize) << 5;
+                    cx |= (reference.get_pixel_safely(rx.wrapping_add(1), ry) as usize) << 6;
+                    cx |= (reference.get_pixel_safely(rx, ry) as usize) << 7;
+                    cx |= (reference.get_pixel_safely(rx.wrapping_sub(1), ry) as usize) << 8;
+                    cx |= (reference.get_pixel_safely(rx, ry.wrapping_sub(1)) as usize) << 9;
                 }
                 let pixel = target.get_pixel_safely(x, y) != 0;
                 let next_state =
@@ -1254,6 +1379,598 @@ impl ArithRegisters {
     }
 }
 
+#[inline(always)]
+fn tail_word_mask(width: usize) -> u32 {
+    match width & 31 {
+        0 => u32::MAX,
+        bits => u32::MAX << (32 - bits),
+    }
+}
+
+#[inline(always)]
+fn masked_word(line: &[u32], index: usize, words_per_row: usize, tail_mask: u32) -> u32 {
+    let value = line.get(index).copied().unwrap_or(0);
+    if index + 1 == words_per_row {
+        value & tail_mask
+    } else {
+        value
+    }
+}
+
+#[inline(always)]
+fn sample_packed_word(
+    packed: &[u32],
+    words_per_row: usize,
+    width: usize,
+    x: isize,
+    y: isize,
+) -> u32 {
+    if x < 0 || y < 0 || (x as usize) >= width {
+        return 0;
+    }
+    let xu = x as usize;
+    let yu = y as usize;
+    let idx = yu * words_per_row + (xu >> 5);
+    let Some(&word) = packed.get(idx) else {
+        return 0;
+    };
+    (word >> (31 - (xu & 31))) & 1
+}
+
+fn generic_pixel_context(
+    template: u8,
+    packed: &[u32],
+    width: usize,
+    words_per_row: usize,
+    y: usize,
+    xi: isize,
+    at: &[(i8, i8); 4],
+) -> usize {
+    let yi = y as isize;
+    let causal = |dx: isize, dy: isize| -> usize {
+        if dy > 0 || (dy == 0 && dx >= 0) {
+            return 0;
+        }
+        sample_packed_word(packed, words_per_row, width, xi + dx, yi + dy) as usize
+    };
+    let a1 = (at[0].0 as isize, at[0].1 as isize);
+    match template {
+        0 => {
+            let a2 = (at[1].0 as isize, at[1].1 as isize);
+            let a3 = (at[2].0 as isize, at[2].1 as isize);
+            let a4 = (at[3].0 as isize, at[3].1 as isize);
+            (causal(a4.0, a4.1) << 15)
+                | (causal(-1, -2) << 14)
+                | (causal(0, -2) << 13)
+                | (causal(1, -2) << 12)
+                | (causal(a3.0, a3.1) << 11)
+                | (causal(a2.0, a2.1) << 10)
+                | (causal(-2, -1) << 9)
+                | (causal(-1, -1) << 8)
+                | (causal(0, -1) << 7)
+                | (causal(1, -1) << 6)
+                | (causal(2, -1) << 5)
+                | (causal(a1.0, a1.1) << 4)
+                | (causal(-4, 0) << 3)
+                | (causal(-3, 0) << 2)
+                | (causal(-2, 0) << 1)
+                | causal(-1, 0)
+        }
+        1 => {
+            causal(-1, 0)
+                | (causal(-2, 0) << 1)
+                | (causal(-3, 0) << 2)
+                | (causal(a1.0, a1.1) << 3)
+                | (causal(2, -1) << 4)
+                | (causal(1, -1) << 5)
+                | (causal(0, -1) << 6)
+                | (causal(-1, -1) << 7)
+                | (causal(-2, -1) << 8)
+                | (causal(2, -2) << 9)
+                | (causal(1, -2) << 10)
+                | (causal(0, -2) << 11)
+                | (causal(-1, -2) << 12)
+        }
+        2 => {
+            causal(-1, 0)
+                | (causal(-2, 0) << 1)
+                | (causal(a1.0, a1.1) << 2)
+                | (causal(1, -1) << 3)
+                | (causal(0, -1) << 4)
+                | (causal(-1, -1) << 5)
+                | (causal(-2, -1) << 6)
+                | (causal(1, -2) << 7)
+                | (causal(0, -2) << 8)
+                | (causal(-1, -2) << 9)
+        }
+        _ => {
+            causal(-1, 0)
+                | (causal(-2, 0) << 1)
+                | (causal(-3, 0) << 2)
+                | (causal(-4, 0) << 3)
+                | (causal(a1.0, a1.1) << 4)
+                | (causal(1, -1) << 5)
+                | (causal(0, -1) << 6)
+                | (causal(-1, -1) << 7)
+                | (causal(-2, -1) << 8)
+                | (causal(-3, -1) << 9)
+        }
+    }
+}
+
+struct GenericGeometry {
+    bits: u32,
+    has_p2: bool,
+    p2_lsb: u32,
+    r2: u32,
+    p1_lsb: u32,
+    r1: u32,
+    at_bits: [u32; 4],
+    at_count: usize,
+    sltp: usize,
+}
+
+const fn generic_geometry(template: u8) -> GenericGeometry {
+    match template {
+        0 => GenericGeometry {
+            bits: 16,
+            has_p2: true,
+            p2_lsb: 11,
+            r2: 2,
+            p1_lsb: 4,
+            r1: 3,
+            at_bits: [4, 10, 11, 15],
+            at_count: 4,
+            sltp: 0x9B25,
+        },
+        1 => GenericGeometry {
+            bits: 13,
+            has_p2: true,
+            p2_lsb: 9,
+            r2: 2,
+            p1_lsb: 3,
+            r1: 3,
+            at_bits: [3, 0, 0, 0],
+            at_count: 1,
+            sltp: 0x0795,
+        },
+        2 => GenericGeometry {
+            bits: 10,
+            has_p2: true,
+            p2_lsb: 7,
+            r2: 1,
+            p1_lsb: 2,
+            r1: 2,
+            at_bits: [2, 0, 0, 0],
+            at_count: 1,
+            sltp: 0x00E5,
+        },
+        _ => GenericGeometry {
+            bits: 10,
+            has_p2: false,
+            p2_lsb: 0,
+            r2: 0,
+            p1_lsb: 4,
+            r1: 2,
+            at_bits: [4, 0, 0, 0],
+            at_count: 1,
+            sltp: 0x0195,
+        },
+    }
+}
+
+#[derive(Clone, Copy)]
+enum AtSource {
+    Zero,
+    Row(usize),
+    Current(u32),
+    CurrentFar(u32),
+}
+
+#[inline(always)]
+fn row_window_masked(row: &[u32], start: isize, words_per_row: usize, tail_mask: u32) -> u32 {
+    let wi = start.div_euclid(32);
+    let off = start.rem_euclid(32) as u32;
+    let get = |i: isize| -> u32 {
+        if i < 0 {
+            0
+        } else {
+            masked_word(row, i as usize, words_per_row, tail_mask)
+        }
+    };
+    let hi = get(wi);
+    if off == 0 {
+        hi
+    } else {
+        (hi << off) | (get(wi + 1) >> (32 - off))
+    }
+}
+
+#[inline(always)]
+fn at_source_for_row((dx, dy): (i16, i8), y: usize) -> AtSource {
+    let dx = dx as isize;
+    let dy = dy as isize;
+    if dy < 0 {
+        let yy = y as isize + dy;
+        return if yy < 0 {
+            AtSource::Zero
+        } else {
+            AtSource::Row(yy as usize)
+        };
+    }
+    if dy == 0 && dx < 0 {
+        let dist = (-dx) as u32;
+        return if dist <= 128 {
+            AtSource::Current(dist)
+        } else {
+            AtSource::CurrentFar(dist)
+        };
+    }
+    AtSource::Zero
+}
+
+#[inline]
+fn build_at_sources(at: &[(i16, i8); 4], at_count: usize, y: usize) -> ([AtSource; 4], bool) {
+    let mut srcs = [AtSource::Zero; 4];
+    let mut any_current = false;
+    for k in 0..at_count {
+        let src = at_source_for_row(at[k], y);
+        any_current |= matches!(src, AtSource::Current(_));
+        srcs[k] = src;
+    }
+    (srcs, any_current)
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn init_at_windows(
+    at_src: &[AtSource; 4],
+    at: &[(i16, i8); 4],
+    at_count: usize,
+    packed: &[u32],
+    cur_row: &[u32],
+    words_per_row: usize,
+    tail_mask: u32,
+    block: usize,
+) -> [u32; 4] {
+    let mut wins = [0u32; 4];
+    for k in 0..at_count {
+        wins[k] = match at_src[k] {
+            AtSource::Row(yy) => {
+                let row = &packed[yy * words_per_row..(yy + 1) * words_per_row];
+                let start = (block * 32) as isize + at[k].0 as isize;
+                row_window_masked(row, start, words_per_row, tail_mask)
+            }
+            AtSource::CurrentFar(dist) => {
+                let start = (block * 32) as isize - dist as isize;
+                row_window_masked(cur_row, start, words_per_row, tail_mask)
+            }
+            AtSource::Zero | AtSource::Current(_) => 0,
+        };
+    }
+    wins
+}
+
+#[inline(always)]
+fn general_ctx(
+    ctx: u32,
+    at_mask: u32,
+    at_count: usize,
+    at_bits: &[u32; 4],
+    at_src: &[AtSource; 4],
+    at_win: &[u32; 4],
+    hist: u128,
+) -> u32 {
+    let mut a = 0u32;
+    for k in 0..at_count {
+        let bit = match at_src[k] {
+            AtSource::Zero => 0,
+            AtSource::Row(_) | AtSource::CurrentFar(_) => at_win[k] >> 31,
+            AtSource::Current(sh) => ((hist >> (sh - 1)) & 1) as u32,
+        };
+        a |= bit << at_bits[k];
+    }
+    (ctx & !at_mask) | a
+}
+
+#[inline(always)]
+fn shift_at_state(
+    at_win: &mut [u32; 4],
+    at_count: usize,
+    hist: &mut u128,
+    any_current: bool,
+    pixel: u32,
+) {
+    for w in at_win.iter_mut().take(at_count) {
+        *w <<= 1;
+    }
+    if any_current {
+        *hist = (*hist << 1) | u128::from(pixel);
+    }
+}
+
+fn row_equals_prev(packed: &[u32], y: usize, words_per_row: usize, tail_mask: u32) -> bool {
+    let row = &packed[y * words_per_row..(y + 1) * words_per_row];
+    let last = words_per_row - 1;
+    if y == 0 {
+        return row[..last].iter().all(|&w| w == 0) && (row[last] & tail_mask) == 0;
+    }
+    let prev = &packed[(y - 1) * words_per_row..y * words_per_row];
+    row[..last] == prev[..last] && (row[last] & tail_mask) == (prev[last] & tail_mask)
+}
+
+#[inline]
+fn encode_tpgdon_row(
+    registers: &mut ArithRegisters,
+    contexts: &mut [u32; JBIG2_MAX_CTX],
+    sltp_ctx: usize,
+    packed: &[u32],
+    y: usize,
+    words_per_row: usize,
+    tail_mask: u32,
+    ltp: &mut bool,
+) -> bool {
+    let same = row_equals_prev(packed, y, words_per_row, tail_mask);
+    let sltp = same ^ *ltp;
+    registers.encode_bitmap_bit(&mut contexts[sltp_ctx], sltp);
+    *ltp = same;
+    same
+}
+
+fn encode_generic_t0_nominal(
+    registers: &mut ArithRegisters,
+    contexts: &mut [u32; JBIG2_MAX_CTX],
+    packed: &[u32],
+    width: usize,
+    height: usize,
+) {
+    let words_per_row = width.div_ceil(32);
+    let tail_mask = tail_word_mask(width);
+
+    #[cfg(debug_assertions)]
+    let mut context_distribution: HashMap<usize, usize> = HashMap::new();
+    #[cfg(debug_assertions)]
+    let mut last_reported_progress = -1;
+
+    for y in 0..height {
+        #[cfg(debug_assertions)]
+        report_encoding_progress(
+            y,
+            height,
+            &mut last_reported_progress,
+            &mut context_distribution,
+        );
+
+        let row = &packed[y * words_per_row..(y + 1) * words_per_row];
+        let prev1 = if y > 0 {
+            Some(&packed[(y - 1) * words_per_row..y * words_per_row])
+        } else {
+            None
+        };
+        let prev2 = if y > 1 {
+            Some(&packed[(y - 2) * words_per_row..(y - 1) * words_per_row])
+        } else {
+            None
+        };
+
+        let word = |line: Option<&[u32]>, index: usize| -> u32 {
+            let value = line.and_then(|line| line.get(index)).copied().unwrap_or(0);
+            if index + 1 == words_per_row {
+                value & tail_mask
+            } else {
+                value
+            }
+        };
+        let mut context =
+            (((word(prev2, 0) >> 29) as u16) << 11) | (((word(prev1, 0) >> 28) as u16) << 4);
+        for block in 0..words_per_row {
+            let mut pixels = row[block];
+            let mut above2 =
+                (((word(prev2, block) as u64) << 32) | word(prev2, block + 1) as u64) << 3;
+            let mut above1 =
+                (((word(prev1, block) as u64) << 32) | word(prev1, block + 1) as u64) << 4;
+            let count = (width - block * 32).min(32);
+            if context == 0 && pixels == 0 && (above1 >> 32) == 0 && (above2 >> 32) == 0 {
+                registers.encode_zero_run(&mut contexts[0], count);
+                #[cfg(debug_assertions)]
+                count_context_uses(&mut context_distribution, 0, count);
+                continue;
+            }
+            for _ in 0..count {
+                let pixel = (pixels >> 31) as u16;
+                let state = &mut contexts[context as usize];
+                registers.encode_bitmap_bit(state, pixel != 0);
+                #[cfg(debug_assertions)]
+                count_context_uses(&mut context_distribution, context as usize, 1);
+                context = ((context << 1) & 0xf7ee)
+                    | ((above2 >> 52) as u16 & 0x0800)
+                    | ((above1 >> 59) as u16 & 0x0010)
+                    | pixel;
+                above2 <<= 1;
+                above1 <<= 1;
+                pixels <<= 1;
+            }
+        }
+
+        #[cfg(debug_assertions)]
+        log::trace!("Finished encoding line {}/{}", y + 1, height);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_generic_windowed<const T: u8, const GENERAL: bool>(
+    registers: &mut ArithRegisters,
+    contexts: &mut [u32; JBIG2_MAX_CTX],
+    packed: &[u32],
+    width: usize,
+    height: usize,
+    at: &[(i16, i8); 4],
+    tpgdon: bool,
+) {
+    let g = const { generic_geometry(T) };
+    let full: u32 = (1u32 << g.bits) - 1;
+    let keep: u32 =
+        full & !1 & !(1u32 << g.p1_lsb) & if g.has_p2 { !(1u32 << g.p2_lsb) } else { !0 };
+    let mut at_mask = 0u32;
+    for &bit in g.at_bits.iter().take(g.at_count) {
+        at_mask |= 1u32 << bit;
+    }
+
+    let words_per_row = width.div_ceil(32);
+    let tail_mask = tail_word_mask(width);
+    let mut ltp = false;
+
+    for y in 0..height {
+        if tpgdon
+            && encode_tpgdon_row(
+                registers,
+                contexts,
+                g.sltp,
+                packed,
+                y,
+                words_per_row,
+                tail_mask,
+                &mut ltp,
+            )
+        {
+            continue;
+        }
+
+        let row = &packed[y * words_per_row..(y + 1) * words_per_row];
+        let prev1: &[u32] = if y >= 1 {
+            &packed[(y - 1) * words_per_row..y * words_per_row]
+        } else {
+            &[]
+        };
+        let prev2: &[u32] = if g.has_p2 && y >= 2 {
+            &packed[(y - 2) * words_per_row..(y - 1) * words_per_row]
+        } else {
+            &[]
+        };
+
+        let (at_src, any_current) = if GENERAL {
+            build_at_sources(at, g.at_count, y)
+        } else {
+            ([AtSource::Zero; 4], false)
+        };
+        let mut hist: u128 = 0;
+
+        let w1_first = masked_word(prev1, 0, words_per_row, tail_mask);
+        let w2_first = masked_word(prev2, 0, words_per_row, tail_mask);
+        let mut ctx: u32 = ((w1_first >> (31 - g.r1)) << g.p1_lsb)
+            | if g.has_p2 {
+                (w2_first >> (31 - g.r2)) << g.p2_lsb
+            } else {
+                0
+            };
+
+        for block in 0..words_per_row {
+            let mut pixels = masked_word(row, block, words_per_row, tail_mask);
+            let w1n = masked_word(prev1, block + 1, words_per_row, tail_mask);
+            let w2n = masked_word(prev2, block + 1, words_per_row, tail_mask);
+            let mut above1 =
+                (((masked_word(prev1, block, words_per_row, tail_mask) as u64) << 32) | w1n as u64)
+                    << (g.r1 + 1);
+            let mut above2 = if g.has_p2 {
+                (((masked_word(prev2, block, words_per_row, tail_mask) as u64) << 32) | w2n as u64)
+                    << (g.r2 + 1)
+            } else {
+                0
+            };
+            let count = (width - block * 32).min(32);
+
+            if !GENERAL
+                && ctx == 0
+                && pixels == 0
+                && (above1 >> 32) == 0
+                && (!g.has_p2 || (above2 >> 32) == 0)
+            {
+                registers.encode_zero_run(&mut contexts[0], count);
+                continue;
+            }
+
+            let mut at_win = if GENERAL {
+                init_at_windows(
+                    &at_src,
+                    at,
+                    g.at_count,
+                    packed,
+                    row,
+                    words_per_row,
+                    tail_mask,
+                    block,
+                )
+            } else {
+                [0u32; 4]
+            };
+
+            for _ in 0..count {
+                let pixel = pixels >> 31;
+                encode_generic_windowed_pixel::<GENERAL>(
+                    registers,
+                    contexts,
+                    &mut ctx,
+                    keep,
+                    g.p1_lsb,
+                    g.p2_lsb,
+                    g.has_p2,
+                    at_mask,
+                    g.at_count,
+                    &g.at_bits,
+                    &at_src,
+                    &mut at_win,
+                    &mut hist,
+                    any_current,
+                    above1,
+                    above2,
+                    pixel,
+                );
+                above1 <<= 1;
+                above2 <<= 1;
+                pixels <<= 1;
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn encode_generic_windowed_pixel<const GENERAL: bool>(
+    registers: &mut ArithRegisters,
+    contexts: &mut [u32; JBIG2_MAX_CTX],
+    ctx: &mut u32,
+    keep: u32,
+    p1_lsb: u32,
+    p2_lsb: u32,
+    has_p2: bool,
+    at_mask: u32,
+    at_count: usize,
+    at_bits: &[u32; 4],
+    at_src: &[AtSource; 4],
+    at_win: &mut [u32; 4],
+    hist: &mut u128,
+    any_current: bool,
+    above1: u64,
+    above2: u64,
+    pixel: u32,
+) {
+    let eff_ctx = if GENERAL {
+        general_ctx(*ctx, at_mask, at_count, at_bits, at_src, at_win, *hist)
+    } else {
+        *ctx
+    };
+    registers.encode_bitmap_bit(&mut contexts[eff_ctx as usize], pixel != 0);
+    let next_p2 = if has_p2 {
+        ((above2 >> 63) as u32) << p2_lsb
+    } else {
+        0
+    };
+    *ctx = ((*ctx << 1) & keep) | (((above1 >> 63) as u32) << p1_lsb) | next_p2 | pixel;
+    if GENERAL {
+        shift_at_state(at_win, at_count, hist, any_current, pixel);
+    }
+}
+
 #[cfg(test)]
 mod refinement_window_tests {
     use super::Jbig2ArithCoder;
@@ -1391,6 +2108,292 @@ mod refinement_window_timing {
                 windowed.as_nanos() as f64 / pixels as f64,
                 reference.as_nanos() as f64 / pixels as f64,
                 windowed.as_secs_f64() / reference.as_secs_f64()
+            );
+        }
+    }
+}
+
+#[cfg(all(test, feature = "decode"))]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod template_roundtrip_tests {
+    use super::Jbig2ArithCoder;
+    use crate::decode::arith::ArithmeticDecoder;
+    use crate::decode::context::GENERIC_CONTEXT_COUNT;
+    use crate::decode::generic::{
+        GenericRegion, GenericScratch, NOMINAL_AT0, NOMINAL_AT1, decode_generic_bitmap_skip,
+        decode_generic_bitmap_wide_at, decode_generic_region,
+    };
+    use crate::decode::refinement::{
+        REFINEMENT_CONTEXT_COUNT, decode_refinement_region_templated,
+    };
+    use crate::jbig2sym::BitImage;
+    use crate::shared::bitmap::MonoBitmap;
+    use crate::shared::limits::DecodeLimits;
+    use crate::shared::mq_table::MqContext;
+
+    fn make_banded_image(seed: u64, w: u32, h: u32) -> BitImage {
+        let mut s = seed.wrapping_add(1);
+        let mut img = BitImage::new(w, h).unwrap();
+        let mut y = 0u32;
+        while y < h {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let band = 1 + ((s >> 8) % 3) as u32;
+            let mut row = vec![false; w as usize];
+            for cell in &mut row {
+                s = s.wrapping_mul(6364136223846793005).wrapping_add(1);
+                *cell = (s >> 33) % 3 == 0;
+            }
+            for _ in 0..band {
+                if y >= h {
+                    break;
+                }
+                for (x, &v) in row.iter().enumerate() {
+                    img.set(x as u32, y, v);
+                }
+                y += 1;
+            }
+        }
+        img
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn decode_test_region(
+        w: u32,
+        h: u32,
+        template: u8,
+        at: [(i16, i8); 4],
+        tpgdon: bool,
+        data: &[u8],
+        limits: &DecodeLimits,
+        ctx: &mut [MqContext],
+        scratch: &mut GenericScratch,
+    ) -> MonoBitmap {
+        if at[0].0 < -128 {
+            let mut dec = ArithmeticDecoder::new(data);
+            return decode_generic_bitmap_wide_at(
+                &mut dec, w, h, template, at, ctx, limits, scratch,
+            )
+            .unwrap();
+        }
+        let at8 = at.map(|(dx, dy)| (dx as i8, dy));
+        let region = GenericRegion {
+            width: w,
+            height: h,
+            x: 0,
+            y: 0,
+            comb_operator: 0,
+            mmr: false,
+            template,
+            tpgdon,
+            at: at8,
+            data,
+        };
+        decode_generic_region(&region, limits, ctx, scratch).unwrap()
+    }
+
+    fn verify_decoded_matches(
+        decoded: &MonoBitmap,
+        img: &BitImage,
+        w: u32,
+        h: u32,
+        label: &str,
+    ) {
+        for y in 0..h {
+            for x in 0..w {
+                assert_eq!(
+                    decoded.get(x, y),
+                    img.get(x, y),
+                    "{label} {w}x{h} at ({x},{y})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn generic_templates_0_to_3_custom_at_and_tpgdon_roundtrip() {
+        let limits = DecodeLimits::default();
+        let custom_ats: [(u8, [(i16, i8); 4]); 6] = [
+            (0, NOMINAL_AT0.map(|(x, y)| (i16::from(x), y))),
+            (0, [(-8, 0), (-3, -1), (2, -2), (-2, -2)]),
+            (0, [(-130, 0), (-3, -1), (2, -2), (-2, -2)]),
+            (1, [(-64, 0), (0, 0), (0, 0), (0, 0)]),
+            (2, [(NOMINAL_AT1[1].0 as i16, NOMINAL_AT1[1].1), (0, 0), (0, 0), (0, 0)]),
+            (3, [(-17, -2), (0, 0), (0, 0), (0, 0)]),
+        ];
+
+        for (case_idx, &(template, at)) in custom_ats.iter().enumerate() {
+            for tpgdon in [false, true] {
+                if tpgdon && at[0].0 < -128 {
+                    continue;
+                }
+                for &(w, h) in &[(1u32, 1u32), (17, 13), (65, 29), (260, 12)] {
+                    let img = make_banded_image(100 + case_idx as u64 + w as u64, w, h);
+                    let mut coder = Jbig2ArithCoder::new();
+                    coder
+                        .encode_generic_region_with_options(
+                            img.packed_words(),
+                            img.width,
+                            img.height,
+                            template,
+                            &at,
+                            tpgdon,
+                        )
+                        .unwrap();
+                    coder.flush_with_termination(true, true);
+
+                    let mut ctx = vec![MqContext::default(); GENERIC_CONTEXT_COUNT];
+                    let mut scratch = GenericScratch::default();
+                    let decoded = decode_test_region(
+                        w,
+                        h,
+                        template,
+                        at,
+                        tpgdon,
+                        coder.as_bytes(),
+                        &limits,
+                        &mut ctx,
+                        &mut scratch,
+                    );
+                    verify_decoded_matches(
+                        &decoded,
+                        &img,
+                        w,
+                        h,
+                        &format!("template={template} tpgdon={tpgdon}"),
+                    );
+                }
+            }
+        }
+    }
+
+    fn verify_skip_matches(
+        decoded: &MonoBitmap,
+        img: &BitImage,
+        skip: &BitImage,
+        w: u32,
+        h: u32,
+        template: u8,
+    ) {
+        for y in 0..h {
+            for x in 0..w {
+                let expected = if skip.get(x, y) {
+                    false
+                } else {
+                    img.get(x, y)
+                };
+                assert_eq!(
+                    decoded.get(x, y),
+                    expected,
+                    "skip mismatch template={template} ({x},{y})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn generic_skip_roundtrip_all_templates() {
+        let limits = DecodeLimits::default();
+        let (w, h) = (37u32, 19u32);
+        let img = make_banded_image(42, w, h);
+        let mut skip = BitImage::new(w, h).unwrap();
+        let mut skip_mono = MonoBitmap::new(w, h, false, &limits).unwrap();
+        for y in 0..h {
+            for x in 0..w {
+                if (x + y * 3) % 5 == 0 {
+                    skip.set(x, y, true);
+                    skip_mono.set(x, y, true);
+                }
+            }
+        }
+
+        for template in 0u8..=3 {
+            let at = match template {
+                0 | 1 => [(3, -1), (-3, -1), (2, -2), (-2, -2)],
+                _ => [(2, -1), (-3, -1), (2, -2), (-2, -2)],
+            };
+            let mut coder = Jbig2ArithCoder::new();
+            coder
+                .encode_generic_region_skip(
+                    img.packed_words(),
+                    img.width,
+                    img.height,
+                    template,
+                    &at,
+                    &skip,
+                )
+                .unwrap();
+            coder.flush_with_termination(true, true);
+
+            let mut dec = ArithmeticDecoder::new(coder.as_bytes());
+            let mut ctx = vec![MqContext::default(); GENERIC_CONTEXT_COUNT];
+            let mut scratch = GenericScratch::default();
+            let decoded = decode_generic_bitmap_skip(
+                &mut dec,
+                w,
+                h,
+                template,
+                at,
+                &mut ctx,
+                &limits,
+                &skip_mono,
+                &mut scratch,
+            )
+            .unwrap();
+            verify_skip_matches(&decoded, &img, &skip, w, h, template);
+        }
+    }
+
+    fn toggle_test_pixels(target: &mut BitImage, w: u32, h: u32) {
+        for y in 0..h {
+            for x in 0..w {
+                if (x * 7 + y * 11) % 13 == 0 {
+                    target.set(x, y, !target.get(x, y));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn refinement_template_1_roundtrip() {
+        let limits = DecodeLimits::default();
+        for &(w, h, grdx, grdy) in &[
+            (13u32, 17u32, 0i32, 0i32),
+            (35, 21, -2, 3),
+            (64, 15, 4, -1),
+        ] {
+            let reference = make_banded_image(777 + w as u64, w, h);
+            let mut target = reference.clone();
+            toggle_test_pixels(&mut target, w, h);
+            let mut enc = Jbig2ArithCoder::new();
+            enc.encode_refinement_region(&target, &reference, grdx, grdy, 1, &[])
+                .unwrap();
+            let bytes = enc.into_vec();
+
+            let ref_mono = MonoBitmap::from_bit_image(&reference, &limits).unwrap();
+            let mut dec = ArithmeticDecoder::new(&bytes);
+            let mut ctx = vec![MqContext::default(); REFINEMENT_CONTEXT_COUNT];
+            let decoded = decode_refinement_region_templated(
+                &mut dec,
+                &ref_mono,
+                w,
+                h,
+                grdx,
+                grdy,
+                1,
+                false,
+                (-1, -1),
+                (-1, -1),
+                &mut ctx,
+                &limits,
+            )
+            .unwrap();
+
+            verify_decoded_matches(
+                &decoded,
+                &target,
+                w,
+                h,
+                &format!("grtemplate=1 grd=({grdx},{grdy})"),
             );
         }
     }

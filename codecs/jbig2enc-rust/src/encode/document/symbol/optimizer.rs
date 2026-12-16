@@ -1,10 +1,15 @@
 //! Bounded counterfactual stream encodes for the explicit maximum-compression
 //! exact preset. Discovery is heuristic; acceptance uses serialized bytes of
 //! complete candidate streams, never a differing-pixel count as the final cost.
-use super::super::{Jbig2Encoder, SymbolCostTrial, SymbolOptimizationMetrics};
-use super::dictionary::plan_symbol_dictionary_layout;
+use super::super::{Jbig2Encoder, PageData, SymbolCostTrial, SymbolOptimizationMetrics};
+use super::dictionary::{
+    EncodedDictionarySegments, canonicalize_for_config, encode_symbol_dictionary_segments_staged,
+};
+use super::planning::{
+    GlobalDictBucket, GlobalDictPlan, plan_page_iaex_subset, planned_local_dict_segment_count,
+};
 use super::residual::MAX_RESIDUAL_REGIONS;
-use super::types::{PlannedDocument, PlannedPageLayout, RefinementPlan};
+use super::types::{PlannedDocument, PlannedPageLayout, RefinementPlan, SymbolDictLayout};
 use crate::jbig2classify::{
     FamilyBucketKey, compute_symbol_signature, family_bucket_key_for_symbol,
     family_bucket_neighbors,
@@ -213,25 +218,31 @@ impl<'a> Jbig2Encoder<'a> {
         policy: PdfDictionaryPolicy,
         include_header: bool,
     ) -> Result<Trial> {
-        let mut spans = vec![0; self.global_symbols.len()];
+        let mut spans = vec![0usize; self.global_symbols.len()];
+        let mut raw_spans = vec![0usize; self.global_symbols.len()];
         let page_references: Vec<BTreeSet<usize>> = self
             .pages
             .iter()
             .map(|page| {
-                let references: BTreeSet<_> = page
-                    .symbol_instances
-                    .iter()
-                    .filter_map(|instance| {
-                        choices[instance.symbol_index].reference(instance.symbol_index)
-                    })
-                    .collect();
+                let mut seen_raw = BTreeSet::new();
+                let mut references = BTreeSet::new();
+                for instance in &page.symbol_instances {
+                    seen_raw.insert(instance.symbol_index);
+                    if let Some(r) = choices[instance.symbol_index].reference(instance.symbol_index)
+                    {
+                        references.insert(r);
+                    }
+                }
                 for &symbol in &references {
                     spans[symbol] += 1;
+                }
+                for &symbol in &seen_raw {
+                    raw_spans[symbol] += 1;
                 }
                 references
             })
             .collect();
-        let globals: Vec<_> = spans
+        let base_globals: Vec<_> = spans
             .iter()
             .enumerate()
             .filter(|&(_, &span)| {
@@ -239,35 +250,27 @@ impl<'a> Jbig2Encoder<'a> {
             })
             .map(|(index, _)| index)
             .collect();
-        let mut global_positions = vec![u32::MAX; self.global_symbols.len()];
-        let mut global_segments = Vec::new();
-        let mut next = self.next_segment_number;
-        self.global_dict_segment_numbers.clear();
-        if !globals.is_empty() {
-            let symbols: Vec<_> = globals
+        let base_global_set: FxHashSet<usize> = base_globals.iter().copied().collect();
+        let refined_globals: Vec<usize> = if self.config.uses_v064_symbol_optimizations() {
+            choices
                 .iter()
-                .map(|&index| &self.global_symbols[index])
-                .collect();
-            let layout = plan_symbol_dictionary_layout(&symbols, &self.config, None)?;
-            let encoded = self.symbol_dictionary_for(&globals, &layout)?;
-            for (input, &position) in encoded.input_to_exported_pos.iter().enumerate() {
-                global_positions[globals[input]] = position;
-            }
-            self.global_dict_segment_numbers.push(next);
-            global_segments.push(Segment {
-                number: next,
-                seg_type: SegmentType::SymbolDictionary,
-                deferred_non_retain: false,
-                retain_flags: 0,
-                page_association_type: 2,
-                referred_to: vec![],
-                page: None,
-                payload: encoded.payload,
-            });
-            next += 1;
-        }
-        let global_count = globals.len() as u32;
-        let refinements: Vec<_> = choices
+                .enumerate()
+                .filter_map(|(sym, choice)| match *choice {
+                    Choice::Refinement { reference, .. }
+                        if base_global_set.contains(&reference)
+                            && (policy == PdfDictionaryPolicy::AllGlobal
+                                || raw_spans[sym] > 1) =>
+                    {
+                        Some(sym)
+                    }
+                    _ => None,
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        let mut refinements: Vec<_> = choices
             .iter()
             .map(|choice| match *choice {
                 Choice::Refinement { reference, dx, dy } => Some(RefinementPlan {
@@ -278,6 +281,19 @@ impl<'a> Jbig2Encoder<'a> {
                 _ => None,
             })
             .collect();
+
+        let mut global_segments = Vec::new();
+        let mut next = self.next_segment_number;
+        let global_plan = self.encode_trial_global_plan(
+            &base_globals,
+            &refined_globals,
+            choices,
+            &mut refinements,
+            &mut next,
+            &mut global_segments,
+        )?;
+        self.global_dict_segment_numbers = global_segments.iter().map(|s| s.number).collect();
+
         let mut pages = Vec::with_capacity(self.pages.len());
         let page_start = next;
         let mut local_count = 0;
@@ -296,18 +312,26 @@ impl<'a> Jbig2Encoder<'a> {
             } else {
                 page_index as u32 + 1
             };
-            let locals: Vec<_> = if policy == PdfDictionaryPolicy::SharedGlobalWithLocal {
+            let base_locals: Vec<_> = if policy == PdfDictionaryPolicy::SharedGlobalWithLocal {
                 references
                     .iter()
                     .copied()
-                    .filter(|&index| global_positions[index] == u32::MAX)
+                    .filter(|&index| global_plan.combined_sym_to_pos[index] == u32::MAX)
                     .collect()
             } else {
                 Vec::new()
             };
+            let (locals, local_dict_layout) = self.build_trial_local_dict_layout(
+                &self.pages[page_index],
+                &base_locals,
+                choices,
+                &global_plan.combined_sym_to_pos,
+                &mut refinements,
+            )?;
+
             let only_locals = references
                 .iter()
-                .all(|&index| global_positions[index] == u32::MAX);
+                .all(|&index| global_plan.combined_sym_to_pos[index] == u32::MAX);
             let use_generic_region = references.is_empty()
                 || (policy == PdfDictionaryPolicy::SharedGlobal && only_locals)
                 || (only_locals
@@ -327,7 +351,9 @@ impl<'a> Jbig2Encoder<'a> {
                 let generic = use_generic_region
                     || reference.is_none()
                     || (policy == PdfDictionaryPolicy::SharedGlobal
-                        && reference.is_some_and(|index| global_positions[index] == u32::MAX));
+                        && reference.is_some_and(|index| {
+                            global_plan.combined_sym_to_pos[index] == u32::MAX
+                        }));
                 if generic {
                     residual.insert(instance.symbol_index);
                     generic_instances += 1;
@@ -340,30 +366,38 @@ impl<'a> Jbig2Encoder<'a> {
                     exact_instances += 1;
                 }
             }
+            let residual_vec: Vec<usize> = residual.into_iter().collect();
             let page_info_segment_number = next;
             next += 1;
-            let local_dict_layout = if locals.is_empty() {
+            let iaex_subset = if use_generic_region {
                 None
             } else {
-                let symbols: Vec<_> = locals
-                    .iter()
-                    .map(|&index| &self.global_symbols[index])
-                    .collect();
-                Some(plan_symbol_dictionary_layout(&symbols, &self.config, None)?)
+                plan_page_iaex_subset(
+                    &self.pages[page_index],
+                    &residual_vec,
+                    &substitution_remaps,
+                    local_dict_layout.as_ref(),
+                    &global_plan,
+                    &self.config,
+                    self.pages.len(),
+                )
             };
-            let local_dict_segment_numbers = if locals.is_empty() {
-                Vec::new()
-            } else {
-                let number = next;
+            let local_seg_count = planned_local_dict_segment_count(
+                local_dict_layout.as_ref(),
+                iaex_subset.is_some(),
+                &self.config,
+            );
+            let mut local_dict_segment_numbers = Vec::with_capacity(local_seg_count);
+            for _ in 0..local_seg_count {
+                local_dict_segment_numbers.push(next);
                 next += 1;
-                vec![number]
-            };
+            }
             if !use_generic_region {
                 local_count += locals.len();
             }
             let region_segment_number = next;
             next += 1;
-            let residual_region_segment_number = if residual.is_empty() || use_generic_region {
+            let residual_region_segment_number = if residual_vec.is_empty() || use_generic_region {
                 None
             } else {
                 let number = next;
@@ -386,15 +420,20 @@ impl<'a> Jbig2Encoder<'a> {
                 residual_region_segment_number,
                 end_of_page_segment_number,
                 local_symbols: locals,
-                residual_symbols: residual.into_iter().collect(),
+                residual_symbols: residual_vec,
                 residual_anchor_remaps: substitution_remaps,
                 use_generic_region,
             };
             pages.push(
-                self.build_planned_page(&layout, &global_positions, global_count, &refinements)?
+                self.build_planned_page_with_plan(&layout, &global_plan, &refinements)?
                     .page,
             );
         }
+        let (global_bitmap_bytes, global_dictionary_pixels) =
+            super::super::resources::dictionary_storage(
+                &self.global_symbols,
+                &global_plan.combined_sym_to_pos,
+            );
         let document = PlannedDocument {
             file_header: include_header.then_some(FileHeader {
                 organisation_type: false,
@@ -414,16 +453,8 @@ impl<'a> Jbig2Encoder<'a> {
                 payload: vec![],
             }),
             next_segment_number: next + 1,
-            global_bitmap_bytes: super::super::resources::dictionary_storage(
-                &self.global_symbols,
-                &global_positions,
-            )
-            .0,
-            global_dictionary_pixels: super::super::resources::dictionary_storage(
-                &self.global_symbols,
-                &global_positions,
-            )
-            .1,
+            global_bitmap_bytes,
+            global_dictionary_pixels,
         };
         let mut count = ByteCount::default();
         if let Some(header) = &document.file_header {
@@ -451,13 +482,216 @@ impl<'a> Jbig2Encoder<'a> {
             document,
             feasible,
             bytes: count.0,
-            global_symbols: globals.len(),
+            global_symbols: base_globals.len() + refined_globals.len(),
             local_symbols: local_count,
             exact_instances,
             refined_instances,
             generic_instances,
             substituted_instances,
         })
+    }
+
+    fn encode_trial_global_plan(
+        &self,
+        base_globals: &[usize],
+        refined_globals: &[usize],
+        choices: &[Choice],
+        refinements: &mut [Option<RefinementPlan>],
+        next: &mut u32,
+        global_segments: &mut Vec<Segment>,
+    ) -> Result<GlobalDictPlan> {
+        if base_globals.is_empty() {
+            let empty_map = vec![u32::MAX; self.global_symbols.len()];
+            return Ok(GlobalDictPlan::from_single(None, &empty_map, 0));
+        }
+        let total_globals = base_globals.len() + refined_globals.len();
+        let (hot_bases, cold_bases) =
+            if self.config.uses_v064_symbol_optimizations() && total_globals > 64 {
+                let k_hot = if total_globals <= 128 { 32 } else { 64 };
+                let mut ranked = base_globals.to_vec();
+                ranked.sort_by_key(|&idx| {
+                    (
+                        std::cmp::Reverse(self.symbol_usage[idx]),
+                        std::cmp::Reverse(self.symbol_page_count[idx]),
+                        idx,
+                    )
+                });
+                let split = k_hot.min(ranked.len());
+                (ranked[..split].to_vec(), ranked[split..].to_vec())
+            } else {
+                (base_globals.to_vec(), Vec::new())
+            };
+
+        let hot_set: FxHashSet<usize> = hot_bases.iter().copied().collect();
+        let mut hot_refs = Vec::new();
+        let mut cold_refs = Vec::new();
+        for &sym in refined_globals {
+            if let Choice::Refinement { reference, .. } = choices[sym] {
+                if hot_set.contains(&reference) {
+                    hot_refs.push(sym);
+                } else {
+                    cold_refs.push(sym);
+                }
+            }
+        }
+
+        let hot_bucket = self.encode_trial_global_bucket(
+            &hot_bases,
+            &hot_refs,
+            choices,
+            refinements,
+            next,
+            global_segments,
+        )?;
+        let cold_bucket = if cold_bases.is_empty() && cold_refs.is_empty() {
+            None
+        } else {
+            Some(self.encode_trial_global_bucket(
+                &cold_bases,
+                &cold_refs,
+                choices,
+                refinements,
+                next,
+                global_segments,
+            )?)
+        };
+
+        let mut combined_sym_to_pos = vec![u32::MAX; self.global_symbols.len()];
+        for (idx, &pos) in hot_bucket.sym_to_pos.iter().enumerate() {
+            if pos != u32::MAX {
+                combined_sym_to_pos[idx] = pos;
+            }
+        }
+        let mut combined_exported_count = hot_bucket.exported_count;
+        if let Some(cold) = &cold_bucket {
+            for (idx, &pos) in cold.sym_to_pos.iter().enumerate() {
+                if pos != u32::MAX {
+                    combined_sym_to_pos[idx] = combined_exported_count + pos;
+                }
+            }
+            combined_exported_count += cold.exported_count;
+        }
+        Ok(GlobalDictPlan {
+            hot: Some(hot_bucket),
+            cold: cold_bucket,
+            combined_sym_to_pos,
+            combined_exported_count,
+        })
+    }
+
+    fn encode_trial_global_bucket(
+        &self,
+        bases: &[usize],
+        refs_in_bucket: &[usize],
+        choices: &[Choice],
+        refinements: &mut [Option<RefinementPlan>],
+        next: &mut u32,
+        global_segments: &mut Vec<Segment>,
+    ) -> Result<GlobalDictBucket> {
+        let mut bucket_indices = Vec::with_capacity(bases.len() + refs_in_bucket.len());
+        bucket_indices.extend_from_slice(bases);
+        bucket_indices.extend_from_slice(refs_in_bucket);
+        let symbols: Vec<_> = bucket_indices
+            .iter()
+            .map(|&index| &self.global_symbols[index])
+            .collect();
+
+        let staged = if refs_in_bucket.is_empty() {
+            let layout = SymbolDictLayout {
+                export_input_indices: canonicalize_for_config(&symbols, &self.config),
+                refinements: vec![None; symbols.len()],
+                ..Default::default()
+            };
+            let encoded = self.symbol_dictionary_for(&bucket_indices, &layout)?;
+            EncodedDictionarySegments {
+                payloads: vec![encoded.payload],
+                input_to_exported_pos: encoded.input_to_exported_pos,
+                exported_symbol_count: encoded.exported_symbol_count,
+            }
+        } else {
+            let layout =
+                build_trial_staged_layout(&bucket_indices, bases.len(), choices, &symbols, &self.config);
+            for &sym in refs_in_bucket {
+                refinements[sym] = None;
+            }
+            encode_symbol_dictionary_segments_staged(&symbols, &self.config, &layout)?
+        };
+
+        let mut sym_to_pos = vec![u32::MAX; self.global_symbols.len()];
+        for (input, &position) in staged.input_to_exported_pos.iter().enumerate() {
+            if position != u32::MAX {
+                sym_to_pos[bucket_indices[input]] = position;
+            }
+        }
+        let mut prev_seg: Option<u32> = None;
+        for payload in staged.payloads {
+            let seg_num = *next;
+            *next += 1;
+            let referred_to = prev_seg.map_or_else(Vec::new, |p| vec![p]);
+            global_segments.push(Segment {
+                number: seg_num,
+                seg_type: SegmentType::SymbolDictionary,
+                deferred_non_retain: false,
+                retain_flags: 0,
+                page_association_type: 2,
+                referred_to,
+                page: None,
+                payload,
+            });
+            prev_seg = Some(seg_num);
+        }
+        let text_ref_segment = prev_seg.unwrap_or(0);
+        Ok(GlobalDictBucket {
+            sym_to_pos,
+            exported_count: staged.exported_symbol_count,
+            text_ref_segment,
+        })
+    }
+
+    fn build_trial_local_dict_layout(
+        &self,
+        page: &PageData,
+        base_locals: &[usize],
+        choices: &[Choice],
+        global_positions: &[u32],
+        refinements: &mut [Option<RefinementPlan>],
+    ) -> Result<(Vec<usize>, Option<SymbolDictLayout>)> {
+        if base_locals.is_empty() {
+            return Ok((Vec::new(), None));
+        }
+        let base_set: FxHashSet<usize> = base_locals.iter().copied().collect();
+        let mut refined_set = BTreeSet::new();
+        if self.config.uses_v064_symbol_optimizations() {
+            for inst in &page.symbol_instances {
+                let s = inst.symbol_index;
+                if global_positions[s] == u32::MAX
+                    && let Choice::Refinement { reference, .. } = choices[s]
+                    && base_set.contains(&reference)
+                {
+                    refined_set.insert(s);
+                }
+            }
+        }
+        let mut all_locals = base_locals.to_vec();
+        all_locals.extend(refined_set.iter().copied());
+        let symbols: Vec<_> = all_locals
+            .iter()
+            .map(|&index| &self.global_symbols[index])
+            .collect();
+        if refined_set.is_empty() {
+            let layout = SymbolDictLayout {
+                export_input_indices: canonicalize_for_config(&symbols, &self.config),
+                refinements: vec![None; symbols.len()],
+                ..Default::default()
+            };
+            return Ok((all_locals, Some(layout)));
+        }
+        for &sym in &refined_set {
+            refinements[sym] = None;
+        }
+        let layout =
+            build_trial_staged_layout(&all_locals, base_locals.len(), choices, &symbols, &self.config);
+        Ok((all_locals, Some(layout)))
     }
 
     pub(crate) fn plan_optimized_exact_document(
@@ -483,7 +717,7 @@ impl<'a> Jbig2Encoder<'a> {
             .iter()
             .map(|trial| trial.encoded_bytes)
             .min()
-            .unwrap();
+            .unwrap_or(best.bytes);
 
         let (buckets, keys) = self.candidate_family_buckets();
         let mut targets: Vec<_> = (0..self.global_symbols.len()).collect();
@@ -530,6 +764,7 @@ impl<'a> Jbig2Encoder<'a> {
             calibration: CostCalibration::default(),
         };
         self.run_family_trials(&mut search, &near_candidates, limit, include_header)?;
+        self.run_cliff_eviction_trials(&mut search, limit, include_header)?;
         self.run_target_trials(
             &mut search,
             targets,
@@ -608,7 +843,7 @@ impl<'a> Jbig2Encoder<'a> {
                 best = Some(trial);
             }
         }
-        Ok(best.expect("three dictionary control trials"))
+        best.ok_or_else(|| anyhow::anyhow!("three dictionary control trials produced no result"))
     }
 
     /// Buckets the symbols eligible for fuzzy comparison by family key, and
@@ -872,6 +1107,120 @@ impl<'a> Jbig2Encoder<'a> {
         Ok(())
     }
 
+    /// Batch `k=1` singleton eviction across `2^b -> 2^b` `IAID` cliff crossings
+    /// and tiny low-value singletons (S7).
+    fn run_cliff_eviction_trials(
+        &mut self,
+        search: &mut TrialSearch,
+        limit: usize,
+        include_header: bool,
+    ) -> Result<()> {
+        if search.report.trials.len() >= limit.saturating_sub(1) {
+            return Ok(());
+        }
+        let referenced = referenced_symbols(&search.choices);
+        let dict_count = if self.config.uses_v064_symbol_optimizations() {
+            search
+                .choices
+                .iter()
+                .filter(|c| matches!(c, Choice::Dictionary | Choice::Refinement { .. }))
+                .count()
+        } else {
+            search
+                .choices
+                .iter()
+                .filter(|&&c| c == Choice::Dictionary)
+                .count()
+        };
+        if dict_count <= 4 {
+            return Ok(());
+        }
+
+        let mut singletons: Vec<(usize, usize)> = search
+            .choices
+            .iter()
+            .enumerate()
+            .filter(|&(idx, &c)| {
+                c == Choice::Dictionary && !referenced.contains(&idx) && self.symbol_usage[idx] <= 1
+            })
+            .map(|(idx, _)| {
+                let area = self.global_symbols[idx]
+                    .width
+                    .saturating_mul(self.global_symbols[idx].height);
+                (area, idx)
+            })
+            .collect();
+        singletons.sort_unstable();
+
+        let prev_pow2 = 1usize << (usize::BITS - 1 - (dict_count - 1).leading_zeros());
+        let overshoot = dict_count.saturating_sub(prev_pow2);
+        if overshoot > 0 && overshoot <= 16 && singletons.len() >= overshoot {
+            let mut proposal = search.choices.clone();
+            for &(_, idx) in singletons.iter().take(overshoot) {
+                proposal[idx] = Choice::Generic;
+            }
+            self.measure_batch_eviction(
+                search,
+                &proposal,
+                "IAID 2^b cliff eviction",
+                limit,
+                include_header,
+            )?;
+        }
+
+        let tiny_singletons: Vec<usize> = singletons
+            .into_iter()
+            .filter(|&(area, _)| area <= 64)
+            .map(|(_, idx)| idx)
+            .collect();
+        if tiny_singletons.len() >= 2 && search.report.trials.len() < limit.saturating_sub(1) {
+            let mut proposal = search.choices.clone();
+            for idx in tiny_singletons {
+                proposal[idx] = Choice::Generic;
+            }
+            self.measure_batch_eviction(
+                search,
+                &proposal,
+                "batch k=1 singleton eviction",
+                limit,
+                include_header,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn measure_batch_eviction(
+        &mut self,
+        search: &mut TrialSearch,
+        proposal: &[Choice],
+        label: &'static str,
+        limit: usize,
+        include_header: bool,
+    ) -> Result<()> {
+        for policy in TRIAL_POLICIES {
+            if search.report.trials.len() >= limit.saturating_sub(1) {
+                break;
+            }
+            let trial = self.encode_exact_trial(proposal, policy, include_header)?;
+            let measured = search.best.bytes as i64 - trial.bytes as i64;
+            search.report.trials.push(SymbolCostTrial {
+                symbol: None,
+                representation: label,
+                policy,
+                estimated_gain_bytes: None,
+                raw_estimated_gain_bytes: None,
+                measured_gain_bytes: Some(measured),
+                encoded_bytes: trial.bytes,
+                meets_resource_limits: trial.feasible,
+            });
+            if trial.preferable_to(&search.best) {
+                search.best = trial;
+                search.choices = proposal.to_vec();
+            }
+        }
+        Ok(())
+    }
+
     /// Tries each target's own proposals, best calibrated estimate first,
     /// keeping a change only when the measured stream improves.
     fn run_target_trials(
@@ -923,12 +1272,24 @@ impl<'a> Jbig2Encoder<'a> {
             .width
             .saturating_mul(self.global_symbols[target].height)
             .div_ceil(8) as i64;
+        let dict_count = choices
+            .iter()
+            .filter(|&&c| c == Choice::Dictionary)
+            .count();
+        let crosses_pow2 = dict_count > 2 && (dict_count - 1).is_power_of_two();
+        let total_instances: usize = self.pages.iter().map(|p| p.symbol_instances.len()).sum();
+        let generic_estimate = if crosses_pow2 {
+            let cliff_bonus = (total_instances / 8) as i64;
+            Some(cliff_bonus - (bitmap_bytes + 6))
+        } else {
+            None
+        };
         let proposals = near_candidates.iter().copied().filter(|&(_, choice)| {
             matches!(choice, Choice::Refinement { reference, .. } | Choice::Substitution { reference } if choices[reference] == Choice::Dictionary)
         }).map(|(score, choice)| (choice, Some(bitmap_bytes - score as i64))).collect::<Vec<_>>();
         let mut proposals: Vec<_> = proposals
             .into_iter()
-            .chain(std::iter::once((Choice::Generic, None)))
+            .chain(std::iter::once((Choice::Generic, generic_estimate)))
             .collect();
         proposals.sort_by_key(|&(choice, raw)| {
             std::cmp::Reverse(
@@ -937,7 +1298,7 @@ impl<'a> Jbig2Encoder<'a> {
                         .iter()
                         .map(|&policy| search.calibration.predict(choice_kind(choice), policy, raw))
                         .max()
-                        .unwrap()
+                        .unwrap_or(raw)
                 })
                 .unwrap_or(0),
             )
@@ -989,5 +1350,37 @@ impl<'a> Jbig2Encoder<'a> {
             }
         }
         Ok(())
+    }
+}
+
+fn build_trial_staged_layout(
+    bucket_indices: &[usize],
+    base_count: usize,
+    choices: &[Choice],
+    symbols: &[&crate::jbig2sym::BitImage],
+    config: &crate::jbig2structs::Jbig2Config,
+) -> SymbolDictLayout {
+    let mut pos_in_bucket: FxHashMap<usize, usize> = FxHashMap::default();
+    for (pos, &sym_idx) in bucket_indices.iter().enumerate() {
+        pos_in_bucket.insert(sym_idx, pos);
+    }
+    let base_syms: Vec<&crate::jbig2sym::BitImage> = symbols[..base_count].to_vec();
+    let export_input_indices = canonicalize_for_config(&base_syms, config);
+    let mut refinements = vec![None; bucket_indices.len()];
+    for (pos, &sym_idx) in bucket_indices.iter().enumerate().skip(base_count) {
+        if let Choice::Refinement { reference, dx, dy } = choices[sym_idx]
+            && let Some(&proto_pos) = pos_in_bucket.get(&reference)
+        {
+            refinements[pos] = Some(RefinementPlan {
+                prototype_input_index: proto_pos,
+                refinement_dx: dx,
+                refinement_dy: dy,
+            });
+        }
+    }
+    SymbolDictLayout {
+        export_input_indices,
+        refinements,
+        ..Default::default()
     }
 }

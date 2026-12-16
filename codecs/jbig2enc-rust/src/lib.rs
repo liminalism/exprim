@@ -256,7 +256,10 @@ pub use crate::jbig2arith::Jbig2ArithCoder;
 #[cfg(feature = "encode")]
 pub use encode::document::ResourceLimitExceeded;
 #[cfg(feature = "encode")]
-pub use encode::facade::{BilevelImage, DocumentEncoder, EncodeOptions, PixelLayout, Preset};
+pub use encode::facade::{
+    BilevelImage, DocumentEncoder, EncodeOptions, HalftoneOptions, HalftonePreset, HalftoneScreen,
+    PixelLayout, Preset, ToneCurve, encode_halftone_gray8,
+};
 #[cfg(feature = "symboldict")]
 pub use jbig2cc::{BBox, CC, CCImage, Run, analyze_page, extract_symbols_for_jbig2};
 #[cfg(feature = "encode")]

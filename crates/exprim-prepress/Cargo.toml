@@ -6,6 +6,13 @@ rust-version = "1.97"
 license = "MIT OR Apache-2.0"
 description = "PDF colour inventory, print preflight, soft proofing, and bounded native plate separation"
 repository = "https://github.com/liminalism/exprim"
+readme = "../../README.md"
+keywords = ["pdf", "prepress", "preflight", "cmyk", "print"]
+categories = ["graphics", "rendering", "multimedia::images"]
+
+[package.metadata.docs.rs]
+features = ["proof", "separation"]
+rustdoc-args = ["--cfg", "docsrs"]
 
 [lints.rust]
 unsafe_code = "forbid"
@@ -29,6 +36,7 @@ oracle-mox = ["exprim-color/oracle-mox"]
 [dependencies]
 exprim-color = { version = "0.5.0", path = "../exprim-color" }
 exprim-core = { version = "0.5.0", path = "../exprim-core" }
+jp2lam = { version = "0.4.2", path = "../../codecs/jp2lam", default-features = false }
 png = { version = "0.18", optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

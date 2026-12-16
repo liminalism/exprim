@@ -660,7 +660,7 @@ dependencies = [
 
 [[package]]
 name = "jbig2enc-py"
-version = "0.6.3"
+version = "0.6.4"
 dependencies = [
  "jbig2enc-rust",
  "pyo3",
@@ -668,7 +668,7 @@ dependencies = [
 
 [[package]]
 name = "jbig2enc-rust"
-version = "0.6.3"
+version = "0.6.4"
 dependencies = [
  "anyhow",
  "clap",

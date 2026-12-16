@@ -5,9 +5,55 @@ exprim was developed inside the Lege repository as the renderer workspace
 `lege-pdf-print` and `lege-pdf-agent` crates over it. Versions below 0.4.0
 were internal and never published.
 
-## Unreleased
+## 0.5.0 — 2026-12-14
 
-### Image decoding and memory
+### Unified color management, ink, measurement, and prepress modules
+
+- Unified the pure-Rust color and prepress stack behind opt-in features on the
+  single `exprim` facade crate, backed by workspace crates `exprim-core`,
+  `exprim-color`, `exprim-ink`, `exprim-prepress`, and the audited C11 ABI
+  crate `exprim-ffi` (`include/exprim.h`).
+- **`color` (`exprim::{cie, icc, cmm}`):** zero-`unsafe` CIE colorimetry
+  (`Xyz`, `Lab`, `Lch`, `XyY`, Bradford adaptation, CIEDE2000/ΔE76/ΔE94/CMC,
+  raster statistics), bounded zero-copy ICC v2/v4 profile parser (`mft1`,
+  `mft2`, `mAB `, `mBA `, `curv`, `para`, `ncl2`, `clrt`), built-in ICC v4
+  profiles (`"srgb"`, `"p3"`, `"lab"`), `CmykDeviceLink`, and pure-Rust
+  stage-compiled `cmm::Native`. Default and `full` builds pull zero C or
+  foreign CMM dependencies; `moxcms` (`oracle-mox`) and `lcms2`
+  (`oracle-lcms`) exist strictly as optional differential test oracles.
+- **`ink` (`exprim::{gamut, ink}`):** press round-trip ΔE00 assessment,
+  bounded gamut search, TAC/GCR ink tables with optional 4D smoothness
+  regularization, binary artifact serialization, and ICC v2/v4 DeviceLink
+  export.
+- **`measure` (`exprim::measure`):** bounded CGATS measurement parser with
+  strict condition compatibility checks (M0–M3, illuminant, observer, backing)
+  and ISO 12647-7 verification profiles.
+- **`prepress` (`exprim::prepress`):** static PDF colour inventory (output
+  intents, embedded ICC profiles, spot colorants, draw/paint attribution, page
+  boxes), TOML-configured print preflight rules with bundled profiles,
+  gamut-shift simulation, and bounded `PrintDocument` sessions.
+- **`proof` (`exprim::proof`):** approximate press-to-display soft proofing
+  (`ProofSession`, paper-white and media-relative modes, `Rgb8`/`Rgb16`/`RgbF16`
+  buffers) and multipage `ExportWorker`.
+- **`separation` (`exprim::{plates, separation}`):** bounded native
+  strip-composited ink plate preparation (`PlateStrip`, `PlateSet`,
+  `PlateProofSession`), composited TAC scanning, provenance-labeled spot
+  previews, and atomic plate separation orchestration with typed native-to-
+  Ghostscript fallback on `Unsupported` refusals.
+- **`full` and `office-print` features:** `full` enables all pure-Rust color
+  and prepress features without foreign CMM dependencies; `office-print`
+  aliases `print` to distinguish desktop/office spooling from prepress.
+
+### Inspection and authored print capture
+
+- Exposed `exprim::inspect` (stable read-only AST, resource, geometry, codec,
+  and diagnostics facade) and `exprim::print_ir` (authored PDF colour,
+  overprint, output-intent, paired semantic geometry, and monochrome strip
+  coverage extraction) without extra feature flags.
+- Fixed double-application of CTM to `BeginGroup` bounds in monochrome print
+  coverage.
+
+### Image decoding, memory, and fuzzing
 
 - Each `CpuBackend` (`JpxCodec`) owns one shared 128 MiB `jp2lam::Jp2BufferPool`
   attached to worker-local `Jp2Decoder`s only for the duration of a decode and
@@ -15,6 +61,13 @@ were internal and never published.
   per-thread coefficient retention while cutting `/JPXDecode` wall time 22–34%
   on large colour scans and up to 50% on grayscale scans with bit-identical
   output.
+- Added the `icc_profile` fuzz target (bringing the fuzz suite to ten targets).
+
+### Licensing and dependencies
+
+- Changed workspace licensing from `MIT` to dual **`MIT OR Apache-2.0`**
+  (`LICENSE-MIT`, `LICENSE-APACHE`).
+- Updated `jp2lam` to `0.4.2` and `jbig2enc-rust` to `0.6.4`.
 
 ## 0.4.5 — 2026-11-24
 

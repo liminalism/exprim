@@ -26,7 +26,7 @@ impl<'a> Jbig2Encoder<'a> {
     ) -> bool {
         let stored = self.symbol_signatures[symbol_index];
         let black_tol = if refine { 12 } else { 8 };
-        let pos_tol = if refine { 2 } else { 2 };
+        let pos_tol = 2;
         let centroid_tol = if refine { 96 } else { 64 };
 
         candidate.black.abs_diff(stored.black) <= black_tol
@@ -602,6 +602,21 @@ impl<'a> Jbig2Encoder<'a> {
         let (accept, needs_refinement) = self.should_accept_match(err, dx, dy, exact_dims, max_err);
         if !accept {
             return None;
+        }
+        if needs_refinement
+            && self.config.uses_v064_symbol_optimizations()
+            && !self.config.text_refine
+            && self.config.lossy_symbol_mode == LossySymbolMode::Off
+        {
+            let dict_entry_bytes = 4u32.saturating_add(
+                (candidate.width.saturating_mul(candidate.height) as u32).div_ceil(8),
+            );
+            let refine_overhead = 5u32
+                .saturating_add(err)
+                .saturating_add((dx.unsigned_abs() + dy.unsigned_abs()).saturating_mul(2));
+            if refine_overhead >= dict_entry_bytes {
+                return None;
+            }
         }
 
         if needs_refinement {
