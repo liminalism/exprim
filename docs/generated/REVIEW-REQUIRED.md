@@ -9,6 +9,18 @@ What should not be trusted without re-checking: records the build flagged `stale
 
 ## Stale (9)
 
+### Byte-capped JP2 plane pooling cuts colour scan decode time 22-34% and grayscale up to 50%
+
+`verified` · `@exprim.jp2.buffer-pool-20261127/3` · observation · **stale** · [Byte-capped JP2 plane pooling cuts colour scan decode time 22-34% and grayscale up to 50%](CURRENT-STATE.md#byte-capped-jp2-plane-pooling-cuts-colour-scan-decode-time-22-34-and-grayscale-up-to-50)
+
+**Cause** — `watches "codecs/jp2lam/src/decode/pool.rs"` was matched by `315f99aa`, which touched `codecs/jp2lam/src/decode/pool.rs`.
+
+### Where CPU render time goes on dense vectors, tables and text (G0)
+
+`verified` · `@exprim.renderer.attribution-20261110/4` · observation · **stale** · [Where CPU render time goes on dense vectors, tables and text (G0)](CURRENT-STATE.md#where-cpu-render-time-goes-on-dense-vectors-tables-and-text-g0)
+
+**Cause** — `watches "crates/exprim-core/src/render_cpu/**"` was matched by `315f99aa`, which touched `crates/exprim-core/src/render_cpu/kernels.rs`.
+
 ### Peak memory after the 2026-11-20 fixes, same fixtures and method as the audit
 
 `verified` · `@exprim.memory.peak-after-20261120/2` · observation · **stale** · [Peak memory after the 2026-11-20 fixes, same fixtures and method as the audit](CURRENT-STATE.md#peak-memory-after-the-2026-11-20-fixes-same-fixtures-and-method-as-the-audit)
@@ -45,18 +57,6 @@ What should not be trusted without re-checking: records the build flagged `stale
 
 **Cause** — `watches "crates/exprim-core/src/source/**"` was matched by `568e0b54`, which touched `crates/exprim-core/src/source/mod.rs`.
 
-### Where CPU render time goes on dense vectors, tables and text (G0)
-
-`verified` · `@exprim.renderer.attribution-20261110/4` · observation · **stale** · [Where CPU render time goes on dense vectors, tables and text (G0)](CURRENT-STATE.md#where-cpu-render-time-goes-on-dense-vectors-tables-and-text-g0)
-
-**Cause** — `watches "crates/exprim-core/src/render_cpu/**"` was matched by `568e0b54`, which touched `crates/exprim-core/src/render_cpu/attribution.rs`.
-
-### Byte-capped JP2 plane pooling cuts colour scan decode time 22-34% and grayscale up to 50%
-
-`verified` · `@exprim.jp2.buffer-pool-20261127/3` · observation · **stale** · [Byte-capped JP2 plane pooling cuts colour scan decode time 22-34% and grayscale up to 50%](CURRENT-STATE.md#byte-capped-jp2-plane-pooling-cuts-colour-scan-decode-time-22-34-and-grayscale-up-to-50)
-
-**Cause** — `watches "codecs/jp2lam/src/decode/reconstruct.rs"` was matched by `77e50a19`, which touched `codecs/jp2lam/src/decode/reconstruct.rs`.
-
 ### WinRT OCR reads tilted scans but not turned ones; levelling tilt does not help it
 
 `verified` · `@exprim.ocr.winrt-orientation-tolerance/1` · observation · **stale** · [WinRT OCR reads tilted scans but not turned ones; levelling tilt does not help it](CURRENT-STATE.md#winrt-ocr-reads-tilted-scans-but-not-turned-ones-levelling-tilt-does-not-help-it)
@@ -69,7 +69,7 @@ What should not be trusted without re-checking: records the build flagged `stale
 
 `proposed` · `@exprim.jp2.session-buffer-pool/1` · decision · **depth 1** · [JPEG 2000 coefficient and DWT planes reuse one byte-capped pool per session](DECISION-HISTORY.md#revision-1--jpeg-2000-coefficient-and-dwt-planes-reuse-one-byte-capped-pool-per-session)
 
-**Via** `supported_by` → `@exprim.jp2.buffer-pool-20261127/3` (stale: `watches "codecs/jp2lam/src/decode/reconstruct.rs"` was matched by `77e50a19`, which touched `codecs/jp2lam/src/decode/reconstruct.rs`.)
+**Via** `supported_by` → `@exprim.jp2.buffer-pool-20261127/3` (stale: `watches "codecs/jp2lam/src/decode/pool.rs"` was matched by `315f99aa`, which touched `codecs/jp2lam/src/decode/pool.rs`.)
 
 ### A page is painted in chunks while it is lowered
 
@@ -135,7 +135,7 @@ What should not be trusted without re-checking: records the build flagged `stale
 
 `proposed` · `@exprim.renderer.next-levers/1` · work · **depth 1** · [Next renderer levers after G1's exact part](ACTIVE-WORK.md#next-renderer-levers-after-g1s-exact-part)
 
-**Via** `supported_by` → `@exprim.renderer.attribution-20261110/4` (stale: `watches "crates/exprim-core/src/render_cpu/**"` was matched by `568e0b54`, which touched `crates/exprim-core/src/render_cpu/attribution.rs`.)
+**Via** `supported_by` → `@exprim.renderer.attribution-20261110/4` (stale: `watches "crates/exprim-core/src/render_cpu/**"` was matched by `315f99aa`, which touched `crates/exprim-core/src/render_cpu/kernels.rs`.)
 
 ### The cross-reference rebuild scan steps over stream bodies whose /Length is verified
 

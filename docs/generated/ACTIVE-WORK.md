@@ -65,4 +65,4 @@ Candidates ranked by measured share:
    profile first.
 Dropped on evidence: exact floor/ceil replacements, a trig table.
 
-> **At risk** at depth 1 via `supported_by` → `@exprim.renderer.attribution-20261110/4` (stale: `watches "crates/exprim-core/src/render_cpu/**"` was matched by `568e0b54`, which touched `crates/exprim-core/src/render_cpu/attribution.rs`.). See [REVIEW-REQUIRED.md](REVIEW-REQUIRED.md#next-renderer-levers-after-g1s-exact-part).
+> **At risk** at depth 1 via `supported_by` → `@exprim.renderer.attribution-20261110/4` (stale: `watches "crates/exprim-core/src/render_cpu/**"` was matched by `315f99aa`, which touched `crates/exprim-core/src/render_cpu/kernels.rs`.). See [REVIEW-REQUIRED.md](REVIEW-REQUIRED.md#next-renderer-levers-after-g1s-exact-part).

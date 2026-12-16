@@ -109,7 +109,7 @@ On Windows, fresh allocations over ~1 MiB go directly to VirtualAlloc/VirtualFre
 
 **supersedes** `@exprim.jp2.buffer-pool-20261127/2`
 
-> **Stale** — `watches "codecs/jp2lam/src/decode/reconstruct.rs"` was matched by `77e50a19`, which touched `codecs/jp2lam/src/decode/reconstruct.rs`. See [REVIEW-REQUIRED.md](REVIEW-REQUIRED.md#byte-capped-jp2-plane-pooling-cuts-colour-scan-decode-time-22-34-and-grayscale-up-to-50).
+> **Stale** — `watches "codecs/jp2lam/src/decode/pool.rs"` was matched by `315f99aa`, which touched `codecs/jp2lam/src/decode/pool.rs`. See [REVIEW-REQUIRED.md](REVIEW-REQUIRED.md#byte-capped-jp2-plane-pooling-cuts-colour-scan-decode-time-22-34-and-grayscale-up-to-50).
 
 ### Peak memory after the 2026-11-20 fixes, same fixtures and method as the audit
 
@@ -267,7 +267,7 @@ paired ratios are the reliable figures.
 
 **supersedes** `@exprim.renderer.attribution-20261110/3`
 
-> **Stale** — `watches "crates/exprim-core/src/render_cpu/**"` was matched by `568e0b54`, which touched `crates/exprim-core/src/render_cpu/attribution.rs`. See [REVIEW-REQUIRED.md](REVIEW-REQUIRED.md#where-cpu-render-time-goes-on-dense-vectors-tables-and-text-g0).
+> **Stale** — `watches "crates/exprim-core/src/render_cpu/**"` was matched by `315f99aa`, which touched `crates/exprim-core/src/render_cpu/kernels.rs`. See [REVIEW-REQUIRED.md](REVIEW-REQUIRED.md#where-cpu-render-time-goes-on-dense-vectors-tables-and-text-g0).
 
 ## Evidence
 
