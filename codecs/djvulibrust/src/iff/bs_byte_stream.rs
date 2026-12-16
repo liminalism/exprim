@@ -3,6 +3,7 @@
 //! This module implements the BZZ compression algorithm as required by the DjVu specification.
 //! It is a port of the C++ BSByteStream implementation from DjVuLibre.
 
+use super::sais::suffix_array_bwt;
 use crate::encode::zc::BitContext;
 // IMPORTANT: Always use the Rust ZEncoder for BZZ to avoid FFI writer constraints
 use crate::encode::zc::zcodec::ZEncoder as RustZEncoder;
@@ -16,123 +17,6 @@ const FREQMAX: usize = 4; // Max frequencies for MTF
 const CTXIDS: usize = 3; // Context IDs for ZP encoding
 const FREQS0: u32 = 100000; // Thresholds for estimation speed
 const FREQS1: u32 = 1000000;
-
-/// Sorts all `len` circular rotations of `ext` and returns their starting
-/// positions in sorted order — i.e. a suffix array of the circular string,
-/// replacing what used to be an O(n^2 log n) direct rotation sort
-/// (`BsEncoder::bwt_naive_reference`) with O(n log^2 n) prefix doubling.
-///
-/// # Why this is correct, not just usually-correct
-///
-/// `ext` is required to contain exactly one occurrence of a value smaller
-/// than every other element (the BWT sentinel, `-1`, at the position
-/// standing in for the pushed `0` byte — see `bwt`'s caller). This single
-/// fact makes two things true that the algorithm below depends on:
-///
-/// 1. **No two distinct rotations are ever equal.** If rotations starting
-///    at `a != b` were identical for all `len` circular positions, `ext`
-///    would be invariant under a cyclic shift of `(a - b) mod len`, which
-///    would force the unique minimum to appear at two different absolute
-///    positions — contradiction. So the "circular rotation order" this
-///    function computes is a strict total order with no ties to break
-///    arbitrarily, which is what makes reordering the naive O(n^2 log n)
-///    full-length comparator into incremental prefix-doubling rounds safe.
-/// 2. **No wraparound/doubling buffer is needed.** Standard suffix-array
-///    prefix doubling operates on a linear string and treats reads past
-///    the end as "smaller than everything". Here, `rank[(i + k) % len]`
-///    (circular indexing, no padding) is used directly instead. This is
-///    valid because of (1): any two distinct rotations are *fully*
-///    distinguished within `len` circular characters, so by the time `k`
-///    reaches `len` the rank must already be fully resolved (checked via
-///    the early-exit below) — the comparator never needs to "see past" a
-///    full circle for a real difference to be found. This avoids
-///    allocating a `2*len` doubled buffer, unlike the textbook reduction.
-///
-/// Verified, not just argued: `bwt_matches_naive_reference` in the test
-/// module below checks this function's result against the naive full
-/// rotation sort across many sizes, block-size boundaries, and data
-/// patterns — including long repeated-byte runs, the worst case for BWT
-/// (every rotation shares a long common prefix, maximally exercising the
-/// tie-breaking / prefix-doubling logic).
-fn circular_suffix_array(ext: &[i32]) -> Vec<usize> {
-    let len = ext.len();
-    if len <= 1 {
-        return (0..len).collect();
-    }
-
-    // Offset so every rank value (initially -1..255 for the raw bytes +
-    // sentinel, later 0..len-1 once ranks are normalized each round) is a
-    // non-negative counting-sort bucket index.
-    let bucket_count = (len + 1).max(257);
-    let mut rank: Vec<usize> = ext.iter().map(|&x| (x + 1) as usize).collect();
-    let mut tmp_rank = vec![0usize; len];
-
-    let mut sa: Vec<usize> = (0..len).collect();
-    let mut buf = vec![0usize; len];
-    let mut counts = vec![0usize; bucket_count + 1];
-
-    let mut k = 1usize;
-    loop {
-        // Each round sorts by the pair (rank[i], rank[(i+k)%len]) using two
-        // O(n + bucket_count) stable counting-sort passes (LSD radix sort
-        // by 2-tuple: sort by secondary key first, then a stable sort by
-        // primary key preserves secondary-key order within primary-key
-        // ties) instead of an O(n log n) comparison sort per round — this
-        // is what gets the whole construction to real O(n log n) rather
-        // than O(n log^2 n), and matters a lot in practice: an earlier
-        // comparison-sort-per-round version of this function measured
-        // ~2.25s on a 4MB block (the largest BZZ block size), dominated by
-        // per-round sort constant factor, not the asymptotic complexity.
-        counting_sort_stable(&sa, &mut buf, &mut counts, |&i| rank[(i + k) % len]);
-        std::mem::swap(&mut sa, &mut buf);
-        counting_sort_stable(&sa, &mut buf, &mut counts, |&i| rank[i]);
-        std::mem::swap(&mut sa, &mut buf);
-
-        tmp_rank[sa[0]] = 0;
-        for i in 1..len {
-            let (prev, cur) = (sa[i - 1], sa[i]);
-            let same = rank[prev] == rank[cur] && rank[(prev + k) % len] == rank[(cur + k) % len];
-            tmp_rank[cur] = tmp_rank[prev] + usize::from(!same);
-        }
-        rank.copy_from_slice(&tmp_rank);
-
-        if rank[sa[len - 1]] == len - 1 {
-            break; // every rotation now has a distinct rank: fully sorted
-        }
-        // Safety net only: proven unreachable given the unique-minimum
-        // precondition (see doc comment), but avoids ever looping forever
-        // if that precondition is somehow violated by a future caller.
-        if k >= len {
-            break;
-        }
-        k <<= 1;
-    }
-
-    sa
-}
-
-/// Stable counting sort of `input` into `output` by `key(item)`, an index
-/// into `counts` (which must have length `>= max(key(..)) + 2`; the extra
-/// slot is prefix-sum headroom). `counts` is scratch, fully overwritten.
-fn counting_sort_stable<F: Fn(&usize) -> usize>(
-    input: &[usize],
-    output: &mut [usize],
-    counts: &mut [usize],
-    key: F,
-) {
-    counts.fill(0);
-    for item in input {
-        counts[key(item) + 1] += 1;
-    }
-    for i in 1..counts.len() {
-        counts[i] += counts[i - 1];
-    }
-    for &item in input {
-        let bucket = key(&item);
-        output[counts[bucket]] = item;
-        counts[bucket] += 1;
-    }
-}
 
 pub struct BsEncoder<W: Write> {
     zp_encoder: RustZEncoder<W>,
@@ -174,11 +58,10 @@ impl<W: Write> BsEncoder<W> {
 
     /// Performs the Burrows-Wheeler Transform on the input data.
     ///
-    /// Sorts the `len` circular rotations of `block` via a suffix-array
-    /// construction (`circular_suffix_array`, O(n log^2 n)) rather than the
-    /// O(n^2 log n) naive approach of an earlier version (kept as
-    /// `bwt_naive_reference` for testing — see that function's doc comment
-    /// for why the two are provably equivalent, not just usually so).
+    /// Sorts the `len` circular rotations of `block` via O(n) in-place SA-IS
+    /// (`suffix_array_bwt`) treating `block[len - 1]` as the unique smallest
+    /// `<EOB>` sentinel. Verified bit-for-bit against `bwt_naive_reference` and
+    /// `bwt_inverse_reference` in `bwt_tests`.
     fn bwt(&self, block: &[u8]) -> (Vec<u8>, usize) {
         let len = block.len();
         assert!(len > 0);
@@ -186,24 +69,21 @@ impl<W: Write> BsEncoder<W> {
             return (Vec::new(), 0);
         }
 
-        // BWT implementation: DjVu requires the sentinel (last byte) to be unique and
-        // strictly smaller than any other byte to keep all rotations unique.
-        // The decoder assumes this property for reversibility.
-        let ext: Vec<i32> = (0..len)
-            .map(|i| if i == len - 1 { -1 } else { block[i] as i32 })
-            .collect();
-        let rotations = circular_suffix_array(&ext);
+        let rotations = suffix_array_bwt(block);
 
         let mut last_col = vec![0u8; len];
         // In DjVuLibre this value must be in 1..size-1 (decoder rejects 0).
         // The marker position is the primary index of the BWT: the position of the
         // rotation starting at 0 in the sorted rotations list.
         let mut markerpos = 0usize;
-        for (i, &start) in rotations.iter().enumerate() {
+        for (i, &start_u32) in rotations.iter().enumerate() {
+            let start = start_u32 as usize;
             if start == 0 {
                 markerpos = i;
+                last_col[i] = block[len - 1];
+            } else {
+                last_col[i] = block[start - 1];
             }
-            last_col[i] = block[(start + len - 1) % len];
         }
 
         (last_col, markerpos)
@@ -549,20 +429,54 @@ mod bwt_tests {
     /// encoder instance — the suffix-array path under test.
     fn bwt_via_suffix_array(block: &[u8]) -> (Vec<u8>, usize) {
         let len = block.len();
-        let ext: Vec<i32> = (0..len)
-            .map(|i| if i == len - 1 { -1 } else { block[i] as i32 })
-            .collect();
-        let rotations = circular_suffix_array(&ext);
+        let rotations = suffix_array_bwt(block);
 
         let mut last_col = vec![0u8; len];
         let mut markerpos = 0usize;
-        for (i, &start) in rotations.iter().enumerate() {
+        for (i, &start_u32) in rotations.iter().enumerate() {
+            let start = start_u32 as usize;
             if start == 0 {
                 markerpos = i;
+                last_col[i] = block[len - 1];
+            } else {
+                last_col[i] = block[start - 1];
             }
-            last_col[i] = block[(start + len - 1) % len];
         }
         (last_col, markerpos)
+    }
+
+    /// Reference inverse BWT per DjVu3Spec (`BSByteStream::decode`, lines 4161-4197).
+    fn bwt_inverse_reference(last_col: &[u8], markerpos: usize) -> Vec<u8> {
+        let len = last_col.len();
+        assert!(len >= 2);
+        assert!(markerpos > 0 && markerpos < len);
+
+        let mut count = [0usize; 256];
+        let mut posn = vec![0usize; len];
+        for (i, &c) in last_col.iter().enumerate() {
+            if i != markerpos {
+                posn[i] = count[c as usize];
+                count[c as usize] += 1;
+            }
+        }
+
+        let mut start = [0usize; 256];
+        let mut sum = 1usize; // slot 0 is reserved for unique <EOB> sentinel
+        for b in 0..256 {
+            start[b] = sum;
+            sum += count[b];
+        }
+
+        let mut out = vec![0u8; len];
+        let mut k = 0usize;
+        for idx in (0..len - 1).rev() {
+            let c = last_col[k];
+            out[idx] = c;
+            k = start[c as usize] + posn[k];
+        }
+        assert_eq!(k, markerpos);
+        out[len - 1] = 0;
+        out
     }
 
     fn naive(block: &[u8]) -> (Vec<u8>, usize) {
@@ -635,6 +549,46 @@ mod bwt_tests {
             check(&block, "random-larger+sentinel");
         }
     }
+
+    #[test]
+    fn matches_naive_deep_recursion_patterns() {
+        // Fibonacci word and Thue-Morse word maximize SA-IS recursion depth.
+        let mut a = vec![b'a'];
+        let mut b = vec![b'a', b'b'];
+        while b.len() < 4096 {
+            let mut next = b.clone();
+            next.extend_from_slice(&a);
+            a = b;
+            b = next;
+        }
+        b.push(0);
+        check(&b, "fibonacci+sentinel");
+
+        let mut tm = vec![0u8; 4096];
+        for (i, slot) in tm.iter_mut().enumerate() {
+            *slot = if i.count_ones() % 2 == 0 { b'0' } else { b'1' };
+        }
+        tm.push(0);
+        check(&tm, "thue-morse+sentinel");
+    }
+
+    #[test]
+    fn inverse_bwt_roundtrips_large_and_uniform_blocks() {
+        // All-zero payload (worst-case FGbz stream) + large random blocks.
+        for &payload_len in &[10 * 1024usize, 100 * 1024, 1024 * 1024] {
+            let uniform = vec![0u8; payload_len + 1];
+            let (bwt, mp) = bwt_via_suffix_array(&uniform);
+            assert_eq!(bwt_inverse_reference(&bwt, mp), uniform);
+
+            let mut state = (payload_len as u32) | 1;
+            let mut rand_block: Vec<u8> = (0..payload_len)
+                .map(|_| (xorshift(&mut state) & 0xFF) as u8)
+                .collect();
+            rand_block.push(0);
+            let (bwt_r, mp_r) = bwt_via_suffix_array(&rand_block);
+            assert_eq!(bwt_inverse_reference(&bwt_r, mp_r), rand_block);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -668,20 +622,20 @@ mod bwt_benchmark {
             let naive_result = BsEncoder::<Vec<u8>>::bwt_naive_reference(&block);
             let naive_elapsed = start.elapsed();
 
-            let ext: Vec<i32> = (0..len)
-                .map(|i| if i == len - 1 { -1 } else { block[i] as i32 })
-                .collect();
             let start = std::time::Instant::now();
-            let rotations = circular_suffix_array(&ext);
+            let rotations = suffix_array_bwt(&block);
             let sa_elapsed = start.elapsed();
 
             let mut last_col = vec![0u8; len];
             let mut markerpos = 0usize;
-            for (i, &s) in rotations.iter().enumerate() {
+            for (i, &s_u32) in rotations.iter().enumerate() {
+                let s = s_u32 as usize;
                 if s == 0 {
                     markerpos = i;
+                    last_col[i] = block[len - 1];
+                } else {
+                    last_col[i] = block[s - 1];
                 }
-                last_col[i] = block[(s + len - 1) % len];
             }
             assert_eq!(naive_result, (last_col, markerpos));
 
@@ -704,12 +658,9 @@ mod bwt_benchmark {
         // at smaller sizes, and the algorithm is size-independent.
         for &len in &[10 * 1024usize, 100 * 1024, 1024 * 1024, 4096 * 1024] {
             let block = random_block(len, len as u32);
-            let ext: Vec<i32> = (0..len)
-                .map(|i| if i == len - 1 { -1 } else { block[i] as i32 })
-                .collect();
 
             let start = std::time::Instant::now();
-            let _rotations = circular_suffix_array(&ext);
+            let _rotations = suffix_array_bwt(&block);
             let elapsed = start.elapsed();
 
             eprintln!(

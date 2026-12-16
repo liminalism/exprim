@@ -3,6 +3,7 @@ pub mod byte_stream;
 pub mod chunk_tree;
 pub mod data_pool;
 pub mod iff;
+mod sais;
 
 // Re-export commonly used types
 pub use byte_stream::{ByteStream, MemoryStream};
