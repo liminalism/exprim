@@ -392,25 +392,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "color-cmm"
-version = "0.1.0"
-dependencies = [
- "color-icc",
- "moxcms 0.9.2",
-]
-
-[[package]]
-name = "color-core"
-version = "0.1.0"
-
-[[package]]
-name = "color-icc"
-version = "0.1.0"
-dependencies = [
- "sha2",
-]
-
-[[package]]
 name = "colorchoice"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -592,7 +573,45 @@ dependencies = [
 
 [[package]]
 name = "exprim"
+version = "0.5.0"
+dependencies = [
+ "exprim-color",
+ "exprim-core",
+ "exprim-prepress",
+]
+
+[[package]]
+name = "exprim-agent"
 version = "0.4.5"
+dependencies = [
+ "anyhow",
+ "base64",
+ "clap",
+ "exprim",
+ "image",
+ "jbig2enc-rust",
+ "jpeg-encoder",
+ "lege-gpu",
+ "lege-ocr",
+ "png",
+ "rayon",
+ "regex",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
+name = "exprim-color"
+version = "0.5.0"
+dependencies = [
+ "sha2",
+]
+
+[[package]]
+name = "exprim-core"
+version = "0.5.0"
 dependencies = [
  "bitflags",
  "crossbeam-channel",
@@ -610,26 +629,17 @@ dependencies = [
 ]
 
 [[package]]
-name = "exprim-agent"
-version = "0.4.5"
+name = "exprim-prepress"
+version = "0.5.0"
 dependencies = [
- "anyhow",
- "base64",
- "clap",
- "exprim",
- "image",
- "jbig2enc-rust",
- "jpeg-encoder",
- "lege-gpu",
- "lege-ocr",
- "png",
- "print-pdf",
- "rayon",
- "regex",
+ "exprim-color",
+ "exprim-core",
+ "jp2lam",
  "serde",
  "serde_json",
- "tempfile",
+ "sha2",
  "thiserror",
+ "toml",
 ]
 
 [[package]]
@@ -825,7 +835,7 @@ dependencies = [
  "byteorder-lite",
  "exr",
  "image-webp",
- "moxcms 0.8.1",
+ "moxcms",
  "num-traits",
  "png",
  "ravif",
@@ -895,7 +905,7 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
 name = "jbig2enc-rust"
-version = "0.6.3"
+version = "0.6.4"
 dependencies = [
  "anyhow",
  "fax 0.3.0",
@@ -918,7 +928,7 @@ dependencies = [
 
 [[package]]
 name = "jp2lam"
-version = "0.4.0"
+version = "0.4.2"
 dependencies = [
  "jpxl-perceptual",
  "memmap2",
@@ -964,6 +974,7 @@ dependencies = [
  "bytemuck",
  "image",
  "log",
+ "memmap2",
  "once_cell",
  "pollster",
  "rayon",
@@ -1116,16 +1127,6 @@ name = "moxcms"
 version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "bb85c154ba489f01b25c0d36ae69a87e4a1c73a72631fc6c0eb6dde34a73e44b"
-dependencies = [
- "num-traits",
- "pxfm",
-]
-
-[[package]]
-name = "moxcms"
-version = "0.9.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "561875e11b3d8618524f974f85e4bbd05a64a112b8f7541ffcc236b5166c0564"
 dependencies = [
  "num-traits",
  "pxfm",
@@ -1498,20 +1499,6 @@ name = "presser"
 version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e8cf8e6a8aa66ce33f63993ffc4ea4271eb5b0530a9002db8455ea6050c77bfa"
-
-[[package]]
-name = "print-pdf"
-version = "0.1.0"
-dependencies = [
- "color-cmm",
- "color-core",
- "color-icc",
- "exprim",
- "serde",
- "sha2",
- "thiserror",
- "toml",
-]
 
 [[package]]
 name = "proc-macro2"

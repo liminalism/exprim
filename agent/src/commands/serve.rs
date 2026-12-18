@@ -5,6 +5,7 @@ use std::io::{BufRead, Write};
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
+use exprim::prepress;
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -424,11 +425,11 @@ pub(crate) fn call_method(
                 bail!("Print preflight requires the whole document");
             }
             let profile_toml =
-                param_str(params, "profile_toml").unwrap_or(print_pdf::DIGITAL_RGB_PROFILE);
-            let profile = print_pdf::PreflightProfile::from_toml(profile_toml)?;
-            let mut limits = print_pdf::InspectLimits {
+                param_str(params, "profile_toml").unwrap_or(prepress::DIGITAL_RGB_PROFILE);
+            let profile = prepress::PreflightProfile::from_toml(profile_toml)?;
+            let mut limits = prepress::InspectLimits {
                 cancellation: Some(crate::deadline::flag()),
-                ..print_pdf::InspectLimits::default()
+                ..prepress::InspectLimits::default()
             };
             if bounds.scan_pages > 0 {
                 limits.max_pages = limits.max_pages.min(bounds.scan_pages);
@@ -436,7 +437,7 @@ pub(crate) fn call_method(
             if bounds.max_items > 0 {
                 limits.max_findings = limits.max_findings.min(bounds.max_items as usize);
             }
-            let report = print_pdf::preflight_document(snapshot, &profile, &limits)?;
+            let report = prepress::preflight_document(snapshot, &profile, &limits)?;
             let result = serde_json::to_value(&report)?;
             if bounds.exceeds_bytes(serde_json::to_vec(&result)?.len()) {
                 bail!("Print preflight report exceeds max-bytes");
