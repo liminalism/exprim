@@ -630,10 +630,8 @@ fn explicit_quant_scale(bytes: u64, pixels: u64, gray: bool) -> f64 {
         if gray { 0.5 } else { 1.0 }
     } else if bits <= pixels {
         if gray { 0.25 } else { 0.5 }
-    } else if bits <= 2 * pixels && !gray {
-        0.25
     } else if bits <= 4 * pixels {
-        0.125
+        0.25
     } else {
         FINE_TARGET_SCALE
     }
@@ -1095,6 +1093,22 @@ fn validate_resource_limits(limits: &ResourceLimits) -> Result<()> {
 mod tests {
     use super::*;
     use crate::model::{ColorSpace, Component, EncodeOptions, Image, OutputFormat};
+
+    #[test]
+    fn explicit_scales_follow_resolved_byte_boundaries() {
+        let pixels = 256 * 256;
+        for (bytes, rgb, gray) in [
+            (4096, 1.0, 0.5),
+            (4097, 0.5, 0.25),
+            (8192, 0.5, 0.25),
+            (8193, 0.25, 0.25),
+            (32768, 0.25, 0.25),
+            (32769, FINE_TARGET_SCALE, FINE_TARGET_SCALE),
+        ] {
+            assert_eq!(explicit_quant_scale(bytes, pixels, false), rgb);
+            assert_eq!(explicit_quant_scale(bytes, pixels, true), gray);
+        }
+    }
 
     #[test]
     fn rate_is_monotonic_across_quality_range() {

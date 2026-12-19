@@ -3044,7 +3044,7 @@ mod tests {
                 ..Default::default()
             };
             let ctx = EncodeContext::new(&image, &options).unwrap();
-            assert_eq!(ctx.plan.quant_scale, 0.125);
+            assert_eq!(ctx.plan.quant_scale, 0.25);
             let (parts, winner) = NativeBackend
                 .prepare_codestream_parts_and_plan(&ctx)
                 .unwrap();
