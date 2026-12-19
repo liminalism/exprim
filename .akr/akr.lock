@@ -5,8 +5,7 @@ build {
     tool "akr 0.8.5"
     grammar "0.1"
     vocabulary "0.3"
-    commit git:315f99aa5b7b70228f21e9e16892ca6c412f90ac
-    source_graph "sha256:c787eae28b94cf371b1ea8aaf148bc6354a2c043ada50f54cc75037d387be390"
+    source_graph "sha256:b2cf27675d93a848c59e9e8a8188f0be37fc4e93d1b4d29d115e265b6cd9d30a"
 }
 
 source ".akr/project.akr" {
@@ -30,8 +29,8 @@ source ".akr/records/exprim/observations.akr" {
 }
 
 source ".akr/records/exprim/papercuts.akr" {
-    hash "sha256:34faab23376b29ab2cffa118dea76f6eade00d08c9011cd91c92a3118e55305e"
-    records 17
+    hash "sha256:0856b621a21d7d5f0bc0c5f7c69c607022432bf5b8da63963be089f0e4b60ebf"
+    records 19
 }
 
 source ".akr/records/exprim/policies.akr" {
@@ -45,7 +44,7 @@ source ".akr/records/exprim/questions.akr" {
 }
 
 source ".akr/records/exprim/work.akr" {
-    hash "sha256:6d67164a4934e4a4f51d4062c943ad9294a78b9575c3724829f0521e87bbec77"
+    hash "sha256:85b2ea55c385dcb164ae71471eb5ea50ff0618dd0d98eb3141705f4cd9922dd6"
     records 32
 }
 
@@ -624,6 +623,16 @@ seal @exprim.papercut.ran-akr-explain-plan-after-reading-agents-md/1 {
 seal @exprim.papercut.running-cargo-clippy-all-targets-in-agent-on/1 {
     state verified
     hash "sha256:7cce876055d3ec94c87e46c98e0a6fc586f387f93e5a417218ddba13d1faa916"
+}
+
+seal @exprim.papercut.subq-rejected-a-policy-in-gitignored-project/1 {
+    state verified
+    hash "sha256:0804f9c1205955fefde213276e37ccac1cdf67204f76e4bc1f3a950627c91b8a"
+}
+
+seal @exprim.papercut.the-installed-colab-cli-was-outside-path-in/1 {
+    state verified
+    hash "sha256:f1d2e768f1316c9d40b66b62a344c639cd81bba710843db19eff7cae7d95eff6"
 }
 
 seal @exprim.print.paired-geometry-capture/1 {

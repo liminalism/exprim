@@ -924,7 +924,9 @@ record exprim.release.pre-050-verification/1 : work {
         "All six codec optimization lanes and host-seam updates landed with targeted unit/integration passes; full corpus benchmarks and multi-oracle sweeps remain gated here before final commit.",
         "Visual inspection of round-trip binarize -> encode -> decode halftone PNGs caught raw 1-bit dither speckle triggering EdgeVQ slots in smooth gradients; fixed with global 3x3 PSF gating, 4x4 structural clustering, and tone-vs-edge PSF competition.",
         "Pre-commit hygiene items uncovered during dry checks: clean 16 dead_code warnings in jp2lam, resolve 40 control-flow hits in root from the prepress unification commit, and update stale ../color-print-project paths in unpublished agent and pdfium-diff manifests.",
-        "Required benchmark runs before commit: jp2lam decode_benchmark (t=1, t=4, and strip ROI) to refresh @exprim.jp2.buffer-pool-20261127, jbig2 quality_benchmark.py + symbol_speed + measure_encode_memory.py, and exprim render-probe + pdfium-diff + pdfium-text-diff sweeps."
+        "Required benchmark runs before commit: jp2lam decode_benchmark (t=1, t=4, and strip ROI) to refresh @exprim.jp2.buffer-pool-20261127, jbig2 quality_benchmark.py + symbol_speed + measure_encode_memory.py, and exprim render-probe + pdfium-diff + pdfium-text-diff sweeps.",
+        "The existing photo-corpus harness uses ImageMagick for reconstruction and does not time both libraries on identical compressed inputs, so a paired codec comparison is needed.",
+        "The allocator declined a separate High-RAM CPU VM. An existing High-RAM CPU VM has eight visible vCPUs and roughly 51 GiB of RAM."
     ]
     acceptance {
         check exprim-unified-and-chaos {

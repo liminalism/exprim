@@ -202,3 +202,27 @@ record exprim.papercut.running-cargo-clippy-all-targets-in-agent-on/1 : papercut
     author "claude"
     created_at 2026-12-01
 }
+
+record exprim.papercut.subq-rejected-a-policy-in-gitignored-project/1 : papercut {
+    title "SubQ rejected a policy in gitignored project scratch as untrusted. The…"
+    state verified
+    statement """
+        SubQ rejected a policy in gitignored project scratch as untrusted. The equivalent explicit command-line allow fence and check are available.
+        """
+    observed_at git:b6475ba971f828e556c07700799490753282d301
+    about "subq"
+    author "codex"
+    created_at 2026-12-19
+}
+
+record exprim.papercut.the-installed-colab-cli-was-outside-path-in/1 : papercut {
+    title "The installed Colab CLI was outside PATH in both shell environments.…"
+    state verified
+    statement """
+        The installed Colab CLI was outside PATH in both shell environments. Invoking the miniconda Scripts installation directly finds it and reaches OAuth.
+        """
+    observed_at git:b6475ba971f828e556c07700799490753282d301
+    about "colab-cli"
+    author "codex"
+    created_at 2026-12-19
+}
