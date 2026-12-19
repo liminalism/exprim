@@ -99,6 +99,8 @@ pub(crate) enum RateMode {
     /// Quality maps to a lambda threshold; the heuristic distortion model
     /// ranks passes. Original behavior.
     QualityLambda,
+    /// Single-layer byte budget with synthesis-normalized distortion.
+    ExplicitTarget,
     /// Quantization step size does the rate control; PCRD only trims passes
     /// with negligible measured-ΔMSE payoff. Used by `ContentProfile::Document`.
     DocumentTrim,
@@ -354,6 +356,26 @@ impl EncodingPlan {
             && matches!(transform, WaveletTransform::Irreversible97)
         {
             RateMode::DocumentTrim
+        } else if output_rate_target.is_some()
+            && matches!(
+                options.profile,
+                crate::model::ContentProfile::General | crate::model::ContentProfile::Photo
+            )
+            && matches!(
+                options.coding.layers,
+                crate::model::QualityLayers::One | crate::model::QualityLayers::Count(1)
+            )
+            && tile.width >= image.width
+            && tile.height >= image.height
+            && !has_alpha
+            && matches!(
+                (effective_colorspace, components.len()),
+                (ExtendedColorSpace::Gray, 1) | (ExtendedColorSpace::Rgb | ExtendedColorSpace::Srgb, 3)
+            )
+            && image.components.iter().all(|c| c.precision == 8)
+            && component_transforms.iter().all(|t| *t == WaveletTransform::Irreversible97)
+        {
+            RateMode::ExplicitTarget
         } else {
             RateMode::QualityLambda
         };
@@ -570,7 +592,7 @@ fn build_component_quants(
                     RateMode::DocumentTrim => {
                         apply_document_step_scaling(&mut subband_quants, quality);
                     }
-                    RateMode::QualityLambda => {
+                    RateMode::QualityLambda | RateMode::ExplicitTarget => {
                         apply_quality_step_scaling(&mut subband_quants, quality);
                     }
                     RateMode::PerceptualTarget => {

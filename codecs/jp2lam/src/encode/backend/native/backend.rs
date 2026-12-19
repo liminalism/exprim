@@ -1875,6 +1875,7 @@ fn stored_curves(
                 tile.x0 as usize,
                 tile.y0 as usize,
                 build_perceptual,
+                matches!(context.plan.rate_mode, crate::plan::RateMode::ExplicitTarget),
             )
             .map_err(|error| Jp2LamError::EncodeFailed(error.to_string()))?;
             if include_baseline {
@@ -1889,6 +1890,7 @@ fn stored_curves(
                     contrast_mask.as_ref(),
                     tile.x0 as usize,
                     tile.y0 as usize,
+                    false,
                     false,
                 )
                 .map_err(|error| Jp2LamError::EncodeFailed(error.to_string()))?;
@@ -2077,6 +2079,7 @@ fn layer_stored_selections(
                 None,
                 tile.x0 as usize,
                 tile.y0 as usize,
+                false,
                 false,
             )
             .map_err(|error| Jp2LamError::EncodeFailed(error.to_string()))?;
