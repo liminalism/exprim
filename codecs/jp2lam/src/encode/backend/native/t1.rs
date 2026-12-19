@@ -292,48 +292,63 @@ where
     }
     let mut next_block_id = 0usize;
 
-    let bands = subbands
-        .into_iter()
-        .map(|subband| {
-            let max_bitplanes = max_bitplanes_for_subband(subband.resolution, subband.band);
-            let blocks = codeblock_rects_for_subband(&subband, code_block_size, &mut next_block_id);
+    // One queue per component. Large blocks start first, but the packet
+    // writer still receives bands and blocks in their original raster order.
+    let mut bands = Vec::with_capacity(subbands.len());
+    let mut jobs = Vec::new();
+    for subband in subbands {
+        let max_planes = max_bitplanes_for_subband(subband.resolution, subband.band);
+        let blocks = codeblock_rects_for_subband(&subband, code_block_size, &mut next_block_id);
+        let band_index = bands.len();
+        bands.push(NativeEncodedTier1Band {
+            resolution: subband.resolution,
+            band: subband.band,
+            blocks: Vec::with_capacity(blocks.len()),
+        });
+        jobs.extend(
+            blocks
+                .into_iter()
+                .map(|rect| (band_index, max_planes, rect)),
+        );
+    }
+    #[cfg(feature = "counters")]
+    counters::TOTAL_BLOCKS.fetch_add(jobs.len() as u64, std::sync::atomic::Ordering::Relaxed);
 
-            #[cfg(feature = "counters")]
-            counters::TOTAL_BLOCKS
-                .fetch_add(blocks.len() as u64, std::sync::atomic::Ordering::Relaxed);
-
-            let encoded_blocks = blocks
-                .par_iter()
-                .map_init(Vec::<i32>::new, |worker_scratch, block| {
-                    pack_codeblock_coefficients_into(coefficients, block, worker_scratch);
-                    let scratch = std::mem::take(worker_scratch);
-                    let analyzed = analyze_codeblock_coefficients(
-                        block.tile_index,
-                        block.resolution,
-                        block.band,
-                        max_bitplanes,
-                        block.x0 as usize,
-                        block.y0 as usize,
-                        block.x1 as usize,
-                        block.y1 as usize,
-                        scratch,
-                    );
-                    let encoded = encode_codeblock_styled(&analyzed, style, measure_distortion);
-                    *worker_scratch = analyzed.coefficients;
-                    worker_scratch.clear();
-                    encoded
-                })
-                .collect();
-
-            NativeEncodedTier1Band {
-                resolution: subband.resolution,
-                band: subband.band,
-                blocks: encoded_blocks,
-            }
+    jobs.sort_unstable_by_key(|(_, _, rect)| {
+        std::cmp::Reverse((rect.x1 - rect.x0) * (rect.y1 - rect.y0))
+    });
+    let mut encoded: Vec<_> = jobs
+        .par_iter()
+        .map_init(Worker::default, |worker, &(band, planes, rect)| {
+            pack_codeblock_coefficients_into(coefficients, &rect, &mut worker.samples);
+            let analyzed = analyze_codeblock_coefficients(
+                rect.tile_index,
+                rect.resolution,
+                rect.band,
+                planes,
+                rect.x0 as usize,
+                rect.y0 as usize,
+                rect.x1 as usize,
+                rect.y1 as usize,
+                std::mem::take(&mut worker.samples),
+            );
+            let block = encode_with_worker(&analyzed, style, measure_distortion, worker);
+            worker.samples = analyzed.coefficients;
+            (rect.block_id, band, block)
         })
         .collect();
-
+    encoded.sort_unstable_by_key(|entry| entry.0);
+    for (_, band, block) in encoded {
+        bands[band].blocks.push(block);
+    }
     NativeEncodedTier1Layout { bands }
+}
+
+#[derive(Default)]
+struct Worker {
+    samples: Vec<i32>,
+    packed: Option<packed::Packed>,
+    output: Vec<u8>,
 }
 
 #[cfg(test)]
@@ -509,10 +524,20 @@ fn encode_band_styled(band: &NativeTier1Band, style: CodeBlockStyle) -> NativeEn
 /// terminates after it (Table D.9), resets contexts, and appends
 /// segmentation symbols. Context states persist across segments; only the
 /// coder registers and output restart at a termination.
+#[cfg(test)]
 pub(crate) fn encode_codeblock_styled(
     block: &NativeTier1CodeBlock,
     style: CodeBlockStyle,
     measure_distortion: bool,
+) -> NativeEncodedTier1CodeBlock {
+    encode_with_worker(block, style, measure_distortion, &mut Worker::default())
+}
+
+fn encode_with_worker(
+    block: &NativeTier1CodeBlock,
+    style: CodeBlockStyle,
+    measure_distortion: bool,
+    worker: &mut Worker,
 ) -> NativeEncodedTier1CodeBlock {
     let sample_count = block.width.saturating_mul(block.height);
     let packed = style == CodeBlockStyle::default() && block.magnitude_bitplanes < 32;
@@ -557,9 +582,9 @@ pub(crate) fn encode_codeblock_styled(
         // Specialize once per block so the lossless inner loops have no
         // distortion arithmetic or per-sample policy branch.
         return if measure_distortion {
-            encode_codeblock_single_term::<true>(block)
+            encode_codeblock_single_term::<true>(block, worker)
         } else {
-            encode_codeblock_single_term::<false>(block)
+            encode_codeblock_single_term::<false>(block, worker)
         };
     }
 
@@ -747,11 +772,12 @@ fn close_segment(
 /// per-pass restart). Matches OpenJPEG's default (non-TERMALL) behavior.
 fn encode_codeblock_single_term<const MEASURE: bool>(
     block: &NativeTier1CodeBlock,
+    worker: &mut Worker,
 ) -> NativeEncodedTier1CodeBlock {
-    // Pre-allocate MQ output buffer based on codeblock size
     let estimated_capacity = (block.width * block.height) / 2 + 64;
-    let mut coder = MqCoder::with_capacity(estimated_capacity);
-    let mut packed = packed::Packed::new(block);
+    let mut coder = MqCoder::with_output(std::mem::take(&mut worker.output), estimated_capacity);
+    let packed = worker.packed.get_or_insert_with(packed::Packed::new);
+    packed.reset(block);
     // (kind, bitplane, newly_significant, snapshot_after, significant_before, mse_numerator)
     let mut metas: Vec<(NativeTier1PassKind, u8, usize, usize, usize, f64)> =
         Vec::with_capacity(coding_pass_count(block.magnitude_bitplanes));
@@ -809,6 +835,7 @@ fn encode_codeblock_single_term<const MEASURE: bool>(
 
     // Single termination at end of codeblock.
     let terminated = coder.flush_and_restart();
+    worker.output = coder.into_output();
     let total = terminated.len();
 
     let mut passes: Vec<NativeEncodedTier1Pass> = Vec::with_capacity(metas.len());

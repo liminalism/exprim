@@ -23,17 +23,17 @@ pub(crate) struct MqCoder {
     ct: u32,
     out: Vec<u8>,
     pos: usize,
-    ctxs: [u8; MQC_NUMCTXS],
+    ctxs: [u32; MQC_NUMCTXS],
 }
 
-/// Decoder view of [`MQ_STATES`], and what a decoder context holds: the
+/// Packed view of [`MQ_STATES`] shared by encoder and decoder contexts: the
 /// whole state, `qeval << 16 | nlps << 8 | nmps`, so a decision loads its
 /// probability estimate straight from the context with no second lookup.
 /// MPS transitions never switch the MPS, so the state's MPS is the low bit of
 /// `nmps`, and `nlps` already names the state with the switched MPS where
 /// Table C.2 sets SWITCH. Padded to a power of two so that a masked state
 /// index needs no bounds check.
-const MQ_DECODE_STATES: [u32; 128] = {
+const MQ_PACKED_STATES: [u32; 128] = {
     let mut table = [0u32; 128];
     let mut index = 0;
     while index < MQ_STATES.len() {
@@ -105,7 +105,7 @@ impl<'a> MqLocal<'a> {
         // exactly one of "LPS sub-interval" and "exchanged" holds.
         let is_lps_symbol = lps ^ u32::from(a < qe);
         let next = (state >> (8 * is_lps_symbol)) & 0x7f;
-        self.ctxs[ctx_index] = MQ_DECODE_STATES[next as usize];
+        self.ctxs[ctx_index] = MQ_PACKED_STATES[next as usize];
         let a = (a & !lps_mask) | (qe & lps_mask);
         // RENORMD (C.3.3): this path always renormalises, by at least one
         // bit, and the bits are already in the register.
@@ -171,7 +171,7 @@ impl<'a> MqDecoder<'a> {
             c: u64::from(first ^ 0xff) << 48,
             ct: 0,
             fast_floor: 0,
-            ctxs: [MQ_DECODE_STATES[0]; MQC_NUMCTXS],
+            ctxs: [MQ_PACKED_STATES[0]; MQC_NUMCTXS],
         });
         decoder.reset_contexts();
         decoder.0.fill_slow();
@@ -210,20 +210,20 @@ impl<'a> MqDecoder<'a> {
 
     pub(crate) fn set_state(&mut self, ctx: u8, msb: u8, prob: u8) {
         let index = msb as usize + ((prob as usize) << 1);
-        self.0.ctxs[ctx as usize] = MQ_DECODE_STATES[index];
+        self.0.ctxs[ctx as usize] = MQ_PACKED_STATES[index];
     }
 
     #[cfg(test)]
     pub(crate) fn state_index(&self, ctx: u8) -> u8 {
         let state = self.0.ctxs[ctx as usize];
-        MQ_DECODE_STATES
+        MQ_PACKED_STATES
             .iter()
             .position(|&entry| entry == state)
             .expect("context holds a table state") as u8
     }
 
     pub(crate) fn reset_contexts(&mut self) {
-        self.0.ctxs.fill(MQ_DECODE_STATES[0]);
+        self.0.ctxs.fill(MQ_PACKED_STATES[0]);
         self.set_state(T1_CTXNO_UNI, 0, 46);
         self.set_state(T1_CTXNO_AGG, 0, 3);
         self.set_state(T1_CTXNO_ZC, 0, 4);
@@ -289,7 +289,16 @@ impl MqCoder {
     /// Create a new MQ coder with pre-allocated output buffer capacity.
     /// Helps avoid repeated Vec growth in hot encoding loops.
     pub(crate) fn with_capacity(capacity: usize) -> Self {
-        let mut out = Vec::with_capacity(capacity.max(1));
+        Self::with_output(Vec::new(), capacity)
+    }
+
+    pub(crate) fn into_output(self) -> Vec<u8> {
+        self.out
+    }
+
+    pub(crate) fn with_output(mut out: Vec<u8>, capacity: usize) -> Self {
+        out.clear();
+        out.reserve(capacity.max(1));
         out.push(0);
         let mut coder = Self {
             a: 0x8000,
@@ -304,7 +313,7 @@ impl MqCoder {
     }
 
     fn reset_state_only(&mut self) {
-        self.ctxs.fill(0);
+        self.ctxs.fill(MQ_PACKED_STATES[0]);
         self.set_state(T1_CTXNO_UNI, 0, 46);
         self.set_state(T1_CTXNO_AGG, 0, 3);
         self.set_state(T1_CTXNO_ZC, 0, 4);
@@ -313,43 +322,44 @@ impl MqCoder {
     pub(crate) fn set_state(&mut self, ctx: u8, msb: u8, prob: u8) {
         let index = msb as usize + ((prob as usize) << 1);
         debug_assert!(index < MQ_STATES.len());
-        self.ctxs[ctx as usize] = index as u8;
+        self.ctxs[ctx as usize] = MQ_PACKED_STATES[index];
     }
 
     #[cfg(test)]
     pub(crate) fn state_index(&self, ctx: u8) -> u8 {
-        self.ctxs[ctx as usize]
+        let state = self.ctxs[ctx as usize];
+        MQ_PACKED_STATES
+            .iter()
+            .position(|&entry| entry == state)
+            .expect("context holds a table state") as u8
     }
 
+    // Annex C.3. Keep the MPS fast path in the calling pass. Only a
+    // renormalizing decision updates the probability state.
+    #[inline(always)]
     pub(crate) fn encode_with_ctx(&mut self, ctx: u8, bit: u8) {
         #[cfg(feature = "counters")]
         crate::encode::counters::MQ_SYMBOLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
         debug_assert!(bit <= 1);
-        let state = MQ_STATES[self.ctxs[ctx as usize] as usize];
-        if bit == state.mps {
-            self.a = self.a.wrapping_sub(state.qeval as u32);
-            if (self.a & 0x8000) == 0 {
-                if self.a < state.qeval as u32 {
-                    self.a = state.qeval as u32;
-                } else {
-                    self.c = self.c.wrapping_add(state.qeval as u32);
-                }
-                self.ctxs[ctx as usize] = state.nmps;
-                self.renorme();
-            } else {
-                self.c = self.c.wrapping_add(state.qeval as u32);
-            }
-        } else {
-            self.a = self.a.wrapping_sub(state.qeval as u32);
-            if self.a < state.qeval as u32 {
-                self.c = self.c.wrapping_add(state.qeval as u32);
-            } else {
-                self.a = state.qeval as u32;
-            }
-            self.ctxs[ctx as usize] = state.nlps;
-            self.renorme();
+        let slot = &mut self.ctxs[ctx as usize];
+        let state = *slot;
+        let qe = state >> 16;
+        self.a -= qe;
+        let mps = u32::from(bit) == state & 1;
+        if mps && self.a >= 0x8000 {
+            self.c = self.c.wrapping_add(qe);
+            return;
         }
+        // Conditional exchange assigns the larger interval to the MPS.
+        if mps == (self.a >= qe) {
+            self.c = self.c.wrapping_add(qe);
+        } else {
+            self.a = qe;
+        }
+        let next = if mps { state } else { state >> 8 };
+        *slot = MQ_PACKED_STATES[(next & 0x7f) as usize];
+        self.renorme();
     }
 
     pub(crate) fn flush(&mut self) {
@@ -506,7 +516,7 @@ impl MqCoder {
         }
     }
 
-    #[inline]
+    #[inline(never)]
     fn byteout(&mut self) {
         if self.out[self.pos] == 0xff {
             self.write_next((self.c >> 20) as u8);

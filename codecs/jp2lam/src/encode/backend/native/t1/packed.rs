@@ -19,23 +19,30 @@ pub(super) struct Packed {
 }
 
 impl Packed {
-    pub(super) fn new(block: &NativeTier1CodeBlock) -> Self {
+    pub(super) fn new() -> Self {
+        Self {
+            columns: Vec::new(),
+            flags: StripeFlags::new(),
+            width: 0,
+            height: 0,
+            lut: &LUT_CTXNO_ZC[0],
+        }
+    }
+
+    pub(super) fn reset(&mut self, block: &NativeTier1CodeBlock) {
         let (width, height) = (block.width, block.height);
-        let mut flags = StripeFlags::new();
-        flags.reset(width, height);
-        let mut columns = vec![[0; 4]; width * height.div_ceil(4)];
+        self.width = width;
+        self.height = height;
+        self.lut = &LUT_CTXNO_ZC[orientation_index(block.band)];
+        self.flags.reset(width, height);
+        let columns = &mut self.columns;
+        // Unused rows of a partial stripe are masked in every pass.
+        columns.resize(width * height.div_ceil(4), [0; 4]);
         for (y, row) in block.coefficients.chunks_exact(width).enumerate() {
             let start = y / 4 * width;
             for (col, &sample) in columns[start..start + width].iter_mut().zip(row) {
                 col[y % 4] = sample.unsigned_abs() | ((sample as u32) & (1 << 31));
             }
-        }
-        Self {
-            columns,
-            flags,
-            width,
-            height,
-            lut: &LUT_CTXNO_ZC[orientation_index(block.band)],
         }
     }
 
