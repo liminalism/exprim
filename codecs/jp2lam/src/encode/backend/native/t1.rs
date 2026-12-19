@@ -799,20 +799,19 @@ fn encode_codeblock_single_term(block: &NativeTier1CodeBlock) -> NativeEncodedTi
     let total = terminated.len();
 
     let mut passes: Vec<NativeEncodedTier1Pass> = Vec::with_capacity(metas.len());
-    let mut cumulative = 0usize;
-    let mut prev_snap = 0usize;
-    let mut sum_lengths = 0usize;
+    let mut previous = 0;
     let last_idx = metas.len() - 1;
 
     for (i, (kind, bitplane, ns, snap, sb, mse)) in metas.iter().copied().enumerate() {
-        let mut length = snap.saturating_sub(prev_snap);
-        prev_snap = snap;
-        if i == last_idx {
-            // Absorb termination overhead / trimming discrepancy.
-            length = total.saturating_sub(sum_lengths);
-        }
-        sum_lengths += length;
-        cumulative += length;
+        // As in close_segment, allow for bytes still in the MQ registers.
+        // Several passes may share an endpoint after the final flush.
+        let cumulative = if i == last_idx {
+            total
+        } else {
+            (snap + MQ_PASS_PENDING_BYTES).min(total)
+        };
+        let length = cumulative - previous;
+        previous = cumulative;
 
         passes.push(NativeEncodedTier1Pass {
             kind,
@@ -1847,6 +1846,80 @@ mod tests {
                 "pass {index} mode"
             );
         }
+    }
+
+    // Annex D.4.1: retaining a prefix of one MQ segment must reproduce
+    // the same symbols as terminating after each of those coding passes.
+    fn assert_mq_prefixes(block: &super::NativeTier1CodeBlock) {
+        use crate::decode::t1::{decode_codeblock, decode_codeblock_segments};
+        use crate::decode::t2::DecodedCodewordSegment;
+
+        let termall = CodeBlockStyle {
+            terminate_each_pass: true,
+            ..CodeBlockStyle::default()
+        };
+        let single = super::encode_codeblock_styled(block, CodeBlockStyle::default());
+        let reference = super::encode_codeblock_styled(block, termall);
+        assert_lengths_consistent(&single, CodeBlockStyle::default());
+        assert_lengths_consistent(&reference, termall);
+        assert_eq!(single.passes.len(), reference.passes.len());
+        assert!(single.passes[0].cumulative_length > 0);
+        let mut segments = Vec::new();
+        for (pass, terminated) in single.passes.iter().zip(&reference.passes) {
+            let end = terminated.cumulative_length;
+            segments.push(DecodedCodewordSegment {
+                passes: 1,
+                data: std::borrow::Cow::Borrowed(&reference.payload[end - terminated.length..end]),
+            });
+            let count = segments.len() as u32;
+            let expected = decode_codeblock_segments(
+                block.width,
+                block.height,
+                block.band,
+                block.magnitude_bitplanes,
+                0,
+                count,
+                termall,
+                &segments,
+            )
+            .expect("terminated prefix");
+            let actual = decode_codeblock(
+                block.width,
+                block.height,
+                block.band,
+                block.magnitude_bitplanes,
+                0,
+                count,
+                false,
+                &single.payload[..pass.cumulative_length],
+            )
+            .expect("single-segment prefix");
+            assert_eq!(actual.coefficients, expected.coefficients, "prefix {count}");
+        }
+    }
+
+    #[test]
+    fn d41_single_term_mixed_prefixes() {
+        assert_mq_prefixes(&deep_ll_band().blocks[0]);
+    }
+
+    #[test]
+    fn d41_single_term_sparse_prefixes() {
+        // The first cleanup can finish before the coder emits its first byte.
+        let mut coefficients = vec![0; 16];
+        coefficients[0] = -128;
+        let block = super::analyze_codeblock_coefficients(
+            0,
+            0,
+            BandOrientation::Ll,
+            8,
+            0,
+            0,
+            4,
+            4,
+            coefficients,
+        );
+        assert_mq_prefixes(&block);
     }
 
     #[test]

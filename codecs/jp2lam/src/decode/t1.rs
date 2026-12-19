@@ -2437,7 +2437,7 @@ pub(crate) fn decode_codeblock(
 
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
-fn decode_codeblock_segments(
+pub(crate) fn decode_codeblock_segments(
     width: usize,
     height: usize,
     band: BandOrientation,
