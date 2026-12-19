@@ -385,7 +385,9 @@ record exprim.jp2.single-pass-rdo/1 : work {
         "User extended the goal from parity to one-pass RDO. Keep the measured interval-prefix path as a fallback while replacing full-depth single-tile exact-rate coding.",
         "A checkpoint restores the pending carry byte and MQ registers only for terminal flush. Tier-1 significance flags stay forward-only, so never resume after terminal rollback.",
         "Exact FLUSH lengths can shrink by one byte at an unchanged output position. Price each endpoint independently and never subtract lengths as unchecked unsigned deltas.",
-        "Use wavelet-domain estimates to schedule work only. The supplied DCT fit is specific to a different transform and cannot guarantee a JPEG 2000 byte bound."
+        "Use wavelet-domain estimates to schedule work only. The supplied DCT fit is specific to a different transform and cannot guarantee a JPEG 2000 byte bound.",
+        "The cursor borrows quantized planes and packs a strided block only on first advance. Measured pass points and exact checkpoint lengths remain separate from histogram estimates.",
+        "The first serial wavefront met all 180 caps and ran faster on Kodak, but lost 0.18–0.33 dB at matched sizes. Diagnose priority errors before accepting the allocator."
     ]
     acceptance {
         check checkpoint {

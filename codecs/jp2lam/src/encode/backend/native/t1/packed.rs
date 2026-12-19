@@ -68,6 +68,20 @@ impl Packed {
         src: &super::NativeComponentCoefficients,
         rect: &super::CodeBlockRect,
     ) -> (u32, usize) {
+        self.load_plane::<true>(&src.data, src.width, rect)
+    }
+
+    /// Fill the packed columns from a row-major plane with `stride`.
+    ///
+    /// `STATS` is false when the caller already knows the maximum magnitude and
+    /// non-zero count (the cursor's seed histogram), so the extra reduction is
+    /// skipped without changing the packed state.
+    pub(super) fn load_plane<const STATS: bool>(
+        &mut self,
+        plane: &[i32],
+        stride: usize,
+        rect: &super::CodeBlockRect,
+    ) -> (u32, usize) {
         let width = (rect.x1 - rect.x0) as usize;
         let height = (rect.y1 - rect.y0) as usize;
         self.width = width;
@@ -78,10 +92,10 @@ impl Packed {
         let mut nnz = [0usize; 4];
         for (k, stripe) in self.columns.chunks_exact_mut(width).enumerate() {
             let rows = (height - 4 * k).min(4);
-            let start = (rect.y0 as usize + 4 * k) * src.width + rect.x0 as usize;
+            let start = (rect.y0 as usize + 4 * k) * stride + rect.x0 as usize;
             let row = |i: usize| {
-                let offset = start + i.min(rows - 1) * src.width;
-                &src.data[offset..offset + width]
+                let offset = start + i.min(rows - 1) * stride;
+                &plane[offset..offset + width]
             };
             let (a, b, c, d) = (row(0), row(1), row(2), row(3));
             for (x, col) in stripe.iter_mut().enumerate() {
@@ -90,13 +104,19 @@ impl Packed {
                 for i in 0..4 {
                     let value = samples[i];
                     let mag = value.unsigned_abs();
-                    max[i] = max[i].max(mag);
-                    nnz[i] += usize::from(mag != 0);
+                    if STATS {
+                        max[i] = max[i].max(mag);
+                        nnz[i] += usize::from(mag != 0);
+                    }
                     col[i] = mag | (value as u32 & (1 << 31));
                 }
             }
         }
-        (*max.iter().max().unwrap(), nnz.iter().sum())
+        if STATS {
+            (*max.iter().max().unwrap(), nnz.iter().sum())
+        } else {
+            (0, 0)
+        }
     }
 
     pub(super) fn reset_flags(&mut self) {

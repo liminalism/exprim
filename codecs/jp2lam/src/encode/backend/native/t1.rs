@@ -1,3 +1,4 @@
+pub(crate) mod cursor;
 mod packed;
 
 use crate::dwt::norms::reversible_exponent;
