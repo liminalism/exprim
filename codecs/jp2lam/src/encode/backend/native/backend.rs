@@ -6,7 +6,7 @@ use crate::encode::block_store::{
     EncodedBlockStore, SharedEncodedBlockStore, StoredTier1Layout, store_tier1_layout,
     stored_layout_metadata_bytes,
 };
-use crate::encode::context::EncodeContext;
+use crate::encode::context::{EncodeContext, PackedRgb8};
 use crate::encode::profile_enter;
 use crate::error::{Jp2LamError, Result};
 use crate::j2k::{CodestreamParts, TilePart, TilePartHeader, build_main_header_segments};
@@ -483,10 +483,8 @@ impl NativeBackend {
         Ok(encoded)
     }
 
-    /// Prepare all irreversible-MCT tile components from one retained RGB input
-    /// triple. The live preparation set is R/G/B plus one ICT output plane,
-    /// exactly the four-plane budget used by the resource planner; it avoids
-    /// rebuilding the same R/G/B planes for every output component.
+    /// Prepare all irreversible-MCT tile components from one borrowed RGB
+    /// rectangle or at most three expanded inputs and one ICT output plane.
     fn prepare_tier1_encoded_mct_components_rect(
         &self,
         context: &EncodeContext<'_>,
@@ -1433,25 +1431,29 @@ fn irreversible_input_component_rect(
     IctTileInputs::load(context, x0, y0, width, height)?.output_component(component_index)
 }
 
-/// Dense RGB source planes retained while all three irreversible-MCT outputs
-/// for a tile are derived. Keeping this state tile-scoped removes repeated
-/// deinterleave/load work without raising the four-plane peak already required
-/// for one ICT output.
-struct IctTileInputs {
-    r: Vec<i32>,
-    g: Vec<i32>,
-    b: Vec<i32>,
-    level_shift: i32,
+/// Packed RGB8 can feed the transform directly. For other input layouts,
+/// reuse the expanded input planes across all three outputs.
+enum IctTileInputs<'a> {
+    Packed(PackedRgb8<'a>),
+    Planar {
+        r: Vec<i32>,
+        g: Vec<i32>,
+        b: Vec<i32>,
+        level_shift: i32,
+    },
 }
 
-impl IctTileInputs {
+impl<'a> IctTileInputs<'a> {
     fn load(
-        context: &EncodeContext<'_>,
+        context: &EncodeContext<'a>,
         x0: u32,
         y0: u32,
         width: u32,
         height: u32,
     ) -> Result<Self> {
+        if let Some(rgb) = context.packed_rgb8_rect(x0, y0, width, height) {
+            return Ok(Self::Packed(rgb));
+        }
         // The transform covers components 0..3; a fourth (alpha) is coded
         // outside it.
         if context.plan.component_count < 3 {
@@ -1468,7 +1470,7 @@ impl IctTileInputs {
             ));
         }
         let precision = SamplePrecision::new(context.plan.components[0].precision)?;
-        Ok(Self {
+        Ok(Self::Planar {
             r,
             g,
             b,
@@ -1482,16 +1484,33 @@ impl IctTileInputs {
                 "irreversible MCT only supports component index 0..2, got {component_index}"
             )));
         }
-        let mut out = vec![0.0f32; self.r.len()];
-        (PRIMITIVES.color.forward_ict_component)(
-            &self.r,
-            &self.g,
-            &self.b,
-            component_index,
-            self.level_shift,
-            &mut out,
-        );
-        Ok(out)
+        match self {
+            Self::Packed(rgb) => Ok(rgb.transform(|r, g, b| {
+                crate::simd::scalar::forward_ict_sample(
+                    r as f32,
+                    g as f32,
+                    b as f32,
+                    component_index,
+                )
+            })),
+            Self::Planar {
+                r,
+                g,
+                b,
+                level_shift,
+            } => {
+                let mut out = vec![0.0f32; r.len()];
+                (PRIMITIVES.color.forward_ict_component)(
+                    r,
+                    g,
+                    b,
+                    component_index,
+                    *level_shift,
+                    &mut out,
+                );
+                Ok(out)
+            }
+        }
     }
 }
 
@@ -1516,6 +1535,11 @@ fn reversible_input_component_rect(
         return Err(Jp2LamError::EncodeFailed(
             "reversible MCT requires three colour components".to_string(),
         ));
+    }
+    if let Some(rgb) = context.packed_rgb8_rect(x0, y0, width, height) {
+        return Ok(rgb.transform(|r, g, b| {
+            crate::simd::scalar::forward_rct_sample(r, g, b, component_index)
+        }));
     }
     let r = context.load_component_rect_i32(0, x0, y0, width, height)?;
     let g = context.load_component_rect_i32(1, x0, y0, width, height)?;
@@ -3103,6 +3127,51 @@ mod tests {
         assert_eq!(rect.width, 8);
         assert_eq!(rect.height, 8);
         assert_eq!(rect.data.len(), 64);
+    }
+
+    #[test]
+    fn annex_g_packed_rgb_matches_planar_on_padded_offset_tiles() {
+        use crate::model::{ComponentSampleData, ImageView};
+
+        let data: Vec<u8> = (0..286).map(|i| (37 * i + i / 17) as u8).collect();
+        let mut image = ImageView::from_rgb8_interleaved(17, 5, &data[..255]).unwrap();
+        for c in &mut image.components {
+            c.offset += 3;
+            c.row_stride = 58;
+            c.samples = ComponentSampleData::U8(&data);
+        }
+        let options = EncodeOptions::default();
+        let packed = EncodeContext::new_view(image.clone(), &options).unwrap();
+        let planes: Vec<Vec<u8>> = image
+            .components
+            .iter()
+            .map(|c| {
+                (0..85)
+                    .map(|i| c.sample_at(i % 17, i / 17).unwrap() as u8)
+                    .collect()
+            })
+            .collect();
+        for (c, samples) in image.components.iter_mut().zip(&planes) {
+            *c = crate::model::ComponentView::planar_u8(17, 5, samples).unwrap();
+        }
+        let planar = EncodeContext::new_view(image, &options).unwrap();
+        assert!(packed.plan.use_mct);
+        assert!(packed.packed_rgb8_rect(1, 1, 16, 4).is_some());
+        assert!(planar.packed_rgb8_rect(1, 1, 16, 4).is_none());
+        for component in 0..3 {
+            let rct = |c: &EncodeContext<'_>| {
+                super::reversible_input_component_rect(c, component, 1, 1, 16, 4).unwrap()
+            };
+            let ict = |c: &EncodeContext<'_>| {
+                irreversible_input_component_rect(c, component, 1, 1, 16, 4)
+                    .unwrap()
+                    .into_iter()
+                    .map(f32::to_bits)
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(rct(&packed), rct(&planar));
+            assert_eq!(ict(&packed), ict(&planar));
+        }
     }
 
     #[test]
