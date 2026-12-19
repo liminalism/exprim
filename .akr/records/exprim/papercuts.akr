@@ -12,6 +12,18 @@ record exprim.papercut.a-log-check-for-the-substring-error-matched/1 : papercut 
     created_at 2026-12-19
 }
 
+record exprim.papercut.a-rate-limited-worker-left-a-partially/1 : papercut {
+    title "A rate-limited worker left a partially refactored Rust allocator with…"
+    state verified
+    statement """
+        A rate-limited worker left a partially refactored Rust allocator with unresolved fields and no checks. A resume that preserves context and returns the reset time would aid recovery.
+        """
+    observed_at git:4d8857791c4ea5a54313d45e34c5caf39fdfd593
+    about "subq"
+    author "Codex"
+    created_at 2026-12-19
+}
+
 record exprim.papercut.a-standalone-benchmark-harness-in-agent-scratch/1 : papercut {
     title "A standalone benchmark harness in .agent/scratch was auto-discovered as…"
     state verified
@@ -42,6 +54,18 @@ record exprim.papercut.a-targeted-rustfmt-check-on-the-encoder-changes/1 : paper
         A targeted rustfmt check on the encoder changes reported 13 unrelated old formatting hunks in decode/t1.rs. The only edited decoder line changes visibility on a test-only helper.
         """
     observed_at git:62a49a8ce4f44c07fc5deffad376a9bca3870ccd
+    author "codex"
+    created_at 2026-12-19
+}
+
+record exprim.papercut.a-worker-request-returned-provider-error-with/1 : papercut {
+    title "A worker request returned provider_error with uncertain_outcome.…"
+    state verified
+    statement """
+        A worker request returned provider_error with uncertain_outcome. Resuming immediately yielded needs_recovery, so recover the saved session before scheduling the next check.
+        """
+    observed_at git:4d8857791c4ea5a54313d45e34c5caf39fdfd593
+    about "subq"
     author "codex"
     created_at 2026-12-19
 }

@@ -1332,13 +1332,7 @@ mod tests {
             T1_CTXNO_UNI,
         ];
         let mut seed = 0x5EED_1234_9ABC_DEF0u64;
-        let mut tightened_total = 0usize;
-        let mut conservative_total = 0usize;
-        let mut strict = 0usize;
-        let mut no_output = 0usize;
-        let mut promoted = 0usize;
-        let mut ff_tail = 0usize;
-        let mut empty_pass = 0usize;
+        let mut tally = SnapshotTally::default();
         for case in 0..60 {
             let mut coder = MqCoder::new();
             let mut bits: Vec<(u8, u8)> = Vec::new();
@@ -1346,98 +1340,175 @@ mod tests {
             let passes = 1 + (xorshift(&mut seed) % 7) as usize;
             for _ in 0..passes {
                 // Some passes code nothing at all, keeping the snapshot.
-                let count = if xorshift(&mut seed) % 3 == 0 {
-                    0
-                } else {
-                    (xorshift(&mut seed) % 60) as usize
-                };
-                // 0: uniform, otherwise a stream biased towards one symbol.
-                let bias = (xorshift(&mut seed) % 5) as u8;
-                for _ in 0..count {
-                    let r = xorshift(&mut seed);
-                    let ctx = ctxs[(r as usize) % ctxs.len()];
-                    let bit = if bias == 0 {
-                        ((r >> 8) & 1) as u8
-                    } else {
-                        u8::from((r >> 8) % u64::from(bias) != 0)
-                    };
-                    coder.encode_with_ctx(ctx, bit);
-                    bits.push((ctx, bit));
-                }
+                encode_random_pass(&mut seed, &ctxs, &mut coder, &mut bits);
                 snapshots.push((coder.snapshot(), bits.len()));
             }
             let payload = coder.finish();
-            let mut previous = 0;
-            let mut previous_count = 0;
+            let mut scan = SnapshotScan {
+                case,
+                payload: &payload,
+                bits: &bits,
+                previous: 0,
+                previous_count: 0,
+                tally: SnapshotTally::default(),
+            };
             for (snapshot, count) in snapshots {
-                let position = snapshot.position as usize;
-                let limit = (position + 3).min(payload.len());
-                if position == 0 {
-                    no_output += 1;
-                }
-                if position > 0 && payload[position - 1] != snapshot.pending {
-                    promoted += 1;
-                }
-                let mut skipped = position.max(1).max(previous);
-                while skipped < payload.len() && payload[skipped - 1] == 0xff {
-                    skipped += 1;
-                }
-                if skipped > position.max(1).max(previous) {
-                    ff_tail += 1;
-                }
-                if count == previous_count {
-                    empty_pass += 1;
-                }
-                previous_count = count;
-                // The contract for a proven prefix: positive, inside the
-                // limit, inside the payload and never ending on 0xff.
-                let proven = snapshot.shortest_prefix(&payload, previous, limit);
-                if let Some(prefix) = proven {
-                    assert!(prefix > 0, "case {case}: empty prefix");
-                    assert!(prefix <= limit, "case {case}: prefix {prefix} past limit");
-                    assert!(prefix <= payload.len(), "case {case}: prefix past the end");
-                    assert_ne!(payload[prefix - 1], 0xff, "case {case}: 0xff tail");
-                }
-                let chosen = proven.unwrap_or_else(|| {
-                    let mut end = limit.max(previous);
-                    while end < payload.len() && payload[end - 1] == 0xff {
-                        end += 1;
-                    }
-                    end
-                });
-                assert!(chosen >= previous, "case {case}: prefixes must not shrink");
-                assert!(chosen <= payload.len(), "case {case}: prefix past the end");
-                if chosen > 0 {
-                    assert_ne!(
-                        payload[chosen - 1],
-                        0xff,
-                        "case {case}: prefix ends on 0xff"
-                    );
-                }
-                let mut decoder = MqDecoder::new(&payload[..chosen]);
-                for (index, &(ctx, expected)) in bits.iter().take(count).enumerate() {
-                    assert_eq!(
-                        decoder.decode_with_ctx(ctx),
-                        expected,
-                        "case {case}: prefix {chosen} diverges at symbol {index}"
-                    );
-                }
-                previous = chosen;
-                tightened_total += chosen;
-                conservative_total += limit;
-                strict += usize::from(chosen < limit);
+                scan.check(&snapshot, count);
             }
+            tally += scan.tally;
         }
         assert!(
-            tightened_total < conservative_total,
-            "expected savings: {tightened_total} vs {conservative_total}"
+            tally.tightened < tally.conservative,
+            "expected savings: {} vs {}",
+            tally.tightened,
+            tally.conservative
         );
-        assert!(strict > 0);
+        assert!(tally.strict > 0);
         // The corpus must keep covering the states the rule is fragile in.
-        assert!(no_output > 0, "no snapshot before the first byte");
-        assert!(promoted > 0, "no snapshot whose pending byte took a carry");
-        assert!(ff_tail > 0, "no 0xff tail to skip");
-        assert!(empty_pass > 0, "no pass that codes nothing");
+        assert!(tally.no_output > 0, "no snapshot before the first byte");
+        assert!(
+            tally.promoted > 0,
+            "no snapshot whose pending byte took a carry"
+        );
+        assert!(tally.ff_tail > 0, "no 0xff tail to skip");
+        assert!(tally.empty_pass > 0, "no pass that codes nothing");
+    }
+
+    /// Aggregate coverage counters for one snapshot-prefix corpus.
+    #[derive(Default)]
+    struct SnapshotTally {
+        tightened: usize,
+        conservative: usize,
+        strict: usize,
+        no_output: usize,
+        promoted: usize,
+        ff_tail: usize,
+        empty_pass: usize,
+    }
+
+    impl std::ops::AddAssign for SnapshotTally {
+        fn add_assign(&mut self, other: Self) {
+            self.tightened += other.tightened;
+            self.conservative += other.conservative;
+            self.strict += other.strict;
+            self.no_output += other.no_output;
+            self.promoted += other.promoted;
+            self.ff_tail += other.ff_tail;
+            self.empty_pass += other.empty_pass;
+        }
+    }
+
+    /// One case's stream being replayed snapshot by snapshot.
+    struct SnapshotScan<'a> {
+        case: usize,
+        payload: &'a [u8],
+        bits: &'a [(u8, u8)],
+        previous: usize,
+        previous_count: usize,
+        tally: SnapshotTally,
+    }
+
+    impl SnapshotScan<'_> {
+        fn check(&mut self, snapshot: &super::MqSnapshot, count: usize) {
+            let case = self.case;
+            let position = snapshot.position as usize;
+            let limit = (position + 3).min(self.payload.len());
+            self.tally.no_output += usize::from(position == 0);
+            self.tally.promoted +=
+                usize::from(position > 0 && self.payload[position - 1] != snapshot.pending);
+            let start = position.max(1).max(self.previous);
+            let skipped = ff_tail_end(self.payload, start);
+            self.tally.ff_tail += usize::from(skipped > start);
+            self.tally.empty_pass += usize::from(count == self.previous_count);
+            self.previous_count = count;
+            // The contract for a proven prefix: positive, inside the limit,
+            // inside the payload and never ending on 0xff.
+            let proven = snapshot.shortest_prefix(self.payload, self.previous, limit);
+            if let Some(prefix) = proven {
+                assert_prefix_contract(case, prefix, limit, self.payload);
+            }
+            let chosen =
+                proven.unwrap_or_else(|| ff_tail_end(self.payload, limit.max(self.previous)));
+            assert!(
+                chosen >= self.previous,
+                "case {case}: prefixes must not shrink"
+            );
+            assert!(
+                chosen <= self.payload.len(),
+                "case {case}: prefix past the end"
+            );
+            if chosen > 0 {
+                assert_ne!(
+                    self.payload[chosen - 1],
+                    0xff,
+                    "case {case}: prefix ends on 0xff"
+                );
+            }
+            let mut decoder = MqDecoder::new(&self.payload[..chosen]);
+            for (index, &(ctx, expected)) in self.bits.iter().take(count).enumerate() {
+                assert_eq!(
+                    decoder.decode_with_ctx(ctx),
+                    expected,
+                    "case {case}: prefix {chosen} diverges at symbol {index}"
+                );
+            }
+            self.previous = chosen;
+            self.tally.tightened += chosen;
+            self.tally.conservative += limit;
+            self.tally.strict += usize::from(chosen < limit);
+        }
+    }
+
+    fn assert_prefix_contract(case: usize, prefix: usize, limit: usize, payload: &[u8]) {
+        assert!(prefix > 0, "case {case}: empty prefix");
+        assert!(prefix <= limit, "case {case}: prefix {prefix} past limit");
+        assert!(prefix <= payload.len(), "case {case}: prefix past the end");
+        assert_ne!(payload[prefix - 1], 0xff, "case {case}: 0xff tail");
+    }
+
+    /// Encode one random pass, coding nothing when the draw says so.
+    fn encode_random_pass(
+        seed: &mut u64,
+        ctxs: &[u8],
+        coder: &mut MqCoder,
+        bits: &mut Vec<(u8, u8)>,
+    ) {
+        let count = pass_decision_count(seed);
+        let bias = (xorshift(seed) % 5) as u8;
+        for _ in 0..count {
+            let r = xorshift(seed);
+            let ctx = ctxs[(r as usize) % ctxs.len()];
+            let bit = biased_bit(r, bias);
+            coder.encode_with_ctx(ctx, bit);
+            bits.push((ctx, bit));
+        }
+    }
+
+    fn pass_decision_count(seed: &mut u64) -> usize {
+        if xorshift(seed).is_multiple_of(3) {
+            0
+        } else {
+            (xorshift(seed) % 60) as usize
+        }
+    }
+
+    /// One decision: uniform when `bias == 0`, otherwise 1 unless the draw is
+    /// a multiple of the bias.
+    fn biased_bit(r: u64, bias: u8) -> u8 {
+        if bias == 0 {
+            ((r >> 8) & 1) as u8
+        } else {
+            u8::from(!(r >> 8).is_multiple_of(u64::from(bias)))
+        }
+    }
+
+    /// First index at or after `start` whose preceding byte is not 0xff.
+    fn ff_tail_end(payload: &[u8], start: usize) -> usize {
+        let mut end = start;
+        while end < payload.len() && payload[end - 1] == 0xff {
+            end += 1;
+        }
+        end
     }
 
     /// A pending 0xff at a boundary is the case where the fill after the prefix
@@ -1577,11 +1648,7 @@ mod tests {
             .map(|_| {
                 let r = xorshift(seed);
                 let ctx = ctxs[(r as usize) % ctxs.len()];
-                let bit = if bias == 0 {
-                    ((r >> 8) & 1) as u8
-                } else {
-                    u8::from((r >> 8) % u64::from(bias) != 0)
-                };
+                let bit = biased_bit(r, bias);
                 (ctx, bit)
             })
             .collect()

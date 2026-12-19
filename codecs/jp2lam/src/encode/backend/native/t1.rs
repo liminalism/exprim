@@ -6,7 +6,7 @@ use crate::dwt::norms::reversible_exponent;
 use crate::encode::counters;
 use crate::encode::profile_enter;
 use crate::j2k::decode_markers::CodeBlockStyle;
-use crate::mq::{MqCoder, T1_CTXNO_AGG, T1_CTXNO_UNI, T1_CTXNO_ZC};
+use crate::mq::{MqCoder, MqSnapshot, T1_CTXNO_AGG, T1_CTXNO_UNI, T1_CTXNO_ZC};
 use crate::plan::BandOrientation;
 use crate::profile::{BlockClass, classify_from_nonzero_fraction};
 use crate::simd::PRIMITIVES;
@@ -138,6 +138,28 @@ pub(crate) enum NativeTier1PassCodingMode {
     Raw,
 }
 
+/// How the byte length of a coding pass that shares a terminated segment is
+/// derived.
+///
+/// Only the exact byte-target irreversible single-layer encode opts into
+/// [`Self::Interval`]: there the pass budget is spent by selecting prefixes, so
+/// a pass length that is too long takes bytes from another pass. Lossless and
+/// every other lane keep the conservative rule, which costs no snapshots.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NativeTier1LengthPolicy {
+    /// Write position plus the bytes the MQ registers may still hold.
+    Conservative,
+    /// Shortest prefix of the final segment the Annex C decoder still
+    /// reproduces the pass from, resolved from the captured interval.
+    Interval,
+}
+
+impl NativeTier1LengthPolicy {
+    fn captures_interval(self) -> bool {
+        self == Self::Interval
+    }
+}
+
 #[cfg(test)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct NativeTier1Pass {
@@ -257,10 +279,12 @@ where
         code_block_size,
         CodeBlockStyle::default(),
         true,
+        NativeTier1LengthPolicy::Conservative,
         max_bitplanes_for_subband,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn encode_component_coefficients_for_tile_with_max_bitplanes<F>(
     coefficients: &NativeComponentCoefficients,
     tile_index: u16,
@@ -268,6 +292,7 @@ pub(crate) fn encode_component_coefficients_for_tile_with_max_bitplanes<F>(
     code_block_size: CodeBlockSize,
     style: CodeBlockStyle,
     measure_distortion: bool,
+    length_policy: NativeTier1LengthPolicy,
     mut max_bitplanes_for_subband: F,
 ) -> NativeEncodedTier1Layout
 where
@@ -328,6 +353,7 @@ where
                 planes,
                 style,
                 measure_distortion,
+                length_policy,
                 worker,
             );
             (rect.block_id, band, block)
@@ -369,6 +395,7 @@ fn encode_rect(
     planes: u8,
     style: CodeBlockStyle,
     measure: bool,
+    length_policy: NativeTier1LengthPolicy,
     worker: &mut Worker,
 ) -> NativeEncodedTier1CodeBlock {
     if style == CodeBlockStyle::default() {
@@ -389,7 +416,7 @@ fn encode_rect(
                 max,
                 nnz,
             );
-            return encode_with_worker(&block, style, measure, worker);
+            return encode_with_worker(&block, style, measure, length_policy, worker);
         }
     }
     pack_codeblock_coefficients_into(coefficients, rect, &mut worker.samples);
@@ -404,7 +431,7 @@ fn encode_rect(
         rect.y1 as usize,
         std::mem::take(&mut worker.samples),
     );
-    let block = encode_with_worker(&analyzed, style, measure, worker);
+    let block = encode_with_worker(&analyzed, style, measure, length_policy, worker);
     worker.samples = analyzed.coefficients;
     block
 }
@@ -598,13 +625,20 @@ pub(crate) fn encode_codeblock_styled(
     style: CodeBlockStyle,
     measure_distortion: bool,
 ) -> NativeEncodedTier1CodeBlock {
-    encode_with_worker(block, style, measure_distortion, &mut Worker::default())
+    encode_with_worker(
+        block,
+        style,
+        measure_distortion,
+        NativeTier1LengthPolicy::Conservative,
+        &mut Worker::default(),
+    )
 }
 
 fn encode_with_worker(
     block: &NativeTier1CodeBlock,
     style: CodeBlockStyle,
     measure_distortion: bool,
+    length_policy: NativeTier1LengthPolicy,
     worker: &mut Worker,
 ) -> NativeEncodedTier1CodeBlock {
     let sample_count = block.width.saturating_mul(block.height);
@@ -616,11 +650,19 @@ fn encode_with_worker(
     } else {
         sample_count * std::mem::size_of::<u16>()
     };
+    // Interval snapshots are only allocated for the tightened policy, and only
+    // the packed single-segment path can use them.
+    let interval_bytes = if packed && length_policy.captures_interval() {
+        coding_pass_count(block.magnitude_bitplanes) * std::mem::size_of::<MqSnapshot>()
+    } else {
+        0
+    };
     crate::encode::counters::record_codeblock_worker(
         sample_count
             .saturating_mul(std::mem::size_of::<i32>())
             .saturating_add(state_bytes)
             .saturating_add(sample_count / 2 + 64)
+            .saturating_add(interval_bytes)
             .saturating_add(
                 coding_pass_count(block.magnitude_bitplanes)
                     * std::mem::size_of::<NativeEncodedTier1Pass>(),
@@ -650,9 +692,9 @@ fn encode_with_worker(
         // Specialize once per block so the lossless inner loops have no
         // distortion arithmetic or per-sample policy branch.
         return if measure_distortion {
-            encode_codeblock_single_term::<true>(block, worker)
+            encode_codeblock_single_term::<true>(block, length_policy, worker)
         } else {
-            encode_codeblock_single_term::<false>(block, worker)
+            encode_codeblock_single_term::<false>(block, length_policy, worker)
         };
     }
 
@@ -806,6 +848,27 @@ const MQ_PASS_PENDING_BYTES: usize = 3;
 /// byte after 0xff.
 const RAW_PASS_PENDING_BYTES: usize = 2;
 
+/// Record the arithmetic interval at a pass boundary when the policy asks for
+/// tightened lengths; the conservative policy keeps no snapshots at all.
+fn capture_interval(coder: &MqCoder, intervals: &mut Option<Vec<MqSnapshot>>) {
+    if let Some(intervals) = intervals {
+        intervals.push(coder.snapshot());
+    }
+}
+
+/// Fallback when the interval does not prove a shorter prefix: the historical
+/// rule, extended past a trailing 0xff so the prefix ends on a byte the
+/// decoder's fill can follow.
+fn conservative_prefix(payload: &[u8], position: usize, previous: usize) -> usize {
+    let mut end = (position + MQ_PASS_PENDING_BYTES)
+        .min(payload.len())
+        .max(previous);
+    while end < payload.len() && payload[end - 1] == 0xff {
+        end += 1;
+    }
+    end
+}
+
 /// Give the passes of a just-terminated codeword segment their byte lengths:
 /// the coder's running byte count at each pass, with the final pass absorbing
 /// the termination bytes, so the lengths sum to the segment exactly and
@@ -840,6 +903,7 @@ fn close_segment(
 /// per-pass restart). Matches OpenJPEG's default (non-TERMALL) behavior.
 fn encode_codeblock_single_term<const MEASURE: bool>(
     block: &NativeTier1CodeBlock,
+    length_policy: NativeTier1LengthPolicy,
     worker: &mut Worker,
 ) -> NativeEncodedTier1CodeBlock {
     let estimated_capacity = (block.width * block.height) / 2 + 64;
@@ -853,6 +917,11 @@ fn encode_codeblock_single_term<const MEASURE: bool>(
     // (kind, bitplane, newly_significant, snapshot_after, significant_before, mse_numerator)
     let mut metas: Vec<(NativeTier1PassKind, u8, usize, usize, usize, f64)> =
         Vec::with_capacity(coding_pass_count(block.magnitude_bitplanes));
+    // Arithmetic interval at each pass boundary, in the same order as `metas`;
+    // only the interval policy keeps them, so lossless pays nothing.
+    let mut intervals: Option<Vec<MqSnapshot>> = length_policy
+        .captures_interval()
+        .then(|| Vec::with_capacity(coding_pass_count(block.magnitude_bitplanes)));
     let mut significant_so_far = 0usize;
 
     let top = block.magnitude_bitplanes - 1;
@@ -867,6 +936,7 @@ fn encode_codeblock_single_term<const MEASURE: bool>(
         0,
         cl_mse,
     ));
+    capture_interval(&coder, &mut intervals);
     significant_so_far += ns;
 
     for bitplane in (0..top).rev() {
@@ -881,6 +951,7 @@ fn encode_codeblock_single_term<const MEASURE: bool>(
             significant_before_sp,
             sp_mse,
         ));
+        capture_interval(&coder, &mut intervals);
         significant_so_far += sp_ns;
 
         let mr_mse = packed.refine::<MEASURE>(&mut coder, bitplane);
@@ -892,6 +963,7 @@ fn encode_codeblock_single_term<const MEASURE: bool>(
             significant_before_sp,
             mr_mse,
         ));
+        capture_interval(&coder, &mut intervals);
 
         let (cl_ns, cl_mse) = packed.cleanup::<MEASURE>(&mut coder, bitplane);
         metas.push((
@@ -902,6 +974,7 @@ fn encode_codeblock_single_term<const MEASURE: bool>(
             significant_so_far,
             cl_mse,
         ));
+        capture_interval(&coder, &mut intervals);
         significant_so_far += cl_ns;
     }
 
@@ -920,7 +993,15 @@ fn encode_codeblock_single_term<const MEASURE: bool>(
         let cumulative = if i == last_idx {
             total
         } else {
-            (snap + MQ_PASS_PENDING_BYTES).min(total)
+            match intervals.as_ref().and_then(|intervals| intervals.get(i)) {
+                // The decoder reproduces this pass from any prefix whose
+                // virtual all-ones continuation stays inside the interval
+                // captured at the boundary; take the shortest one.
+                Some(interval) => interval
+                    .shortest_prefix(&terminated, previous, snap + MQ_PASS_PENDING_BYTES)
+                    .unwrap_or_else(|| conservative_prefix(&terminated, snap, previous)),
+                None => (snap + MQ_PASS_PENDING_BYTES).min(total),
+            }
         };
         let length = cumulative - previous;
         previous = cumulative;
@@ -1602,7 +1683,7 @@ fn plan_coding_passes(coefficients: &[i32], magnitude_bitplanes: u8) -> Vec<Nati
 #[cfg(test)]
 mod tests {
     use super::{
-        NativeTier1Layout, NativeTier1PassCodingMode, NativeTier1PassKind,
+        NativeTier1Layout, NativeTier1LengthPolicy, NativeTier1PassCodingMode, NativeTier1PassKind,
         NativeTier1PassTermination, analyze_component_layout, band_max_bitplanes,
         encode_band_styled, encode_component_coefficients_for_tile_with_max_bitplanes,
         encode_component_coefficients_with, encode_placeholder_tier1,
@@ -1630,6 +1711,47 @@ mod tests {
                 for density in [1, 5, 23] {
                     check_packed_block(band, w, h, density, &mut seed);
                 }
+            }
+        }
+    }
+
+    fn check_packed_wide_block(band: BandOrientation, w: usize, h: usize) {
+        let data: Vec<i32> = (0..w * h)
+            .map(|i| match i % 7 {
+                0 => (1 << 20) + (i as i32),
+                1 => -((1 << 19) + (i as i32)),
+                2 => 1 << 20,
+                3 => -(1 << 19),
+                4 => (1 << 20) - 1,
+                5 => (1 << 19) - 1,
+                _ => 0,
+            })
+            .collect();
+        let block = super::analyze_codeblock_coefficients(0, 0, band, 21, 0, 0, w, h, data);
+        let style = CodeBlockStyle::default();
+        let mut expected = super::encode_general(&block, style);
+        // The optimized path reports the pre-SP count for refinement.
+        let mut before_sp = 0;
+        for pass in &mut expected.passes {
+            if pass.kind == super::NativeTier1PassKind::SignificancePropagation {
+                before_sp = pass.significant_before;
+            } else if pass.kind == super::NativeTier1PassKind::MagnitudeRefinement {
+                pass.significant_before = before_sp;
+            }
+        }
+        assert_eq!(
+            super::encode_codeblock_styled(&block, style, true),
+            expected,
+            "band {band:?} {w}x{h}"
+        );
+    }
+
+    #[test]
+    fn packed_wide_boundary_and_partial_stripes_match_general() {
+        use crate::plan::BandOrientation::*;
+        for band in [Ll, Hl, Lh, Hh] {
+            for (w, h) in [(5, 3), (7, 2), (4, 1), (9, 5)] {
+                check_packed_wide_block(band, w, h);
             }
         }
     }
@@ -1688,7 +1810,15 @@ mod tests {
         };
         let mut worker = super::Worker::default();
         assert_eq!(
-            super::encode_rect(&source, &rect, 18, style, true, &mut worker),
+            super::encode_rect(
+                &source,
+                &rect,
+                18,
+                style,
+                true,
+                NativeTier1LengthPolicy::Conservative,
+                &mut worker
+            ),
             expected
         );
         assert_eq!(worker.samples.capacity(), 0);
@@ -1817,6 +1947,7 @@ mod tests {
             code_block_size,
             CodeBlockStyle::default(),
             true,
+            super::NativeTier1LengthPolicy::Conservative,
             |_, band| band_max_bitplanes(8, 2, band),
         );
 
@@ -2162,6 +2293,175 @@ mod tests {
             coefficients,
         );
         assert_mq_prefixes(&block);
+    }
+
+    fn interval_encode(block: &super::NativeTier1CodeBlock) -> super::NativeEncodedTier1CodeBlock {
+        super::encode_with_worker(
+            block,
+            CodeBlockStyle::default(),
+            false,
+            NativeTier1LengthPolicy::Interval,
+            &mut super::Worker::default(),
+        )
+    }
+
+    /// Check one generated block: the interval policy must keep the same
+    /// symbols and terminated payload as the conservative rule, never lengthen
+    /// a pass, stay monotone and end at the payload, and every selected prefix
+    /// must decode exactly the coefficients the full segment decodes for the
+    /// same passes. Returns the conservative and tightened byte totals.
+    fn check_interval_block(
+        w: usize,
+        h: usize,
+        band: BandOrientation,
+        density: u32,
+        seed: &mut u32,
+    ) -> (usize, usize) {
+        let data: Vec<i32> = (0..w * h)
+            .map(|_| {
+                *seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                if seed.is_multiple_of(density) {
+                    (*seed as i32) >> 16
+                } else {
+                    0
+                }
+            })
+            .collect();
+        let block = super::analyze_codeblock_coefficients(0, 0, band, 18, 0, 0, w, h, data);
+        if block.magnitude_bitplanes == 0 {
+            return (0, 0);
+        }
+        let conservative = super::encode_codeblock_styled(&block, CodeBlockStyle::default(), false);
+        let tightened = interval_encode(&block);
+        let label = format!("{w}x{h} {band:?} density {density}");
+        assert_eq!(conservative.payload, tightened.payload, "{label}: payload");
+        assert_eq!(conservative.passes.len(), tightened.passes.len(), "{label}");
+        assert!(!tightened.payload.is_empty(), "{label}");
+        assert_ne!(
+            tightened.payload.last(),
+            Some(&0xff),
+            "{label}: the segment may not end on 0xff"
+        );
+
+        let last = tightened.passes.len() - 1;
+        let mut running = 0;
+        let mut conservative_total = 0;
+        let mut tightened_total = 0;
+        for (index, (old, new)) in conservative
+            .passes
+            .iter()
+            .zip(&tightened.passes)
+            .enumerate()
+        {
+            assert_eq!(
+                (old.kind, old.bitplane, old.newly_significant),
+                (new.kind, new.bitplane, new.newly_significant),
+                "{label}: pass {index} symbols"
+            );
+            assert!(
+                new.cumulative_length <= old.cumulative_length,
+                "{label}: pass {index} lengthened"
+            );
+            running += new.length;
+            assert_eq!(new.cumulative_length, running, "{label}: pass {index}");
+            if index < last {
+                let before = if index == 0 {
+                    0
+                } else {
+                    tightened.passes[index - 1].cumulative_length
+                };
+                assert!(
+                    new.cumulative_length >= before,
+                    "{label}: pass {index} not monotone"
+                );
+                if new.cumulative_length > 0 {
+                    assert_ne!(
+                        tightened.payload[new.cumulative_length - 1],
+                        0xff,
+                        "{label}: pass {index} prefix ends on 0xff"
+                    );
+                }
+                conservative_total += old.cumulative_length;
+                tightened_total += new.cumulative_length;
+            }
+        }
+        assert_eq!(
+            tightened.passes[last].cumulative_length,
+            tightened.payload.len(),
+            "{label}: the last pass takes the segment"
+        );
+
+        let max_bitplanes = block.zero_bitplanes + block.magnitude_bitplanes;
+        for (index, pass) in tightened.passes.iter().enumerate().take(last) {
+            let passes = index as u32 + 1;
+            let expected = crate::decode::t1::decode_codeblock(
+                w,
+                h,
+                band,
+                max_bitplanes,
+                block.zero_bitplanes as u32,
+                passes,
+                false,
+                &tightened.payload,
+            )
+            .expect("full segment decodes");
+            let actual = crate::decode::t1::decode_codeblock(
+                w,
+                h,
+                band,
+                max_bitplanes,
+                block.zero_bitplanes as u32,
+                passes,
+                false,
+                &tightened.payload[..pass.cumulative_length],
+            )
+            .expect("prefix decodes");
+            let prefix = pass.cumulative_length;
+            assert_eq!(
+                actual.coefficients, expected.coefficients,
+                "{label}: pass {index} at prefix {prefix}"
+            );
+        }
+        (conservative_total, tightened_total)
+    }
+
+    /// Generated sparse, dense, long and partially filled blocks: every prefix
+    /// the interval policy selects must be decision-exact, and the policy must
+    /// actually save bytes.
+    #[test]
+    fn interval_lengths_decode_every_selected_pass() {
+        let mut seed = 0x9E37_79B9u32;
+        let mut conservative_total = 0usize;
+        let mut tightened_total = 0usize;
+        for (w, h) in [(1, 1), (3, 2), (4, 4), (8, 8), (13, 7), (16, 16)] {
+            for band in [
+                BandOrientation::Ll,
+                BandOrientation::Hl,
+                BandOrientation::Lh,
+                BandOrientation::Hh,
+            ] {
+                for density in [1, 7] {
+                    let (conservative, tightened) =
+                        check_interval_block(w, h, band, density, &mut seed);
+                    conservative_total += conservative;
+                    tightened_total += tightened;
+                }
+            }
+        }
+        // The tightened rule must actually save, not merely never lengthen.
+        assert!(
+            tightened_total * 50 <= conservative_total * 49,
+            "expected at least 2% savings: {tightened_total} vs {conservative_total}"
+        );
+        // A full-size code block: long prefix chains and many passes. It must
+        // save as well, though the pinned ratio above is over the small matrix.
+        for band in [BandOrientation::Ll, BandOrientation::Hh] {
+            let (conservative, tightened) = check_interval_block(64, 64, band, 7, &mut seed);
+            assert!(
+                tightened < conservative,
+                "64x64 {band:?}: no savings ({tightened} vs {conservative})"
+            );
+        }
     }
 
     #[test]

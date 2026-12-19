@@ -127,6 +127,29 @@ fn frontier_components(layouts: &[NativeEncodedTier1Layout]) -> Vec<Vec<Frontier
         .collect()
 }
 
+fn push_choice(
+    choices: &mut Vec<BlockChoice>,
+    bodies: &mut Vec<Vec<u8>>,
+    block: &NativeEncodedTier1CodeBlock,
+    passes: u16,
+) {
+    let passes = usize::from(passes).min(block.passes.len());
+    let bytes = if passes == 0 {
+        0
+    } else {
+        block.passes[passes - 1].cumulative_length
+    };
+    assert!(
+        bytes <= block.payload.len(),
+        "selected prefix exceeds payload"
+    );
+    choices.push(BlockChoice {
+        passes: passes as u16,
+        bytes,
+    });
+    bodies.push(block.payload[..bytes].to_vec());
+}
+
 fn choices_and_bodies(
     layouts: &[NativeEncodedTier1Layout],
     selections: &[NativeTier1SelectionLayout],
@@ -136,21 +159,7 @@ fn choices_and_bodies(
     for (layout, selection) in layouts.iter().zip(selections) {
         for (band, selected_band) in layout.bands.iter().zip(&selection.bands) {
             for (block, &passes) in band.blocks.iter().zip(&selected_band.selected_passes) {
-                let passes = usize::from(passes).min(block.passes.len());
-                let bytes = if passes == 0 {
-                    0
-                } else {
-                    block.passes[passes - 1].cumulative_length
-                };
-                assert!(
-                    bytes <= block.payload.len(),
-                    "selected prefix exceeds payload"
-                );
-                choices.push(BlockChoice {
-                    passes: passes as u16,
-                    bytes,
-                });
-                bodies.push(block.payload[..bytes].to_vec());
+                push_choice(&mut choices, &mut bodies, block, passes);
             }
         }
     }
@@ -376,7 +385,7 @@ fn differential_stuffing_emits_ff_bytes() {
 #[test]
 fn default_choices_price_each_packet_as_an_empty_packet() {
     let layouts = mixed_layouts();
-    let frontier = FrontierPackets::new(frontier_components(&layouts), ProgressionOrder::Lrcp);
+    let mut frontier = FrontierPackets::new(frontier_components(&layouts), ProgressionOrder::Lrcp);
     // component 0 has resolutions 0, 1 and 2; component 1 has 0 and 2.
     assert_eq!(frontier.payload_len(), 5);
     assert!(
@@ -523,4 +532,256 @@ fn header_stuffing_validation_follows_annex_b101() {
     assert!(validate_header_stuffing(&[0xff, 0x8f]).is_err());
     assert!(validate_header_stuffing(&[0xff, 0x90]).is_err());
     assert!(validate_header_stuffing(&[0xff]).is_err());
+}
+
+// ---------------------------------------------------------------------------
+// Reserve-bounded deferred pricing
+// ---------------------------------------------------------------------------
+
+fn selection_from_choices(
+    layouts: &[NativeEncodedTier1Layout],
+    choices: &[BlockChoice],
+) -> Vec<NativeTier1SelectionLayout> {
+    let mut id = 0usize;
+    layouts
+        .iter()
+        .map(|layout| NativeTier1SelectionLayout {
+            bands: layout
+                .bands
+                .iter()
+                .map(|band| NativeTier1SelectionBand {
+                    resolution: band.resolution,
+                    band: band.band,
+                    selected_passes: band
+                        .blocks
+                        .iter()
+                        .map(|_| {
+                            let passes = choices[id].passes;
+                            id += 1;
+                            passes
+                        })
+                        .collect(),
+                })
+                .collect(),
+        })
+        .collect()
+}
+
+#[test]
+fn payload_upper_bound_covers_wide_sparse_deep_and_large_lengths() {
+    let wide = (0..400)
+        .map(|index| (index / 20, (index % 256) as u8))
+        .collect::<Vec<_>>();
+    let deep = (0..32 * 32)
+        .map(|index| (index / 32, (index % 17) as u8))
+        .collect::<Vec<_>>();
+    let components = vec![vec![
+        FrontierBand {
+            resolution: 0,
+            blocks: wide,
+        },
+        FrontierBand {
+            resolution: 1,
+            blocks: deep,
+        },
+        FrontierBand {
+            resolution: 2,
+            blocks: Vec::new(),
+        },
+    ]];
+    let mut frontier = FrontierPackets::new(components, ProgressionOrder::Lrcp);
+    let block_count = frontier.choices().len();
+    // All-empty: three packets, each exactly one byte.
+    assert_eq!(frontier.payload_upper_bound(), 3);
+    assert_eq!(frontier.payload_len(), 3);
+
+    // Small, boundary and very large (but representable) segment lengths.
+    let lengths = [0usize, 1, 127, 128, 1024, 1 << 20, 1 << 31];
+    for id in 0..block_count {
+        let choice = BlockChoice {
+            passes: ((id % 164) + 1) as u16,
+            bytes: lengths[id % lengths.len()],
+        };
+        assert!(frontier.try_set(id, choice, usize::MAX), "set block {id}");
+    }
+    assert!(
+        frontier.dirty_count > 0,
+        "bulk commits should defer pricing"
+    );
+    let body = frontier.body_total;
+    let upper = frontier.payload_upper_bound();
+    let exact = frontier.payload_len(); // synchronizes
+    assert!(exact <= upper);
+    assert!(exact >= body);
+    // The bounded header slack stays tiny next to a multi-gigabyte body.
+    assert!(upper - exact <= exact / 8 + 64, "slack {}", upper - exact);
+}
+
+#[test]
+fn empty_and_typical_masks_have_sharp_bounds() {
+    let layouts = mixed_layouts();
+    let mut frontier = FrontierPackets::new(frontier_components(&layouts), ProgressionOrder::Lrcp);
+    let packet_count = 5;
+    assert_eq!(frontier.payload_upper_bound(), packet_count);
+    assert_eq!(frontier.payload_len(), packet_count);
+
+    let selections = layouts.iter().map(mixed_selection).collect::<Vec<_>>();
+    let (choices, _) = choices_and_bodies(&layouts, &selections);
+    for (id, &choice) in choices.iter().enumerate() {
+        assert!(frontier.try_set(id, choice, usize::MAX));
+    }
+    let upper = frontier.payload_upper_bound();
+    let exact = frontier.payload_len();
+    assert!(upper >= exact);
+    // The tag-tree bound is node-count based, not a per-block constant.
+    assert!(upper - exact <= exact.max(64));
+}
+
+#[test]
+fn pass_count_contract_stops_at_164_without_partial_mutation() {
+    let components = vec![vec![FrontierBand {
+        resolution: 0,
+        blocks: vec![(0, 4), (0, 2)],
+    }]];
+    let mut frontier = FrontierPackets::new(components, ProgressionOrder::Lrcp);
+
+    assert!(frontier.try_set(
+        0,
+        BlockChoice {
+            passes: 164,
+            bytes: 1
+        },
+        usize::MAX
+    ));
+    assert_eq!(frontier.choices()[0].passes, 164);
+
+    let rejected = [
+        BlockChoice {
+            passes: 165,
+            bytes: 1,
+        },
+        BlockChoice {
+            passes: 256,
+            bytes: 1,
+        },
+        BlockChoice {
+            passes: 0,
+            bytes: 1,
+        },
+    ];
+    for bad in rejected {
+        assert!(!frontier.try_set(0, bad, usize::MAX), "accepted {bad:?}");
+        assert_eq!(frontier.choices()[0].passes, 164);
+    }
+
+    let snapshot = frontier.choices().to_vec();
+    for bad in rejected {
+        assert!(!frontier.try_batch(
+            &[
+                (
+                    0,
+                    BlockChoice {
+                        passes: 1,
+                        bytes: 1
+                    }
+                ),
+                (1, bad),
+            ],
+            usize::MAX
+        ));
+        assert_eq!(frontier.choices(), snapshot.as_slice());
+    }
+}
+
+#[test]
+fn random_updates_keep_upper_bound_above_exact() {
+    let layouts = mixed_layouts();
+    let selections = layouts.iter().map(mixed_selection).collect::<Vec<_>>();
+    let (choices, _) = choices_and_bodies(&layouts, &selections);
+    let mut frontier = FrontierPackets::new(frontier_components(&layouts), ProgressionOrder::Lrcp);
+    let mut state = 0x1234_5678u32;
+    for step in 0..200 {
+        state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+        let id = (state as usize) % choices.len();
+        let pick = (state >> 8) as usize % 3;
+        let choice = match pick {
+            0 => BlockChoice::default(),
+            1 => choices[(id + step) % choices.len()],
+            _ => BlockChoice {
+                passes: ((state >> 16) % 165) as u16,
+                bytes: 1usize << ((state >> 20) % 25),
+            },
+        };
+        if !choice.is_valid() {
+            continue;
+        }
+        let _accepted = frontier.try_set(id, choice, usize::MAX);
+        let upper = frontier.payload_upper_bound();
+        let exact = frontier.payload_len();
+        assert!(exact <= upper, "step {step}: {exact} > {upper}");
+    }
+}
+
+#[test]
+fn deferred_commits_synchronize_to_the_writer_exactly() {
+    let layouts = mixed_layouts();
+    let selections = layouts.iter().map(mixed_selection).collect::<Vec<_>>();
+    let (choices, bodies) = choices_and_bodies(&layouts, &selections);
+    let mut frontier = FrontierPackets::new(frontier_components(&layouts), ProgressionOrder::Lrcp);
+
+    for (id, &choice) in choices.iter().enumerate() {
+        assert!(frontier.try_set(id, choice, usize::MAX));
+    }
+    // Repeated dirty mismatches in the same packets must still synchronize.
+    for _ in 0..3 {
+        assert!(frontier.try_set(0, BlockChoice::default(), usize::MAX));
+        assert!(frontier.try_set(0, choices[0], usize::MAX));
+    }
+    assert!(frontier.dirty_count > 0);
+
+    let real = real_payload(&layouts, &selections, ProgressionOrder::Lrcp);
+    assert_eq!(frontier.payload_len(), real.byte_len());
+    let assembled = frontier.finish(bodies).expect("finish deferred frontier");
+    assert_eq!(payload_bytes(&assembled), payload_bytes(&real));
+}
+
+#[test]
+fn near_cap_and_batch_rejections_roll_back_while_dirty() {
+    let layouts = mixed_layouts();
+    let selections = layouts.iter().map(mixed_selection).collect::<Vec<_>>();
+    let (choices, _) = choices_and_bodies(&layouts, &selections);
+    let mut frontier = FrontierPackets::new(frontier_components(&layouts), ProgressionOrder::Lrcp);
+
+    for (id, &choice) in choices.iter().enumerate().take(4) {
+        assert!(frontier.try_set(id, choice, usize::MAX));
+    }
+    assert!(frontier.dirty_count > 0);
+    let before_choices = frontier.choices().to_vec();
+    let before_body = frontier.body_total;
+    let exact = frontier.payload_len(); // synchronize before the probes
+    assert_eq!(frontier.dirty_count, 0);
+
+    let real = real_payload(
+        &layouts,
+        &selection_from_choices(&layouts, &before_choices),
+        ProgressionOrder::Lrcp,
+    );
+    assert_eq!(exact, real.byte_len());
+    let current = before_choices[0];
+    assert!(!frontier.try_set(0, current, exact.saturating_sub(1)));
+    assert!(frontier.try_set(0, current, exact));
+
+    // A batch is atomic: the same changes are rejected at a low cap, then
+    // accepted together at an unbounded cap.
+    let batch = vec![(4, choices[4]), (5, choices[5]), (6, choices[6])];
+    assert!(!frontier.try_batch(&batch, 0));
+    assert_eq!(frontier.choices(), before_choices.as_slice());
+    assert_eq!(frontier.body_total, before_body);
+    assert!(frontier.try_batch(&batch, usize::MAX));
+
+    for (id, &choice) in choices.iter().enumerate().skip(7) {
+        assert!(frontier.try_set(id, choice, usize::MAX));
+    }
+    let real = real_payload(&layouts, &selections, ProgressionOrder::Lrcp);
+    assert_eq!(frontier.payload_len(), real.byte_len());
 }

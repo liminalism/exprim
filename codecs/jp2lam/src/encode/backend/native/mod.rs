@@ -9,6 +9,7 @@ pub(crate) mod layout;
 mod rate;
 pub(crate) mod t1;
 mod t2;
+mod wavefront;
 
 pub(crate) use backend::{
     NativeBackend, NativeComponentCoefficients, UnquantizedComponentDwt, UnquantizedTileDwt,

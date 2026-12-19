@@ -374,6 +374,36 @@ record exprim.jp2.plane-pool/2 : work {
     author "dk"
 }
 
+record exprim.jp2.quality-slope-encoder/1 : work {
+    title "Stop slope-driven quality presets before coding any rejected passes"
+    state proposed
+    scope [ path "codecs/jp2lam/src/encode/**", path "codecs/jp2lam/tests/**" ]
+    intent """
+        The user asked for zero discarded Tier-1 work. Apply pre-MQ selection to eligible single-layer ApproxQuality presets and preserve hard caps, perceptual search, document trimming and bounded paths.
+        """
+    trace [
+        "Whole-plane forecasts underspent quality 90 by 18% and lost 1.58 dB on Kodak. Reprice the next plane from observed lengths of committed passes.",
+        "The old quality mode included subband gain twice in distortion. Normalize once as in exact-rate mode and recalibrate the quality-to-slope scale in the new units.",
+        "DocumentTrim tests for negligible measured error and perceptual quality evaluates decoded output. Neither is a fixed lambda target, so leave their stopping rules intact."
+    ]
+    acceptance {
+        check calibration {
+            statement """
+                Measure the quality ladder against the previous preset including size, PSNR, SSIMULACRA2 and monotonicity. Preserve calibrated utility, test edge values and document any tradeoffs.
+                """
+            method observation
+        }
+        check no-discard {
+            statement """
+                For eligible quality-lambda requests verify every generated pass reaches the codestream, each included block flushes once and output decodes independently.
+                """
+            method observation
+        }
+    }
+    derived_from [ @exprim.jp2.single-pass-rdo ]
+    author "dk"
+}
+
 record exprim.jp2.single-pass-rdo/1 : work {
     title "Drive single-layer lossy encoding from a live rate-distortion frontier"
     state proposed
@@ -388,7 +418,24 @@ record exprim.jp2.single-pass-rdo/1 : work {
         "Use wavelet-domain estimates to schedule work only. The supplied DCT fit is specific to a different transform and cannot guarantee a JPEG 2000 byte bound.",
         "The cursor borrows quantized planes and packs a strided block only on first advance. Measured pass points and exact checkpoint lengths remain separate from histogram estimates.",
         "The first serial wavefront met all 180 caps and ran faster on Kodak, but lost 0.18–0.33 dB at matched sizes. Diagnose priority errors before accepting the allocator.",
-        "Count affected packet headers with the same bit writer used for final emission. A batch changes multiple leaves, so test one joint price and rollback atomically on rejection."
+        "Count affected packet headers with the same bit writer used for final emission. A batch changes multiple leaves, so test one joint price and rollback atomically on rejection.",
+        "The first integration selected largest fitting groups and never called the slope allocator. Its timing is a development control only. Remove the duplicate selector and rerun matched-rate tests.",
+        "Full-depth test traces will compare chosen block endpoints against the concave hull at the same modeled byte cost. Distinguish paid weak tails from a transform or weighting error.",
+        "The first slope heap stranded Kodak 18 luma block 1 at K=3: pass 4 cost one byte and zero immediate gain. The equal-cost hull favored K=29. Price unlocking the next plane.",
+        "Rejected repeated low-threshold bulk commits. On Kodak 23 a measured gain-per-byte near 79 remained unselected while committing gains below one. Prioritize measured work after one prefix.",
+        "Parallelize only independent transforms, histogram seeds and speculative plane openings. Ordered selection must stay deterministic across worker counts and preserve exact packet prices.",
+        "A conservative single prefix capped at three quarters of the payload eliminated the Kodak 5 outlier. A forecast may start work, never justify a weak prefix commit.",
+        "Full-depth exact FLUSH improved Kodak mean PSNR by 0.017–0.025 dB over OpenJPEG at matched sizes. Use that control to distinguish addressable selection loss.",
+        "Sparse high-frequency planes cost less MQ data than the entropy forecast. Kodak 1 block 70 used 128 versus 241 estimated bytes, hiding a valuable significance pass.",
+        "Stage timing on 3–7 megapixel RGB shows repeated near-cap header walks dominate larger images. One frame spent 797 ms on packet updates. Tighten the provable reserve.",
+        "On Kodak at 4 bpp, 107 blocks per image selected significance but rejected both refinement and cleanup. Defer those scans until their projected value competes.",
+        "Use measured inclusion, tag-tree and length fields to bound headers in constant time. Near the cap, synchronize affected packets exactly before accepting another choice.",
+        "Bound near-cap search to avoid thousands of declining header probes. Leave at most a small budget residue instead of speculating on inaccessible coefficients.",
+        "Calibrate weights on subbands, never on image identities. Reducing chroma and finest-detail importance slightly raised both matched-size metrics across Kodak and two independent corpora.",
+        "Discarded a fused three-channel color transform: preinitializing all destination planes and synchronizing conversion before the DWT cost more than separate channel reads.",
+        "Avoid paid zero-gain steps under pressure except to unlock a valuable plane. When every plane fits, preserve final closure passes for full-depth compatibility.",
+        "The single tile part must fit the 32-bit Psot field. Clamp the usable body before Tier-1, including the SOT and SOD segment lengths.",
+        "Larger groups and early termination reduced large-image header bottlenecks, bringing four-worker high-rate throughput close to OpenJPEG. Retain matched-size measurements because nominal rates can underfill."
     ]
     acceptance {
         check checkpoint {
@@ -396,6 +443,7 @@ record exprim.jp2.single-pass-rdo/1 : work {
                 Compare restored MQ terminations with fresh prefix encodes across generated decisions and real blocks. Quantify bytes saved and verify decode.
                 """
             method observation
+            verified_by [ @exprim.evidence.jp2lam-frontier-cuts ]
         }
         check corpus {
             statement """
@@ -408,6 +456,7 @@ record exprim.jp2.single-pass-rdo/1 : work {
                 Verify resumable Tier-1 decisions, distortion, flags and every partial pass, including partial stripes, against the independent batch path.
                 """
             method observation
+            verified_by [ @exprim.evidence.jp2lam-frontier-cuts ]
         }
         check frontier {
             statement """
@@ -420,6 +469,7 @@ record exprim.jp2.single-pass-rdo/1 : work {
                 Compare exact header and payload accounting with emitted bytes for sparse blocks, tag trees, stuffing, pass and length transitions. Verify exact file caps and single emission.
                 """
             method observation
+            verified_by [ @exprim.evidence.jp2lam-frontier-cuts ]
         }
     }
     derived_from [ @exprim.jp2.lossy-encoder-parity ]

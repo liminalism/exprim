@@ -36,12 +36,28 @@ struct MagnitudeBin {
     sum: u64,
 }
 
+/// Fold one magnitude into the leading-magnitude histogram.
+fn accumulate_magnitude(bins: &mut [MagnitudeBin; 32], magnitude: u32, unavailable: &mut bool) {
+    if magnitude == 0 {
+        return;
+    }
+    let bits = (u32::BITS - magnitude.leading_zeros()) as usize;
+    if bits == 32 {
+        // |i32::MIN| has no sign bit available to the packed representation;
+        // signal it to the driver instead.
+        *unavailable = true;
+        return;
+    }
+    let bin = &mut bins[bits - 1];
+    bin.count += 1;
+    bin.sum += u64::from(magnitude);
+}
+
 /// Lazy forward-only cursor over one code block.
 pub(crate) struct BlockCursor<'a> {
     plane: &'a [i32],
     stride: usize,
     rect: CodeBlockRect,
-    max_bitplanes: u8,
     width: usize,
     height: usize,
     samples: usize,
@@ -57,6 +73,11 @@ pub(crate) struct BlockCursor<'a> {
 
     /// Last plane that was encoded, if any.
     current_plane: Option<u8>,
+    /// True once the current plane has no remaining MR/CL work.  Initially
+    /// true; SP staging clears it until the tail is generated.
+    tail_done: bool,
+    /// Raw significance-propagation distortion measured when SP was opened.
+    sp_distortion: f64,
     /// Passes encoded so far (including uncommitted endpoints).
     passes: u16,
     /// Distortion at the last encoded endpoint.
@@ -82,40 +103,31 @@ impl<'a> BlockCursor<'a> {
         rect: CodeBlockRect,
         max_bitplanes: u8,
     ) -> Self {
-        let width = (rect.x1 - rect.x0) as usize;
-        let height = (rect.y1 - rect.y0) as usize;
+        let width_range = rect.x1.checked_sub(rect.x0);
+        let height_range = rect.y1.checked_sub(rect.y0);
+        let mut invalid = width_range.is_none() || height_range.is_none();
+        let width = width_range.unwrap_or(0) as usize;
+        let height = height_range.unwrap_or(0) as usize;
         let samples = width.saturating_mul(height);
         let mut bins = [MagnitudeBin::default(); 32];
         let mut unavailable = false;
-        if width > 0
-            && height > 0
-            && stride >= rect.x1 as usize
-            && plane.len() >= stride * rect.y1 as usize
-        {
+        if width > 0 && height > 0 {
+            let end = (rect.y1 as usize).checked_mul(stride);
+            match end {
+                Some(end) if stride >= rect.x1 as usize && plane.len() >= end => {}
+                _ => invalid = true,
+            }
+        }
+        if !invalid {
             for y in 0..height {
                 let start = (rect.y0 as usize + y) * stride + rect.x0 as usize;
                 for &value in &plane[start..start + width] {
-                    let magnitude = value.unsigned_abs();
-                    if magnitude == 0 {
-                        continue;
-                    }
-                    let bits = (u32::BITS - magnitude.leading_zeros()) as usize;
-                    if bits > 32 {
-                        unavailable = true;
-                    } else if bits == 32 {
-                        // |i32::MIN| has no sign bit available to the packed
-                        // representation; signal it to the driver instead.
-                        unavailable = true;
-                    } else {
-                        let bin = &mut bins[bits - 1];
-                        bin.count += 1;
-                        bin.sum += u64::from(magnitude);
-                    }
+                    accumulate_magnitude(&mut bins, value.unsigned_abs(), &mut unavailable);
                 }
             }
         }
         let highest = bins.iter().rposition(|bin| bin.count != 0);
-        let magnitude_bitplanes = if unavailable {
+        let magnitude_bitplanes = if unavailable || invalid {
             32
         } else {
             highest.map_or(0, |index| index as u8 + 1)
@@ -126,17 +138,18 @@ impl<'a> BlockCursor<'a> {
             plane,
             stride,
             rect,
-            max_bitplanes,
             width,
             height,
             samples,
             magnitude_bitplanes,
             zero_bitplanes,
             bins,
-            unavailable,
+            unavailable: unavailable || invalid,
             packed: None,
             coder: None,
             current_plane: None,
+            tail_done: true,
+            sp_distortion: 0.0,
             passes: 0,
             distortion: 0.0,
             selected: PassPoint::default(),
@@ -176,7 +189,11 @@ impl<'a> BlockCursor<'a> {
     /// Next plane that may be encoded, or `None` when the cursor is done or
     /// still has uncommitted endpoints.
     pub(crate) fn next_plane(&self) -> Option<u8> {
-        if self.pending_len != 0 || self.unavailable || self.magnitude_bitplanes == 0 {
+        if self.pending_len != 0
+            || !self.tail_done
+            || self.unavailable
+            || self.magnitude_bitplanes == 0
+        {
             return None;
         }
         match self.current_plane {
@@ -186,71 +203,130 @@ impl<'a> BlockCursor<'a> {
         }
     }
 
-    /// Approximate whole-plane distortion and byte cost at `bp`.
+    /// Number of coefficients already significant before plane `bp`.
     ///
-    /// This is a scheduling hint only, never a bound and never used on the
-    /// hot symbol loop.  New significants use the exact Annex-J significance
-    /// delta expressed through the bin's count and magnitude sum; already
-    /// significant samples use a uniform residual improvement of
-    /// `one^2 / 4`.  Bytes use the binary-entropy model
-    /// `(prev + n + remaining * H2(n / remaining)) / 8`.
-    pub(crate) fn estimate(&self, bp: u8) -> (f64, f64) {
+    /// A coefficient is already significant when its leading magnitude bin is
+    /// above the bin that becomes significant at `bp`.
+    pub(crate) fn significant_before(&self, bp: u8) -> usize {
         if self.unavailable || self.magnitude_bitplanes == 0 || bp >= self.magnitude_bitplanes {
-            return (0.0, 0.0);
+            return 0;
+        }
+        self.bins[bp as usize + 1..]
+            .iter()
+            .map(|bin| bin.count as usize)
+            .sum()
+    }
+
+    /// Shared scheduling-hint arithmetic for the two public estimates.
+    ///
+    /// Returns `(significance D, refinement D, full-plane bytes,
+    /// significance-only bytes)`.  All values are raw quantized units
+    /// (`one^2` for distortion).  `None` means the plane has no data.
+    fn plane_estimate_terms(&self, bp: u8) -> Option<(f64, f64, f64, f64)> {
+        if self.unavailable || self.magnitude_bitplanes == 0 || bp >= self.magnitude_bitplanes {
+            return None;
         }
         let bin = self.bins[bp as usize];
         let one = 1u32 << bp;
-        let half = f64::from(one) * 0.5;
         let new_count = f64::from(bin.count);
         let new_sum = bin.sum as f64;
-        // For a coefficient becoming significant at `bp`, lo = mag - one, so
-        // sig_mse_delta is linear in mag:
-        //   3*half*(mag + 0.5) - 2.25*half^2.
-        let sig = if bin.count == 0 {
+        // For a coefficient becoming significant at `bp`, lo = mag - one and
+        // the packed integer delta is k*(2*mag + 1 - k) with k = one + one/2.
+        let k = f64::from(one) + f64::from(one >> 1);
+        let significance = if bin.count == 0 {
             0.0
         } else {
-            3.0 * half * (new_sum + 0.5 * new_count) - 2.25 * half * half * new_count
+            k * (2.0 * new_sum + new_count * (1.0 - k))
         };
-        let previous: u64 = self.bins[bp as usize + 1..]
-            .iter()
-            .map(|bin| u64::from(bin.count))
-            .sum();
-        let previous = previous as f64;
+
+        let previous = self.significant_before(bp) as f64;
         let refinement = 0.25 * f64::from(one) * f64::from(one) * previous;
 
         let total = self.samples as f64;
         let remaining = (total - previous).max(0.0);
-        let bits = if remaining > 0.0 {
+        let entropy = if remaining > 0.0 {
             let p = (new_count / remaining).clamp(0.0, 1.0);
-            let entropy = if p <= 0.0 || p >= 1.0 {
+            if p <= 0.0 || p >= 1.0 {
                 0.0
             } else {
                 -p * p.log2() - (1.0 - p) * (1.0 - p).log2()
-            };
+            }
+        } else {
+            0.0
+        };
+        let full_bits = if remaining > 0.0 {
             previous + new_count + remaining * entropy
         } else {
             previous + new_count
         };
-        (sig + refinement, bits / 8.0)
+        let significance_bits = new_count + remaining * entropy;
+        Some((
+            significance,
+            refinement,
+            full_bits / 8.0,
+            (significance_bits / 8.0).max(0.0),
+        ))
     }
 
-    /// Encode exactly one plane.  Does nothing when [`Self::next_plane`] is
-    /// `None`, including after the end or while endpoints are pending.
+    /// Approximate whole-plane distortion and byte cost at `bp`.
+    ///
+    /// Scheduling hint only, never a bound: significance D is exact from the
+    /// histogram, while refinement assumes a uniform residual improvement of
+    /// `one^2 / 4` per already-significant coefficient.  Bytes use
+    /// `(prev + n + remaining * H2(n / remaining)) / 8`.
+    pub(crate) fn estimate(&self, bp: u8) -> (f64, f64) {
+        match self.plane_estimate_terms(bp) {
+            Some((significance, refinement, bytes, _)) => (significance + refinement, bytes),
+            None => (0.0, 0.0),
+        }
+    }
+
+    /// Approximate significance-only distortion and byte cost at `bp`.
+    ///
+    /// Scheduling hint only, never a bound.  D is the exact corrected
+    /// significance aggregate from the histogram; refinement of coefficients
+    /// already significant before `bp` is excluded.  Bytes use
+    /// `max(0, (n + remaining * H2(n / remaining)) / 8)` with the same finite
+    /// guards as [`Self::estimate`].
+    pub(crate) fn estimate_significance(&self, bp: u8) -> (f64, f64) {
+        match self.plane_estimate_terms(bp) {
+            Some((significance, _, _, bytes)) => (significance, bytes),
+            None => (0.0, 0.0),
+        }
+    }
+
+    /// Encode exactly one complete plane.  Does nothing when [`Self::next_plane`]
+    /// is `None`, including after the end or while endpoints are pending.
     pub(crate) fn advance(&mut self) {
+        if self.next_plane().is_none() {
+            return;
+        }
+        self.advance_significance();
+        self.advance_tail();
+    }
+
+    /// Open the next plane without generating its tail.
+    ///
+    /// The top plane runs cleanup only and completes immediately; a lower plane
+    /// runs SP only and leaves the MR+CL tail for [`Self::advance_tail`].
+    /// No-op while endpoints are pending or while a tail is still unfinished.
+    pub(crate) fn advance_significance(&mut self) {
+        if self.pending_len != 0 || !self.tail_done {
+            return;
+        }
         let Some(bp) = self.next_plane() else {
             return;
         };
         self.materialize();
 
         let first = self.current_plane.is_none();
-        let base_passes = self.passes;
-        let base_distortion = self.distortion;
         let mut endpoints = [PassPoint::default(); 3];
         let mut checkpoints: [Option<MqCheckpoint>; 3] = [None, None, None];
         let mut positions = [0usize; 3];
         let mut endpoint_count = 0usize;
-        let mut passes = base_passes;
-        let mut distortion = base_distortion;
+        let mut passes = self.passes;
+        let mut distortion = self.distortion;
+        let mut sp_distortion = 0.0;
 
         {
             let packed = self.packed.as_mut().expect("materialized");
@@ -270,28 +346,7 @@ impl<'a> BlockCursor<'a> {
                 );
             } else {
                 let (_, mse) = packed.propagate::<true>(coder, bp);
-                record_endpoint(
-                    coder,
-                    mse,
-                    &mut passes,
-                    &mut distortion,
-                    &mut endpoints,
-                    &mut checkpoints,
-                    &mut positions,
-                    &mut endpoint_count,
-                );
-                let mse = packed.refine::<true>(coder, bp);
-                record_endpoint(
-                    coder,
-                    mse,
-                    &mut passes,
-                    &mut distortion,
-                    &mut endpoints,
-                    &mut checkpoints,
-                    &mut positions,
-                    &mut endpoint_count,
-                );
-                let (_, mse) = packed.cleanup::<true>(coder, bp);
+                sp_distortion = mse.max(0.0);
                 record_endpoint(
                     coder,
                     mse,
@@ -315,6 +370,97 @@ impl<'a> BlockCursor<'a> {
         self.passes = passes;
         self.distortion = distortion;
         self.current_plane = Some(bp);
+        self.tail_done = first;
+        self.sp_distortion = if first { 0.0 } else { sp_distortion };
+    }
+
+    /// Append the MR and CL passes of the plane opened by
+    /// [`Self::advance_significance`].
+    ///
+    /// Works whether the SP endpoint is still pending or has been committed.
+    /// No-op when no SP tail is outstanding.
+    pub(crate) fn advance_tail(&mut self) {
+        if self.tail_done {
+            return;
+        }
+        let Some(bp) = self.current_plane else {
+            return;
+        };
+        let base = self.pending_len;
+        debug_assert!(base <= 1);
+        let mut endpoints = [PassPoint::default(); 3];
+        let mut checkpoints: [Option<MqCheckpoint>; 3] = [None, None, None];
+        let mut positions = [0usize; 3];
+        let mut endpoint_count = 0usize;
+        let mut passes = self.passes;
+        let mut distortion = self.distortion;
+
+        {
+            let packed = self.packed.as_mut().expect("materialized");
+            let coder = self.coder.as_mut().expect("materialized");
+            let mse = packed.refine::<true>(coder, bp);
+            record_endpoint(
+                coder,
+                mse,
+                &mut passes,
+                &mut distortion,
+                &mut endpoints,
+                &mut checkpoints,
+                &mut positions,
+                &mut endpoint_count,
+            );
+            let (_, mse) = packed.cleanup::<true>(coder, bp);
+            record_endpoint(
+                coder,
+                mse,
+                &mut passes,
+                &mut distortion,
+                &mut endpoints,
+                &mut checkpoints,
+                &mut positions,
+                &mut endpoint_count,
+            );
+        }
+
+        debug_assert!(base + endpoint_count <= 3);
+        for index in 0..endpoint_count {
+            self.pending[base + index] = endpoints[index];
+            self.pending_checkpoints[base + index] = checkpoints[index].take();
+            self.pending_positions[base + index] = positions[index];
+        }
+        self.pending_len += endpoint_count;
+        self.passes = passes;
+        self.distortion = distortion;
+        self.tail_done = true;
+    }
+
+    /// Scheduling hint for the outstanding MR+CL tail, if SP has been opened
+    /// but its tail not generated.  Remains valid after the SP endpoint is
+    /// committed.
+    ///
+    /// Approximate, never a bound: cleanup D is the histogram significance
+    /// aggregate minus the measured SP delta; cleanup bytes scale the
+    /// significance byte hint by that D ratio.  MR uses `one^2 / 4` per
+    /// already-significant coefficient and `prev / 8` bytes.
+    pub(crate) fn tail_estimate(&self) -> Option<(f64, f64)> {
+        if self.tail_done {
+            return None;
+        }
+        let bp = self.current_plane?;
+        let (significance, significance_bytes) = self.estimate_significance(bp);
+        let cleanup = (significance - self.sp_distortion).max(0.0);
+        let one = 1u32 << bp;
+        let previous = self.significant_before(bp) as f64;
+        let refinement = 0.25 * f64::from(one) * f64::from(one) * previous;
+        let cleanup_bytes = if significance > 0.0 {
+            significance_bytes * (cleanup / significance).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        Some((
+            cleanup + refinement,
+            (cleanup_bytes + previous / 8.0).max(0.0),
+        ))
     }
 
     /// Commit the endpoint with absolute pass count `passes`.
@@ -380,7 +526,8 @@ impl<'a> BlockCursor<'a> {
     /// this is intended for ignored corpus tests, never the normal suite.
     #[cfg(test)]
     pub(crate) fn audit_real_block(&self) -> (usize, usize, usize) {
-        let mut probe = BlockCursor::new(self.plane, self.stride, self.rect, self.max_bitplanes);
+        let max_bitplanes = self.zero_bitplanes.saturating_add(self.magnitude_bitplanes);
+        let mut probe = BlockCursor::new(self.plane, self.stride, self.rect, max_bitplanes);
         let mut positions = Vec::new();
         let mut exact_lengths = Vec::new();
 
@@ -396,7 +543,7 @@ impl<'a> BlockCursor<'a> {
                     self.plane,
                     self.stride,
                     self.rect,
-                    self.max_bitplanes,
+                    max_bitplanes,
                     point.passes,
                 );
                 assert_eq!(

@@ -101,6 +101,19 @@ record exprim.evidence.jp2lam-five-profiles/1 : evidence {
     author "Joe King"
 }
 
+record exprim.evidence.jp2lam-frontier-cuts/1 : evidence {
+    title "MQ checkpoints, decoded prefixes and single-layer packet trials"
+    state verified
+    result pass
+    method observation
+    observed_at git:4d8857791c4ea5a54313d45e34c5caf39fdfd593
+    summary """
+        On 24 Kodak RGB8 images at fine precision, the release audit compared every one of 198870 pass cuts across 7416 code-blocks. Restoring a saved checkpoint and flushing matched a fresh encode at the same pass byte for byte. Sum across all candidate prefixes was 311632685 bytes versus 311957036 with conservative lengths, a saving of 1.63 bytes per cut. The staged MQ, cursor and packet tests passed independently. Differential cursor tests exercised partial stripes, all orientations, zero blocks and full 64x64 blocks. Packet tests compared stuffed lengths, pass codes, progression orders, sparse tag trees, rejected updates and batch changes with emitted bytes.
+        Capture ".agent/scratch/jp2-lossy/audit.csv": 874 bytes; sha256:348a72bc14f3d446ce71a56e1b4c8a884eda63635e84049f38ff76aaae1387cf (identity only; raw capture is not a retained artifact).
+        """
+    author "dk"
+}
+
 record exprim.evidence.jp2lam-input-and-lifts/1 : evidence {
     title "Kodak transforms, misaligned block grids and matched encoder timing"
     state verified

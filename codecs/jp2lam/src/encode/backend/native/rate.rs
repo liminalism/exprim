@@ -438,6 +438,26 @@ fn perceptual_weighting_strength(quality: u8) -> f64 {
     }
 }
 
+/// Exact-rate distortion weight for one code-block.
+///
+/// This is the same factor `curves_from_stored_layout` applies to a measured
+/// Annex-J numerator on the explicit-target path (`normalize_gain == true`):
+/// quantizer step squared, gain-normalized subband synthesis norm squared, and
+/// the component weight that carries the existing MCT error mapping. The
+/// wavefront allocator multiplies raw cursor distortion deltas by this value.
+pub(crate) fn exact_rate_weight(
+    num_resolutions: u8,
+    resolution: u8,
+    band: BandOrientation,
+    quant: SubbandQuant,
+    precision: u32,
+    component_weight: f64,
+) -> f64 {
+    let quant_step = quant_step_from_subband(quant, precision);
+    let subband_weight = subband_weight_for(num_resolutions, resolution, band, true);
+    quant_step * quant_step * subband_weight * component_weight
+}
+
 fn subband_weight_for(
     num_resolutions: u8,
     resolution: u8,

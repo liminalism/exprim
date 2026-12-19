@@ -13,15 +13,15 @@ use crate::tier1::stripe::{
 // deltas and their sum are exact, including quarter-unit intermediates.
 // Preserve the original rounding order above this range.
 #[derive(Default)]
-struct Distortion {
+struct Distortion<const WIDE: bool> {
     exact: i64,
     wide: f64,
 }
 
-impl Distortion {
+impl<const WIDE: bool> Distortion<WIDE> {
     #[inline(always)]
     fn add<const REFINEMENT: bool>(&mut self, mag: u32, one: u32) {
-        if one >= 1 << 20 {
+        if WIDE {
             self.wide += if REFINEMENT {
                 mr_mse_delta(mag, one)
             } else {
@@ -40,7 +40,24 @@ impl Distortion {
     }
 
     fn total(self) -> f64 {
-        self.wide + self.exact as f64
+        if WIDE { self.wide } else { self.exact as f64 }
+    }
+}
+
+#[inline(always)]
+fn gather_samples<const STATS: bool>(
+    col: &mut [u32; 4],
+    samples: [i32; 4],
+    max: &mut [u32; 4],
+    nnz: &mut [usize; 4],
+) {
+    for (lane, value) in samples.into_iter().enumerate() {
+        let mag = value.unsigned_abs();
+        if STATS {
+            max[lane] = max[lane].max(mag);
+            nnz[lane] += usize::from(mag != 0);
+        }
+        col[lane] = mag | (value as u32 & (1 << 31));
     }
 }
 
@@ -101,15 +118,7 @@ impl Packed {
             for (x, col) in stripe.iter_mut().enumerate() {
                 let mut samples = [a[x], b[x], c[x], d[x]];
                 samples[rows..].fill(0);
-                for i in 0..4 {
-                    let value = samples[i];
-                    let mag = value.unsigned_abs();
-                    if STATS {
-                        max[i] = max[i].max(mag);
-                        nnz[i] += usize::from(mag != 0);
-                    }
-                    col[i] = mag | (value as u32 & (1 << 31));
-                }
+                gather_samples::<STATS>(col, samples, &mut max, &mut nnz);
             }
         }
         if STATS {
@@ -149,12 +158,24 @@ impl Packed {
     }
 
     fn scan<const M: bool, const SP: bool>(&mut self, mq: &mut MqCoder, bp: u8) -> (usize, f64) {
+        if M && bp >= 20 {
+            self.scan_impl::<M, SP, true>(mq, bp)
+        } else {
+            self.scan_impl::<M, SP, false>(mq, bp)
+        }
+    }
+
+    fn scan_impl<const M: bool, const SP: bool, const WIDE: bool>(
+        &mut self,
+        mq: &mut MqCoder,
+        bp: u8,
+    ) -> (usize, f64) {
         let mut pass = Pass {
             mq,
             one: 1 << bp,
             lut: self.lut,
             count: 0,
-            mse: Distortion::default(),
+            mse: Distortion::<WIDE>::default(),
         };
         let stride = self.flags.stride();
         let flags = self.flags.words_mut();
@@ -167,9 +188,9 @@ impl Packed {
                 south: &mut rest[..stride],
                 rows: (self.height - 4 * k).min(4),
             };
-            if SP && stripe.rows == 4 {
+            if stripe.rows == 4 {
                 for (x, col) in columns.iter().enumerate() {
-                    pass.column::<M, true, true>(&mut stripe, x, col);
+                    pass.column::<M, SP, true>(&mut stripe, x, col);
                 }
             } else {
                 for (x, col) in columns.iter().enumerate() {
@@ -181,7 +202,15 @@ impl Packed {
     }
 
     pub(super) fn refine<const M: bool>(&mut self, mq: &mut MqCoder, bp: u8) -> f64 {
-        let mut mse = Distortion::default();
+        if M && bp >= 20 {
+            self.refine_impl::<M, true>(mq, bp)
+        } else {
+            self.refine_impl::<M, false>(mq, bp)
+        }
+    }
+
+    fn refine_impl<const M: bool, const WIDE: bool>(&mut self, mq: &mut MqCoder, bp: u8) -> f64 {
+        let mut mse = Distortion::<WIDE>::default();
         let one = 1 << bp;
         let stride = self.flags.stride();
         let words = self.flags.words_mut()[stride..].chunks_exact_mut(stride);
@@ -191,10 +220,10 @@ impl Packed {
                 if active == 0 {
                     continue;
                 }
-                refine_row::<M, 0>(mq, *word, col, active, one, &mut mse);
-                refine_row::<M, 1>(mq, *word, col, active, one, &mut mse);
-                refine_row::<M, 2>(mq, *word, col, active, one, &mut mse);
-                refine_row::<M, 3>(mq, *word, col, active, one, &mut mse);
+                refine_row::<M, WIDE, 0>(mq, *word, col, active, one, &mut mse);
+                refine_row::<M, WIDE, 1>(mq, *word, col, active, one, &mut mse);
+                refine_row::<M, WIDE, 2>(mq, *word, col, active, one, &mut mse);
+                refine_row::<M, WIDE, 3>(mq, *word, col, active, one, &mut mse);
                 *word |= active * T1_MU_0;
             }
         }
@@ -203,13 +232,13 @@ impl Packed {
 }
 
 #[inline(always)]
-fn refine_row<const M: bool, const ROW: usize>(
+fn refine_row<const M: bool, const WIDE: bool, const ROW: usize>(
     mq: &mut MqCoder,
     word: u32,
     col: &[u32; 4],
     active: u32,
     one: u32,
-    mse: &mut Distortion,
+    mse: &mut Distortion<WIDE>,
 ) {
     let shift = 3 * ROW;
     if active & (1 << shift) == 0 {
@@ -230,15 +259,15 @@ struct Stripe<'a> {
     rows: usize,
 }
 
-struct Pass<'a> {
+struct Pass<'a, const WIDE: bool> {
     mq: &'a mut MqCoder,
     one: u32,
     lut: &'static [u8; 512],
     count: usize,
-    mse: Distortion,
+    mse: Distortion<WIDE>,
 }
 
-impl Pass<'_> {
+impl<const WIDE: bool> Pass<'_, WIDE> {
     #[inline(always)]
     fn column<const M: bool, const SP: bool, const FULL: bool>(
         &mut self,
@@ -252,7 +281,7 @@ impl Pass<'_> {
         }
         // D.3.4 aggregation is available only for a full inactive column.
         let mut run = None;
-        if !SP && word == 0 && s.rows == 4 {
+        if !SP && word == 0 && FULL {
             let any = (col[0] | col[1] | col[2] | col[3]) & self.one != 0;
             self.mq.encode_with_ctx(T1_CTXNO_AGG, u8::from(any));
             if !any {

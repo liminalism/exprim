@@ -222,33 +222,124 @@ pub fn select_for_target_bytes(
     PreparedCurves::new(curves)?.select(target_bytes)
 }
 
+/// Hard ceiling on the probe index allocation: 512 KiB of
+/// `(slope, prefix_bytes)` entries.
+const INDEX_MAX_BYTES: usize = 512 * 1024;
+
+/// Indexing only pays off once a probe scans many curves; small sets keep the
+/// original per-curve walk and avoid the allocation entirely.
+const INDEX_MIN_CURVES: usize = 16;
+
+/// Validate every curve and collect the probe-search bounds.
+///
+/// Returns `(upper, sorted)` where `upper` is the largest finite non-origin
+/// slope (or `1.0` when there is none positive) and `sorted` is true only when
+/// every curve's non-origin slopes are non-increasing with no `NaN`.
+fn prepare_curves(curves: &[CodeBlockPcrdCurve]) -> Result<(f64, bool), PcrdError> {
+    let mut max = 0.0f64;
+    let mut sorted = true;
+    for curve in curves {
+        validate_curve(curve)?;
+        let mut prev = f64::INFINITY;
+        for point in &curve.points[1..] {
+            sorted &= prev >= point.slope;
+            prev = point.slope;
+            if prev.is_finite() {
+                max = max.max(prev);
+            }
+        }
+    }
+    Ok((if max > 0.0 { max } else { 1.0 }, sorted))
+}
+
+/// Build the slope-sorted prefix-byte index, or `None` when it would exceed
+/// [`INDEX_MAX_BYTES`] or the allocator refuses the reservation.
+///
+/// Each non-origin point contributes its byte increment keyed by its slope.
+/// Sorting by descending slope and prefix-summing the increments makes
+/// `bytes_at` a single `partition_point` plus one `u64` lookup. The origin is
+/// always `(0 bytes, INFINITY)` by validation, so it contributes nothing.
+fn build_probe_index(curves: &[CodeBlockPcrdCurve]) -> Option<Vec<(f64, u64)>> {
+    let entry_bytes = core::mem::size_of::<(f64, u64)>();
+    let max_entries = INDEX_MAX_BYTES / entry_bytes;
+
+    let mut total = 0usize;
+    for curve in curves {
+        total = total.saturating_add(curve.points.len() - 1);
+        if total > max_entries {
+            return None;
+        }
+    }
+
+    let mut entries: Vec<(f64, u64)> = Vec::new();
+    if entries.try_reserve_exact(total).is_err() {
+        return None;
+    }
+    for curve in curves {
+        for pair in curve.points.windows(2) {
+            let increment = u64::from(pair[1].bytes - pair[0].bytes);
+            entries.push((pair[1].slope, increment));
+        }
+    }
+
+    // No `NaN` slopes reach here: `sorted` is false if any curve has one.
+    entries.sort_unstable_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(core::cmp::Ordering::Equal));
+
+    let mut running = 0u64;
+    for entry in &mut entries {
+        running += entry.1;
+        entry.1 = running;
+    }
+    Some(entries)
+}
+
 /// Borrow the immutable hulls across the packet-size search. Only the
 /// threshold and residual budget change between probes.
 pub(crate) struct PreparedCurves<'a> {
     curves: &'a [CodeBlockPcrdCurve],
     upper: f64,
     sorted: bool,
+    /// Optional `(slope, prefix_bytes)` table for the exact-rate probes.
+    ///
+    /// `None` means "use the original per-curve walk": small sets, raw
+    /// (unsorted/NaN) curves, over-budget sets, or a failed allocation.
+    index: Option<Vec<(f64, u64)>>,
 }
 
 impl<'a> PreparedCurves<'a> {
+    /// Prepare without the probe index.
+    ///
+    /// Best for single-use calls, tiny hull sets, and memory-limited callers.
     pub(crate) fn new(curves: &'a [CodeBlockPcrdCurve]) -> Result<Self, PcrdError> {
-        let mut max = 0.0f64;
-        let mut sorted = true;
-        for curve in curves {
-            validate_curve(curve)?;
-            let mut prev = f64::INFINITY;
-            for point in &curve.points[1..] {
-                sorted &= prev >= point.slope;
-                prev = point.slope;
-                if prev.is_finite() {
-                    max = max.max(prev);
-                }
-            }
-        }
+        let (upper, sorted) = prepare_curves(curves)?;
         Ok(Self {
             curves,
-            upper: if max > 0.0 { max } else { 1.0 },
+            upper,
             sorted,
+            index: None,
+        })
+    }
+
+    /// Prepare with the bounded probe index when it is safe and affordable.
+    ///
+    /// Explicit opt-in for callers that probe many times on the same hulls:
+    /// the index is built for sorted hull sets of at least
+    /// [`INDEX_MIN_CURVES`] curves and at most 512 KiB of entries. Raw
+    /// (unsorted/NaN) curves, oversized sets, and failed reservations fall
+    /// back to the unindexed walk with identical results.
+    #[allow(dead_code)] // Wired into the packet-size search in the next step.
+    pub(crate) fn new_indexed(curves: &'a [CodeBlockPcrdCurve]) -> Result<Self, PcrdError> {
+        let (upper, sorted) = prepare_curves(curves)?;
+        let index = if sorted && curves.len() >= INDEX_MIN_CURVES {
+            build_probe_index(curves)
+        } else {
+            None
+        };
+        Ok(Self {
+            curves,
+            upper,
+            sorted,
+            index,
         })
     }
 
@@ -265,6 +356,17 @@ impl<'a> PreparedCurves<'a> {
     }
 
     fn bytes_at(&self, lambda: f64) -> Result<u32, PcrdError> {
+        if let Some(index) = &self.index {
+            // Sorted descending, so every slope >= lambda is a prefix. Equal
+            // slopes (including +0.0/-0.0) are all included or all excluded,
+            // matching the per-curve inclusive partition point.
+            let count = index.partition_point(|&(slope, _)| slope >= lambda);
+            let total = if count == 0 { 0 } else { index[count - 1].1 };
+            // The original fold only errors when the final total exceeds
+            // u32::MAX (all bytes are nonnegative, so a partial sum can never
+            // exceed the final one). Check at query time to keep that rule.
+            return u32::try_from(total).map_err(|_| PcrdError::TotalBytesOverflow);
+        }
         self.curves.iter().try_fold(0u32, |total, curve| {
             total
                 .checked_add(curve.points[self.point_index(curve, lambda)].bytes)
@@ -1514,6 +1616,175 @@ mod tests {
                 );
             }
         }
+    }
+
+    // ----- Probe index: indexed vs original -----
+
+    /// Hand-built curve with explicit slopes so tests can cover equal
+    /// slopes, infinities, signed zero, and zero-byte increments that
+    /// `build_hull_curve` would otherwise prune.
+    fn hand_curve(block_id: usize, steps: &[(u32, f64, f64)]) -> CodeBlockPcrdCurve {
+        let mut points = vec![PcrdPoint::omitted()];
+        let mut bytes = 0u32;
+        let mut distortion = 0.0f64;
+        for (i, &(byte_inc, distortion_inc, slope)) in steps.iter().enumerate() {
+            bytes += byte_inc;
+            distortion += distortion_inc;
+            points.push(PcrdPoint {
+                passes: u16::try_from(i + 1).expect("pass count"),
+                bytes,
+                distortion_reduction: distortion,
+                slope,
+            });
+        }
+        CodeBlockPcrdCurve { block_id, points }
+    }
+
+    fn indexed_curves(n: usize) -> Vec<CodeBlockPcrdCurve> {
+        (0..n)
+            .map(|k| {
+                let b = 1 + (k % 4) as u32;
+                hand_curve(
+                    k,
+                    &[
+                        (0, 5.0, f64::INFINITY),
+                        (b, 8.0, 10.0 + k as f64),
+                        (b, 3.0, 4.0),
+                        (0, 2.0, 4.0),
+                        (b + 1, 1.0, 1.0),
+                        (1, 0.0, 0.0),
+                        (0, 0.0, -0.0),
+                    ],
+                )
+            })
+            .collect()
+    }
+
+    const PROBES: [f64; 11] = [
+        f64::NEG_INFINITY,
+        -1.0,
+        -0.0,
+        0.0,
+        0.25,
+        1.0,
+        4.0,
+        10.5,
+        1.0e9,
+        f64::INFINITY,
+        f64::NAN,
+    ];
+
+    fn assert_same(
+        plain: &PreparedCurves<'_>,
+        indexed: &PreparedCurves<'_>,
+        targets: impl IntoIterator<Item = u32>,
+    ) {
+        for lambda in PROBES {
+            assert_eq!(
+                indexed.bytes_at(lambda),
+                plain.bytes_at(lambda),
+                "probe at {lambda}"
+            );
+        }
+        for target in targets {
+            match (plain.select(target), indexed.select(target)) {
+                (Ok(a), Ok(b)) => {
+                    assert_eq!(a.target_bytes, b.target_bytes, "target {target}");
+                    assert_eq!(a.actual_bytes, b.actual_bytes, "bytes at {target}");
+                    assert_eq!(a.lambda.to_bits(), b.lambda.to_bits(), "lambda at {target}");
+                    assert_eq!(a.selections, b.selections, "selections at {target}");
+                }
+                (Err(a), Err(b)) => assert_eq!(a, b, "error at {target}"),
+                (a, b) => panic!("outcome mismatch at {target}: {a:?} vs {b:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn indexed_matches_original_probes_and_selections() {
+        let curves = indexed_curves(20);
+        let plain = PreparedCurves::new(&curves).expect("plain");
+        let indexed = PreparedCurves::new_indexed(&curves).expect("indexed");
+        assert!(
+            indexed.index.is_some(),
+            "index should activate for 20 sorted hull curves"
+        );
+        assert_same(&plain, &indexed, (0..=200).chain([u32::MAX]));
+    }
+
+    #[test]
+    fn indexed_falls_back_on_raw_unsorted_curves() {
+        let mut curves = indexed_curves(19);
+        curves.push(
+            build_raw_curve(
+                99,
+                &[
+                    RawPassRecord::new(0, 1, 1, 1.0),
+                    RawPassRecord::new(1, 2, 3, 12.0),
+                    RawPassRecord::new(2, 4, 7, 1.0),
+                ],
+            )
+            .expect("raw"),
+        );
+        let plain = PreparedCurves::new(&curves).expect("plain");
+        let indexed = PreparedCurves::new_indexed(&curves).expect("indexed");
+        assert!(indexed.index.is_none(), "raw curves must disable the index");
+        assert_same(&plain, &indexed, (0..=100).chain([u32::MAX]));
+    }
+
+    #[test]
+    fn indexed_falls_back_over_allocation_cap() {
+        // 17 curves x 2000 points = 34000 entries > 512 KiB / 16 bytes.
+        let curves: Vec<_> = (0..17)
+            .map(|id| {
+                let steps: Vec<(u32, f64, f64)> =
+                    (0..2000).map(|i| (1, 1.0, (2000 - i) as f64)).collect();
+                hand_curve(id, &steps)
+            })
+            .collect();
+        let plain = PreparedCurves::new(&curves).expect("plain");
+        let indexed = PreparedCurves::new_indexed(&curves).expect("indexed");
+        assert!(
+            indexed.index.is_none(),
+            "over-cap entry count must fall back"
+        );
+        assert_same(&plain, &indexed, [0, 1000, 20_000, 34_000, u32::MAX]);
+    }
+
+    #[test]
+    fn indexed_preserves_overflow_errors() {
+        let curves: Vec<_> = (0..16)
+            .map(|id| hand_curve(id, &[(300_000_000, 1.0, 1.0)]))
+            .collect();
+        let plain = PreparedCurves::new(&curves).expect("plain");
+        let indexed = PreparedCurves::new_indexed(&curves).expect("indexed");
+        assert!(indexed.index.is_some());
+        assert_eq!(indexed.bytes_at(2.0), Ok(0));
+        assert_eq!(indexed.bytes_at(1.0), Err(PcrdError::TotalBytesOverflow));
+        assert_eq!(plain.bytes_at(0.0), Err(PcrdError::TotalBytesOverflow));
+        assert_same(&plain, &indexed, [0, 1, u32::MAX]);
+    }
+
+    #[test]
+    fn indexed_matches_original_on_empty_and_small_sets() {
+        for curves in [vec![], indexed_curves(1), indexed_curves(15)] {
+            let plain = PreparedCurves::new(&curves).expect("plain");
+            let indexed = PreparedCurves::new_indexed(&curves).expect("indexed");
+            assert!(indexed.index.is_none(), "small sets stay unindexed");
+            assert_same(&plain, &indexed, [0, 1, 10, 100, u32::MAX]);
+        }
+    }
+
+    #[test]
+    fn indexed_reports_same_validation_errors() {
+        let curves = [CodeBlockPcrdCurve {
+            block_id: 3,
+            points: vec![],
+        }];
+        assert_eq!(
+            PreparedCurves::new(&curves).err(),
+            PreparedCurves::new_indexed(&curves).err()
+        );
     }
 }
 

@@ -1,7 +1,9 @@
 //! Tests for the lazy Tier-1 cursor against the batch single-segment path.
 
 use super::{BlockCursor, PassPoint};
-use crate::encode::backend::native::t1::{analyze_codeblock_coefficients, encode_codeblock_styled};
+use crate::encode::backend::native::t1::{
+    analyze_codeblock_coefficients, encode_codeblock_styled, sig_mse_delta,
+};
 use crate::j2k::decode_markers::CodeBlockStyle;
 use crate::plan::BandOrientation;
 use crate::tiling::CodeBlockRect;
@@ -10,6 +12,13 @@ fn assert_point_eq(actual: PassPoint, expected: PassPoint) {
     assert_eq!(actual.passes, expected.passes);
     assert_eq!(actual.bytes, expected.bytes);
     assert_eq!(actual.distortion, expected.distortion);
+}
+
+fn assert_points_eq(actual: &[PassPoint], expected: &[PassPoint]) {
+    assert_eq!(actual.len(), expected.len());
+    for (actual, expected) in actual.iter().zip(expected) {
+        assert_point_eq(*actual, *expected);
+    }
 }
 
 fn rect(band: BandOrientation, width: usize, height: usize) -> CodeBlockRect {
@@ -107,8 +116,9 @@ fn check_rect(data: &[i32], width: usize, height: usize, band: BandOrientation, 
             assert_eq!(point.bytes, selected.len(), "exact checkpoint length");
             assert_stuffed(&selected);
 
-            let decode_here =
-                dense_decode || endpoint_index % 16 == 0 || pass_index == batch.passes.len();
+            let decode_here = dense_decode
+                || endpoint_index.is_multiple_of(16)
+                || pass_index == batch.passes.len();
             if decode_here {
                 let expected = decode(
                     width,
@@ -232,6 +242,327 @@ fn cursor_estimation_is_finite_and_nonnegative() {
         assert_eq!(cursor.estimate(top), (0.0, 0.0));
         assert_eq!(cursor.estimate(top + 1), (0.0, 0.0));
     }
+}
+
+#[test]
+fn estimate_significance_matches_direct_sig_mse_delta() {
+    for bp in [0u8, 1, 2, 5, 9] {
+        let one = 1u32 << bp;
+        let magnitudes: Vec<i32> = (one..2 * one).map(|mag| mag as i32).collect();
+        let width = magnitudes.len();
+        let expected: f64 = (one..2 * one).map(|mag| sig_mse_delta(mag, one)).sum();
+
+        let mut cursor = BlockCursor::new(
+            &magnitudes,
+            width,
+            rect(BandOrientation::Ll, width, 1),
+            bp + 1,
+        );
+        let (estimated, _) = cursor.estimate(bp);
+        let (significance, significance_bytes) = cursor.estimate_significance(bp);
+        let tolerance = 1e-9 * expected.max(1.0);
+        assert!(
+            (estimated - expected).abs() <= tolerance,
+            "estimate at bp {bp}: {estimated} vs {expected}"
+        );
+        assert!(
+            (significance - expected).abs() <= tolerance,
+            "significance estimate at bp {bp}: {significance} vs {expected}"
+        );
+        assert!(significance_bytes.is_finite());
+
+        // The top plane is cleanup-only, so its packed distortion is the
+        // significance aggregate itself.
+        cursor.advance();
+        let actual = cursor.pending()[0].distortion;
+        assert!(
+            (actual - expected).abs() <= tolerance,
+            "packed delta at bp {bp}: {actual} vs {expected}"
+        );
+    }
+}
+
+#[test]
+fn estimate_refinement_is_separate_from_significance() {
+    let data = [8i32];
+    let cursor = BlockCursor::new(&data, 1, rect(BandOrientation::Ll, 1, 1), 4);
+    assert_eq!(cursor.magnitude_bitplanes(), 4);
+    assert!(cursor.estimate(3).0 > 0.0);
+
+    let one = 1u32 << 1;
+    let expected_refinement = 0.25 * f64::from(one) * f64::from(one);
+    assert_eq!(cursor.estimate(1).0, expected_refinement);
+    assert_eq!(cursor.estimate_significance(1), (0.0, 0.0));
+}
+
+#[test]
+fn estimate_significance_decomposes_from_full_estimate() {
+    let mut seed = 2025u32;
+    for (width, height) in [(1, 1), (3, 2), (8, 4), (16, 10)] {
+        let data = sample_data(width, height, &mut seed, 3);
+        let cursor = BlockCursor::new(&data, width, rect(BandOrientation::Hl, width, height), 18);
+        for bp in 0..cursor.magnitude_bitplanes() {
+            let (full_distortion, full_bytes) = cursor.estimate(bp);
+            let (significance, significance_bytes) = cursor.estimate_significance(bp);
+            let one = 1u32 << bp;
+            let previous = cursor.significant_before(bp);
+            let expected_previous = data
+                .iter()
+                .filter(|&&value| {
+                    let magnitude = value.unsigned_abs();
+                    magnitude != 0 && (u32::BITS - magnitude.leading_zeros()) as u8 > bp + 1
+                })
+                .count();
+            assert_eq!(previous, expected_previous, "previous significance at {bp}");
+
+            let refinement = 0.25 * f64::from(one) * f64::from(one) * previous as f64;
+            let tolerance = 1e-9 * full_distortion.max(1.0);
+            assert!(
+                (full_distortion - (significance + refinement)).abs() <= tolerance,
+                "decomposition at bp {bp}"
+            );
+            assert!(significance <= full_distortion + tolerance);
+            assert!(significance_bytes <= full_bytes + tolerance);
+            assert!(significance.is_finite() && significance_bytes.is_finite());
+            assert!(significance >= 0.0 && significance_bytes >= 0.0);
+        }
+    }
+}
+
+#[test]
+fn estimate_significance_is_finite_near_largest_magnitude() {
+    let data = vec![i32::MAX; 64 * 64];
+    let cursor = BlockCursor::new(&data, 64, rect(BandOrientation::Ll, 64, 64), 31);
+    assert_eq!(cursor.magnitude_bitplanes(), 31);
+    for bp in [0u8, 1, 15, 29, 30] {
+        let (distortion, bytes) = cursor.estimate_significance(bp);
+        assert!(distortion.is_finite(), "distortion finite at {bp}");
+        assert!(bytes.is_finite(), "bytes finite at {bp}");
+        assert!(distortion >= 0.0 && bytes >= 0.0);
+    }
+}
+
+fn assert_split_endpoint(
+    cursor: &BlockCursor<'_>,
+    expected: usize,
+    cumulative: &[f64],
+) -> PassPoint {
+    let point = cursor.pending()[0];
+    assert_eq!(point.passes as usize, expected + 1);
+    assert_eq!(point.distortion, cumulative[point.passes as usize]);
+    point
+}
+
+fn check_tail_hint(cursor: &BlockCursor<'_>, plane: u8, top: u8) {
+    let hint = cursor.tail_estimate();
+    if plane == top {
+        assert!(hint.is_none());
+        return;
+    }
+    let (distortion, bytes) = hint.expect("tail hint after SP");
+    assert!(distortion.is_finite() && bytes.is_finite());
+    assert!(distortion >= 0.0 && bytes >= 0.0);
+}
+
+fn drain_pending(cursor: &mut BlockCursor<'_>, expected: &mut usize, cumulative: &[f64]) {
+    let pending = cursor.pending().to_vec();
+    for point in pending {
+        assert_eq!(point.passes as usize, *expected + 1);
+        assert_eq!(point.distortion, cumulative[point.passes as usize]);
+        cursor.commit(point.passes);
+        assert_eq!(cursor.selected_payload().len(), point.bytes);
+        *expected += 1;
+    }
+    assert_eq!(cursor.pending().len(), 0);
+}
+
+fn check_split_plane(
+    cursor: &mut BlockCursor<'_>,
+    expected: &mut usize,
+    cumulative: &[f64],
+    top: u8,
+    plane: u8,
+    commit_sp_first: bool,
+) {
+    cursor.advance_significance();
+    assert_eq!(cursor.pending().len(), 1, "SP/top frontier depth");
+    assert!(cursor.next_plane().is_none());
+    let sp = assert_split_endpoint(cursor, *expected, cumulative);
+
+    let pending_before = cursor.pending().to_vec();
+    cursor.advance_significance();
+    assert_points_eq(cursor.pending(), pending_before.as_slice());
+
+    let hint = cursor.tail_estimate();
+    check_tail_hint(cursor, plane, top);
+
+    if commit_sp_first {
+        cursor.commit(sp.passes);
+        *expected += 1;
+        assert_eq!(cursor.tail_estimate(), hint, "hint survives commit");
+    }
+    cursor.advance_tail();
+    let after_tail = cursor.pending().to_vec();
+    cursor.advance_tail();
+    assert_points_eq(cursor.pending(), after_tail.as_slice());
+    assert!(cursor.tail_estimate().is_none());
+
+    if plane != top {
+        assert_eq!(
+            cursor.pending().len(),
+            if commit_sp_first { 2 } else { 3 },
+            "tail frontier depth"
+        );
+    }
+    drain_pending(cursor, expected, cumulative);
+}
+
+fn check_split_block(
+    data: &[i32],
+    width: usize,
+    height: usize,
+    band: BandOrientation,
+    commit_sp_first: bool,
+) {
+    let block = analyze_codeblock_coefficients(0, 0, band, 18, 0, 0, width, height, data.to_vec());
+    let batch = encode_codeblock_styled(&block, CodeBlockStyle::default(), true);
+    let mut cumulative = vec![0.0f64];
+    for pass in &batch.passes {
+        cumulative.push(cumulative.last().unwrap() + pass.mse_numerator.max(0.0));
+    }
+    let top = batch.magnitude_bitplanes.saturating_sub(1);
+
+    let mut cursor = BlockCursor::new(data, width, rect(band, width, height), 18);
+    let mut expected = 0usize;
+    while cursor.next_plane().is_some() {
+        let plane = cursor.next_plane().unwrap();
+        check_split_plane(
+            &mut cursor,
+            &mut expected,
+            &cumulative,
+            top,
+            plane,
+            commit_sp_first,
+        );
+    }
+    assert_eq!(expected, batch.passes.len());
+    assert_eq!(cursor.finish(), batch.payload);
+}
+
+#[test]
+fn split_advance_matches_ordinary_planes() {
+    let mut seed = 31415u32;
+    let mut alternate = false;
+    for band in [
+        BandOrientation::Ll,
+        BandOrientation::Hl,
+        BandOrientation::Lh,
+        BandOrientation::Hh,
+    ] {
+        for (width, height) in [(1, 1), (3, 2), (7, 3), (5, 5), (13, 15)] {
+            for density in [1, 31] {
+                let data = sample_data(width, height, &mut seed, density);
+                alternate = !alternate;
+                check_split_block(&data, width, height, band, alternate);
+            }
+        }
+    }
+}
+
+#[test]
+fn split_finish_is_valid_from_sp_state() {
+    let mut seed = 777u32;
+    let data = sample_data(9, 7, &mut seed, 1);
+    let width = 9;
+    let height = 7;
+    let block = analyze_codeblock_coefficients(
+        0,
+        0,
+        BandOrientation::Hh,
+        18,
+        0,
+        0,
+        width,
+        height,
+        data.clone(),
+    );
+    let batch = encode_codeblock_styled(&block, CodeBlockStyle::default(), true);
+
+    let mut cursor = BlockCursor::new(&data, width, rect(BandOrientation::Hh, width, height), 18);
+    cursor.advance_significance(); // top cleanup
+    let top = cursor.pending()[0];
+    cursor.commit(top.passes);
+    cursor.advance_significance(); // SP of the next plane
+    let sp = cursor.pending()[0];
+    cursor.commit(sp.passes);
+    let payload = cursor.finish();
+    assert_eq!(
+        decode(
+            width,
+            height,
+            BandOrientation::Hh,
+            18,
+            batch.zero_bitplanes,
+            sp.passes,
+            &payload
+        ),
+        decode(
+            width,
+            height,
+            BandOrientation::Hh,
+            18,
+            batch.zero_bitplanes,
+            sp.passes,
+            &batch.payload
+        )
+    );
+
+    let mut uncommitted =
+        BlockCursor::new(&data, width, rect(BandOrientation::Hh, width, height), 18);
+    uncommitted.advance_significance();
+    let top = uncommitted.pending()[0];
+    uncommitted.commit(top.passes);
+    uncommitted.advance_significance();
+    let payload = uncommitted.finish();
+    assert_eq!(
+        decode(
+            width,
+            height,
+            BandOrientation::Hh,
+            18,
+            batch.zero_bitplanes,
+            top.passes,
+            &payload
+        ),
+        decode(
+            width,
+            height,
+            BandOrientation::Hh,
+            18,
+            batch.zero_bitplanes,
+            top.passes,
+            &batch.payload
+        )
+    );
+}
+
+#[test]
+fn invalid_geometry_is_unavailable_not_empty() {
+    let data = [1i32, 2, 3, 4];
+    let cursor = BlockCursor::new(&data, 1, rect(BandOrientation::Ll, 4, 1), 8);
+    assert_eq!(cursor.magnitude_bitplanes(), 32);
+    assert_eq!(cursor.zero_bitplanes(), 0);
+    assert_eq!(cursor.next_plane(), None);
+    assert_eq!(cursor.estimate(0), (0.0, 0.0));
+
+    let short = BlockCursor::new(&data[..2], 4, rect(BandOrientation::Ll, 4, 1), 8);
+    assert_eq!(short.magnitude_bitplanes(), 32);
+
+    let mut reversed = rect(BandOrientation::Ll, 1, 1);
+    reversed.x0 = 4;
+    reversed.x1 = 2;
+    let reversed = BlockCursor::new(&data, 4, reversed, 8);
+    assert_eq!(reversed.magnitude_bitplanes(), 32);
 }
 
 #[test]
