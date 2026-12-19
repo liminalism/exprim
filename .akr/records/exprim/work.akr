@@ -87,6 +87,32 @@ record exprim.jp2.encoder-input-and-lifts/1 : work {
     author "Joe King"
 }
 
+record exprim.jp2.encoder-iteration-five/1 : work {
+    title "Reduce explicit-rate encoding work at the measured quality frontier"
+    state completed
+    scope [ path "codecs/jp2lam/src/**" ]
+    intent """
+        Reduce the remaining Kodak encoding gap at 1–4 bpp without introducing visible regressions or exceeding output budgets.
+        """
+    acceptance {
+        check fidelity {
+            statement """
+                Check byte-preserving paths, compare changed streams over the corpus, and report quality limits and test results.
+                """
+            method observation
+            verified_by [ @exprim.evidence.jp2lam-five-comparison/1 ]
+        }
+        check profiles {
+            statement """
+                Measure throughput and identify retained work against the iteration-four baseline and OpenJPEG.
+                """
+            method observation
+            verified_by [ @exprim.evidence.jp2lam-five-profiles/1 ]
+        }
+    }
+    author "Joe King"
+}
+
 record exprim.jp2.encoder-parity-iterations/1 : work {
     title "Iterate toward OpenJPEG encoder throughput with per-image fidelity checks"
     state completed
