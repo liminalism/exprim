@@ -941,9 +941,10 @@ impl NativeBackend {
         Ok(Some(cache))
     }
 
-    pub(crate) fn prepare_codestream_parts(
+    fn prepare_codestream_parts(
         &self,
         context: &EncodeContext<'_>,
+        dwt_cache: Option<&[UnquantizedTileDwt]>,
     ) -> Result<CodestreamParts> {
         let _p = crate::encode::profile_enter("prepare_codestream_parts");
         if !self.supports_lane(context) {
@@ -965,19 +966,14 @@ impl NativeBackend {
             || context.plan.layers.len() > 1
         {
             let mut store = EncodedBlockStore::from_resource_limits(&context.plan.resource_limits);
-            let mut stored_tiles = Vec::with_capacity(tile_rects.len());
-            for tile in &tile_rects {
-                stored_tiles.push((
-                    *tile,
-                    self.prepare_stored_tier1_for_tile_rect(context, *tile, &mut store)?,
-                ));
-                let metadata_bytes = stored_tiles
-                    .iter()
-                    .flat_map(|(_, layouts)| layouts)
-                    .map(stored_layout_metadata_bytes)
-                    .sum();
-                crate::encode::counters::record_rd_metadata(metadata_bytes);
-            }
+            let stored_tiles =
+                self.prepare_stored_tiles(context, &tile_rects, dwt_cache, &mut store)?;
+            let metadata_bytes = stored_tiles
+                .iter()
+                .flat_map(|(_, layouts)| layouts)
+                .map(stored_layout_metadata_bytes)
+                .sum();
+            crate::encode::counters::record_rd_metadata(metadata_bytes);
             let shared_store = store.into_shared();
             if let Some(OutputRateTarget::Bytes(target_bytes)) = context.plan.output_rate_target {
                 select_exact_rate_tile_parts(
@@ -1037,7 +1033,35 @@ impl NativeBackend {
                 emit_plan,
             ));
         }
-        let parts = self.prepare_codestream_parts(context)?;
+        use crate::plan::{FINE_TARGET_SCALE, RateMode};
+        let plan = &context.plan;
+        if let (RateMode::ExplicitTarget, Some(OutputRateTarget::Bytes(target))) =
+            (plan.rate_mode, plan.output_rate_target)
+            && plan.quant_scale > FINE_TARGET_SCALE
+        {
+            // Bound speculative retention even with an unlimited memory budget.
+            // Large images and constrained callers recompute only on underfill.
+            let cache = if u64::from(plan.width) * u64::from(plan.height) <= 512 * 1024 {
+                self.try_cache_unquantized_dwt(context, &tile_grid(plan).tile_rects())?
+            } else {
+                None
+            };
+            let parts = self.prepare_codestream_parts(context, cache.as_deref())?;
+            let emit = native_emit_plan(plan);
+            let bytes = complete_output_len(context, &emit, &parts)?;
+            if u128::from(bytes) * 100 >= u128::from(target) * 98 {
+                return Ok((parts, emit));
+            }
+            // A smooth image may exhaust all passes before filling the cap.
+            // Retry once at full precision, including fresh QCD/QCC headers.
+            drop(parts);
+            let mut fine = plan.clone();
+            fine.rescale_quantizers(FINE_TARGET_SCALE);
+            let retry = context.with_plan(fine);
+            let parts = self.prepare_codestream_parts(&retry, cache.as_deref())?;
+            return Ok((parts, native_emit_plan(&retry.plan)));
+        }
+        let parts = self.prepare_codestream_parts(context, None)?;
         Ok((parts, native_emit_plan(&context.plan)))
     }
 
@@ -1166,7 +1190,7 @@ impl NativeBackend {
         dwt_cache: Option<&[UnquantizedTileDwt]>,
     ) -> Result<(Vec<TilePart>, EncodingPlan)> {
         use crate::encode::ssim::{QualityBudget, StreamEvaluator};
-        use crate::plan::{apply_perceptual_quant_scale, perceptual_quant_scale_for_quality};
+        use crate::plan::perceptual_quant_scale_for_quality;
 
         let target = context.plan.perceptual.ok_or_else(|| {
             Jp2LamError::EncodeFailed("perceptual search requires a perceptual target".into())
@@ -1194,16 +1218,8 @@ impl NativeBackend {
             }
             let scale = perceptual_quant_scale_for_quality(quality);
             let mut plan = context.plan.clone();
-            plan.quant_scale = scale;
             plan.quality = quality;
-            plan.subband_quants = plan.base_subband_quants.clone();
-            apply_perceptual_quant_scale(&mut plan.subband_quants, scale);
-            for cq in &mut plan.component_quants {
-                if matches!(cq.style, QuantizationStyle::ScalarExpounded) {
-                    cq.subband_quants = cq.base_subband_quants.clone();
-                    apply_perceptual_quant_scale(&mut cq.subband_quants, scale);
-                }
-            }
+            plan.rescale_quantizers(scale);
             let rung_emit = native_emit_plan(&plan);
             let rung_headers = build_main_header_segments(&rung_emit)?;
             let rung_context = context.with_plan(plan.clone());
@@ -1875,7 +1891,10 @@ fn stored_curves(
                 tile.x0 as usize,
                 tile.y0 as usize,
                 build_perceptual,
-                matches!(context.plan.rate_mode, crate::plan::RateMode::ExplicitTarget),
+                matches!(
+                    context.plan.rate_mode,
+                    crate::plan::RateMode::ExplicitTarget
+                ),
             )
             .map_err(|error| Jp2LamError::EncodeFailed(error.to_string()))?;
             if include_baseline {
@@ -2984,6 +3003,98 @@ mod tests {
     };
     use crate::perceptual::{ContrastMask, ContrastMaskMap};
     use crate::tiling::TileRect;
+
+    #[test]
+    fn equivalent_explicit_budgets_share_quantizers_and_bytes() {
+        use crate::model::RateControl;
+        let pixels = (0..128 * 128 * 3)
+            .map(|i| (i * 37 + i / 17) as u8)
+            .collect::<Vec<_>>();
+        let image = Image::from_rgb_bytes(128, 128, &pixels).unwrap();
+        let encode = |rate| {
+            let options = EncodeOptions {
+                rate_control: Some(rate),
+                ..Default::default()
+            };
+            let ctx = EncodeContext::new(&image, &options).unwrap();
+            assert_eq!(ctx.plan.quant_scale, 0.5);
+            NativeBackend.prepare_codestream_bytes(&ctx).unwrap()
+        };
+        let bytes = encode(RateControl::TargetBytes(2048));
+        assert!(bytes.len() <= 2048);
+        assert_eq!(bytes, encode(RateControl::TargetBitsPerPixel(1.0)));
+        assert_eq!(bytes, encode(RateControl::CompressionRatio(24.0)));
+    }
+
+    #[test]
+    fn underfill_retries_once_with_fine_headers_with_or_without_cache() {
+        use crate::model::RateControl;
+        let mut pixels = vec![240; 128 * 128];
+        for row in pixels.chunks_exact_mut(128) {
+            row[38] = 8;
+        }
+        let image = Image::from_gray_bytes(128, 128, &pixels).unwrap();
+        let encode = |max_working_memory| {
+            let options = EncodeOptions {
+                rate_control: Some(RateControl::TargetBytes(8192)),
+                resource_limits: ResourceLimits {
+                    max_working_memory,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let ctx = EncodeContext::new(&image, &options).unwrap();
+            assert_eq!(ctx.plan.quant_scale, 0.125);
+            let (parts, winner) = NativeBackend
+                .prepare_codestream_parts_and_plan(&ctx)
+                .unwrap();
+            assert_eq!(winner.quant_scale, crate::plan::FINE_TARGET_SCALE);
+            let bytes = parts.encode(&winner).unwrap();
+            let mut fine = ctx.plan.clone();
+            fine.rescale_quantizers(crate::plan::FINE_TARGET_SCALE);
+            assert_eq!(
+                bytes,
+                NativeBackend
+                    .prepare_codestream_bytes(&ctx.with_plan(fine))
+                    .unwrap()
+            );
+            bytes
+        };
+        assert_eq!(encode(None), encode(Some(65536)));
+    }
+
+    #[test]
+    fn uncalibrated_targets_keep_legacy_quantizers() {
+        use crate::model::{RateControl, TilePolicy};
+        let options = EncodeOptions {
+            rate_control: Some(RateControl::TargetBytes(2048)),
+            ..Default::default()
+        };
+        let check = |image: &Image, options: &EncodeOptions| {
+            let ctx = EncodeContext::new(image, options).unwrap();
+            assert_eq!(ctx.plan.rate_mode, crate::plan::RateMode::QualityLambda);
+        };
+        let data = vec![0; 128 * 128 * 4];
+        check(&Image::from_rgba_bytes(128, 128, &data).unwrap(), &options);
+        check(&Image::from_cmyk_bytes(128, 128, &data).unwrap(), &options);
+        let mut gray = Image::from_gray_bytes(128, 128, &data[..128 * 128]).unwrap();
+        gray.components[0].precision = 16;
+        check(&gray, &options);
+        gray.components[0].precision = 8;
+        let mut layered = options.clone();
+        layered.coding.layers = crate::model::QualityLayers::Count(2);
+        check(&gray, &layered);
+        check(
+            &gray,
+            &EncodeOptions {
+                tile_policy: TilePolicy::Fixed {
+                    width: 64,
+                    height: 64,
+                },
+                ..options
+            },
+        );
+    }
 
     fn rgb_context(
         width: u32,

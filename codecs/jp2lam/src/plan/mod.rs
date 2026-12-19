@@ -184,7 +184,7 @@ pub(crate) struct EncodingPlan {
     /// Set when the caller asked for a SSIMULACRA2 floor.
     pub perceptual: Option<PerceptualTarget>,
     /// Global quantization step multiplier (`1.0` is the ISO-derived q50 step).
-    /// Smaller is finer. Used by [`RateMode::PerceptualTarget`].
+    /// Smaller is finer. Used by perceptual and explicit targets.
     pub quant_scale: f64,
     /// Unscaled ISO-derived subband steps, before the global multiplier.
     pub base_subband_quants: Vec<SubbandQuant>,
@@ -350,13 +350,15 @@ impl EncodingPlan {
         let lane = derive_lane(encoding_colorspace, target_rate.is_none() && is_lossless);
         let components = derive_view_component_plans(image);
 
+        // Preserve the existing allocation below 2 KiB. At tiny budgets
+        // a single indivisible pass can exceed the entire fill tolerance.
         let rate_mode = if perceptual.is_some() {
             RateMode::PerceptualTarget
         } else if matches!(options.profile, crate::model::ContentProfile::Document)
             && matches!(transform, WaveletTransform::Irreversible97)
         {
             RateMode::DocumentTrim
-        } else if output_rate_target.is_some()
+        } else if matches!(output_rate_target, Some(OutputRateTarget::Bytes(2048..)))
             && matches!(
                 options.profile,
                 crate::model::ContentProfile::General | crate::model::ContentProfile::Photo
@@ -370,10 +372,13 @@ impl EncodingPlan {
             && !has_alpha
             && matches!(
                 (effective_colorspace, components.len()),
-                (ExtendedColorSpace::Gray, 1) | (ExtendedColorSpace::Rgb | ExtendedColorSpace::Srgb, 3)
+                (ExtendedColorSpace::Gray, 1)
+                    | (ExtendedColorSpace::Rgb | ExtendedColorSpace::Srgb, 3)
             )
             && image.components.iter().all(|c| c.precision == 8)
-            && component_transforms.iter().all(|t| *t == WaveletTransform::Irreversible97)
+            && component_transforms
+                .iter()
+                .all(|t| *t == WaveletTransform::Irreversible97)
         {
             RateMode::ExplicitTarget
         } else {
@@ -391,10 +396,13 @@ impl EncodingPlan {
                     .collect::<Result<Vec<_>>>()?,
             ),
         };
-        let quant_scale = if matches!(rate_mode, RateMode::PerceptualTarget) {
-            derive::quality_step_scaler(75)
-        } else {
-            1.0
+        let quant_scale = match (rate_mode, output_rate_target) {
+            (RateMode::PerceptualTarget, _) => derive::quality_step_scaler(75),
+            (RateMode::ExplicitTarget, Some(OutputRateTarget::Bytes(bytes))) => {
+                let pixels = u64::from(image.width) * u64::from(image.height);
+                explicit_quant_scale(bytes, pixels, components.len() == 1)
+            }
+            _ => 1.0,
         };
 
         let component_quants = build_component_quants(
@@ -592,10 +600,10 @@ fn build_component_quants(
                     RateMode::DocumentTrim => {
                         apply_document_step_scaling(&mut subband_quants, quality);
                     }
-                    RateMode::QualityLambda | RateMode::ExplicitTarget => {
+                    RateMode::QualityLambda => {
                         apply_quality_step_scaling(&mut subband_quants, quality);
                     }
-                    RateMode::PerceptualTarget => {
+                    RateMode::PerceptualTarget | RateMode::ExplicitTarget => {
                         derive::apply_global_quant_scale(&mut subband_quants, quant_scale);
                     }
                 }
@@ -608,6 +616,41 @@ fn build_component_quants(
             }
         })
         .collect()
+}
+
+pub(crate) const FINE_TARGET_SCALE: f64 = 1.0 / 32.0;
+
+/// Dyadic steps preserve the fine quantizer's bitplane boundaries. Use the
+/// resolved whole-file budget so bytes, ratio and bpp agree. Gray spends
+/// the entire budget on one component and needs a finer starting step.
+fn explicit_quant_scale(bytes: u64, pixels: u64, gray: bool) -> f64 {
+    let bits = u128::from(bytes) * 8;
+    let pixels = u128::from(pixels);
+    if bits * 2 <= pixels {
+        if gray { 0.5 } else { 1.0 }
+    } else if bits <= pixels {
+        if gray { 0.25 } else { 0.5 }
+    } else if bits <= 2 * pixels && !gray {
+        0.25
+    } else if bits <= 4 * pixels {
+        0.125
+    } else {
+        FINE_TARGET_SCALE
+    }
+}
+
+impl EncodingPlan {
+    pub(crate) fn rescale_quantizers(&mut self, scale: f64) {
+        self.quant_scale = scale;
+        self.subband_quants.clone_from(&self.base_subband_quants);
+        derive::apply_global_quant_scale(&mut self.subband_quants, scale);
+        for cq in &mut self.component_quants {
+            if matches!(cq.style, QuantizationStyle::ScalarExpounded) {
+                cq.subband_quants.clone_from(&cq.base_subband_quants);
+                derive::apply_global_quant_scale(&mut cq.subband_quants, scale);
+            }
+        }
+    }
 }
 
 pub(crate) fn perceptual_quant_scale_for_quality(quality: u8) -> f64 {
