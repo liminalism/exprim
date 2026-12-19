@@ -127,6 +127,19 @@ record exprim.evidence.jp2lam-planner-and-distortion/1 : evidence {
     author "Joe King"
 }
 
+record exprim.evidence.jp2lam-quantizer-sweep/1 : evidence {
+    title "Explicit-rate quantizer sweep and Kodak timing against OpenJPEG 2.5.4"
+    state verified
+    result pass
+    method observation
+    observed_at git:79cdbbf59933321bb71ee27c66dff934a814d70a
+    summary """
+        On 24 Kodak RGB8 photos, 1 bpp JP2 mean per-image medians in ms for d7275d6, b9ac0e5 and OpenJPEG 2.5.4 were 163.39, 77.43, 55.43 with one worker and 55.00, 30.22, 22.96 with four (nine interleaved rounds). Mean PSNR in dB and SSIMULACRA2 were 35.445/61.840, 35.980/65.985 and 35.978/65.934 respectively. One-worker jp2lam/OpenJPEG ms at 0.25, 0.5, 1, 2, 4 bpp were 56.75/54.46, 53.38/53.95, 77.43/55.43, 98.03/53.48, 99.73/54.78 (three rounds outside 1 bpp). The sweep used 24 Kodak photos, four additional color photos, nine gray samples including text and page scans, and three raster page crops. 1600 fixed encodes and 200 adaptive encodes fit their caps and decoded with OpenJPEG. The corrected 1/32 reference and six multipliers were measured separately. At 1 bpp on Kodak, multiplier 1 lost 0.141 median and 1.067 worst SSIMULACRA2 compared with the corrected reference. The selected RGB multipliers 1, 1, 0.5, 0.25, 0.25 and gray multipliers 0.5, 0.5, 0.25, 0.25, 0.25 with 9 page retries gave worst median loss by rate and corpus 0.086, worst individual loss 0.757 and worst PSNR loss 0.063 dB. At 0.5 bpp the worst SSIMULACRA2 difference against OpenJPEG was -1.689 on Kodak 19. Below 2048 bytes the original allocator retained small-stream fill. All 48 Kodak files matched across worker counts, and all 24 lossless files matched d7275d6. The default and minimal suites passed 537 and 525 tests with five ignored each, including a separately run default-feature boundary test. Control-flow findings were zero.
+        Capture "docs/benchmarks/jp2lam-encoder-iteration-4.zip": 82726 bytes; sha256:ce3ef50a269f94e8f228673ef244f2dd8826cb9580984d03a557a6d15139d4ee (identity only; raw capture is not a retained artifact).
+        """
+    author "Joe King"
+}
+
 record exprim.evidence.jp2lam-rate-and-stripes/1 : evidence {
     title "Matched Kodak trials after PCRD reuse, stripe coding and component work queues"
     state verified

@@ -89,7 +89,7 @@ record exprim.jp2.encoder-input-and-lifts/1 : work {
 
 record exprim.jp2.encoder-parity-iterations/1 : work {
     title "Iterate toward OpenJPEG encoder throughput with per-image fidelity checks"
-    state proposed
+    state completed
     scope [ path "codecs/jp2lam/**" ]
     intent """
         Close the measured Kodak lossless and explicit-rate performance gaps without hiding fidelity, size or memory regressions. Re-profile after each independent change. Proposed milestones are 1.5x then 1.1x OpenJPEG wall time at both thread budgets.
@@ -125,6 +125,7 @@ record exprim.jp2.encoder-parity-iterations/1 : work {
                 Report frontier for 0.25 to 4 bpp on Kodak and holdout photos, text and scans. Preserve byte caps and evaluate suggested median SSIMULACRA2 loss ceiling 0.1, per-image ceiling 1 point and 0.2 dB PSNR.
                 """
             method observation
+            verified_by [ @exprim.evidence.jp2lam-quantizer-sweep/1 ]
         }
         check rate-and-retest {
             statement """
