@@ -1,3 +1,5 @@
+mod packed;
+
 use crate::dwt::norms::reversible_exponent;
 #[cfg(feature = "counters")]
 use crate::encode::counters;
@@ -513,9 +515,18 @@ pub(crate) fn encode_codeblock_styled(
     measure_distortion: bool,
 ) -> NativeEncodedTier1CodeBlock {
     let sample_count = block.width.saturating_mul(block.height);
+    let packed = style == CodeBlockStyle::default() && block.magnitude_bitplanes < 32;
+    let state_bytes = if packed {
+        let stripes = block.height.div_ceil(4);
+        let columns = stripes * block.width * std::mem::size_of::<[u32; 4]>();
+        columns + (stripes + 2) * (block.width + 2) * std::mem::size_of::<u32>()
+    } else {
+        sample_count * std::mem::size_of::<u16>()
+    };
     crate::encode::counters::record_codeblock_worker(
         sample_count
-            .saturating_mul(std::mem::size_of::<i32>() + std::mem::size_of::<u16>())
+            .saturating_mul(std::mem::size_of::<i32>())
+            .saturating_add(state_bytes)
             .saturating_add(sample_count / 2 + 64)
             .saturating_add(
                 coding_pass_count(block.magnitude_bitplanes)
@@ -541,7 +552,8 @@ pub(crate) fn encode_codeblock_styled(
         };
     }
 
-    if style == CodeBlockStyle::default() {
+    // A sign-magnitude column reserves bit 31 for the sign.
+    if packed {
         // Specialize once per block so the lossless inner loops have no
         // distortion arithmetic or per-sample policy branch.
         return if measure_distortion {
@@ -551,6 +563,13 @@ pub(crate) fn encode_codeblock_styled(
         };
     }
 
+    encode_general(block, style)
+}
+
+fn encode_general(
+    block: &NativeTier1CodeBlock,
+    style: CodeBlockStyle,
+) -> NativeEncodedTier1CodeBlock {
     let causal = style.vertical_causal;
     let top = block.magnitude_bitplanes - 1;
     let mut schedule = Vec::with_capacity(coding_pass_count(block.magnitude_bitplanes));
@@ -732,7 +751,7 @@ fn encode_codeblock_single_term<const MEASURE: bool>(
     // Pre-allocate MQ output buffer based on codeblock size
     let estimated_capacity = (block.width * block.height) / 2 + 64;
     let mut coder = MqCoder::with_capacity(estimated_capacity);
-    let mut flags = FlagGrid::new(block.width, block.height);
+    let mut packed = packed::Packed::new(block);
     // (kind, bitplane, newly_significant, snapshot_after, significant_before, mse_numerator)
     let mut metas: Vec<(NativeTier1PassKind, u8, usize, usize, usize, f64)> =
         Vec::with_capacity(coding_pass_count(block.magnitude_bitplanes));
@@ -741,7 +760,7 @@ fn encode_codeblock_single_term<const MEASURE: bool>(
     let top = block.magnitude_bitplanes - 1;
 
     // Most-significant bitplane: cleanup only, no SP/MR.
-    let (ns, cl_mse) = cleanup_encode::<MEASURE>(&mut coder, block, top, &mut flags, false);
+    let (ns, cl_mse) = packed.cleanup::<MEASURE>(&mut coder, top);
     metas.push((
         NativeTier1PassKind::Cleanup,
         top,
@@ -751,19 +770,11 @@ fn encode_codeblock_single_term<const MEASURE: bool>(
         cl_mse,
     ));
     significant_so_far += ns;
-    clear_visited_all(&mut flags, block.width, block.height);
 
     for bitplane in (0..top).rev() {
         let significant_before_sp = significant_so_far;
 
-        let (sp_ns, sp_mse) = sigpass_encode::<MEASURE>(
-            &mut coder,
-            block,
-            bitplane,
-            &mut flags,
-            NativeTier1PassCodingMode::Mq,
-            false,
-        );
+        let (sp_ns, sp_mse) = packed.propagate::<MEASURE>(&mut coder, bitplane);
         metas.push((
             NativeTier1PassKind::SignificancePropagation,
             bitplane,
@@ -774,14 +785,7 @@ fn encode_codeblock_single_term<const MEASURE: bool>(
         ));
         significant_so_far += sp_ns;
 
-        let mr_mse = refpass_encode_mut::<MEASURE>(
-            &mut coder,
-            block,
-            bitplane,
-            &mut flags,
-            NativeTier1PassCodingMode::Mq,
-            false,
-        );
+        let mr_mse = packed.refine::<MEASURE>(&mut coder, bitplane);
         metas.push((
             NativeTier1PassKind::MagnitudeRefinement,
             bitplane,
@@ -791,8 +795,7 @@ fn encode_codeblock_single_term<const MEASURE: bool>(
             mr_mse,
         ));
 
-        let (cl_ns, cl_mse) =
-            cleanup_encode::<MEASURE>(&mut coder, block, bitplane, &mut flags, false);
+        let (cl_ns, cl_mse) = packed.cleanup::<MEASURE>(&mut coder, bitplane);
         metas.push((
             NativeTier1PassKind::Cleanup,
             bitplane,
@@ -802,8 +805,6 @@ fn encode_codeblock_single_term<const MEASURE: bool>(
             cl_mse,
         ));
         significant_so_far += cl_ns;
-
-        clear_visited_all(&mut flags, block.width, block.height);
     }
 
     // Single termination at end of codeblock.
@@ -1511,6 +1512,69 @@ mod tests {
     use crate::encode::backend::native::layout::build_component_layout;
     use crate::j2k::decode_markers::CodeBlockStyle;
     use crate::plan::{BandOrientation, CodeBlockSize};
+
+    #[test]
+    fn packed_default_matches_general_mq_passes() {
+        use crate::plan::BandOrientation::*;
+        let mut seed = 113u32;
+        for band in [Ll, Hl, Lh, Hh] {
+            for (w, h) in [
+                (1, 1),
+                (3, 2),
+                (7, 3),
+                (8, 4),
+                (5, 5),
+                (16, 10),
+                (13, 15),
+                (64, 64),
+            ] {
+                for density in [1, 5, 23] {
+                    check_packed_block(band, w, h, density, &mut seed);
+                }
+            }
+        }
+    }
+
+    fn check_packed_block(band: BandOrientation, w: usize, h: usize, density: u32, seed: &mut u32) {
+        let mut data: Vec<_> = (0..w * h)
+            .map(|_| {
+                *seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                if seed.is_multiple_of(density) {
+                    (*seed as i32) >> 16
+                } else {
+                    0
+                }
+            })
+            .collect();
+        data[0] = -1025;
+        let block = super::analyze_codeblock_coefficients(0, 0, band, 18, 0, 0, w, h, data);
+        let style = CodeBlockStyle::default();
+        let mut expected = super::encode_general(&block, style);
+        // The optimized path reports the pre-SP count for refinement.
+        let mut before_sp = 0;
+        for pass in &mut expected.passes {
+            match pass.kind {
+                super::NativeTier1PassKind::SignificancePropagation => {
+                    before_sp = pass.significant_before
+                }
+                super::NativeTier1PassKind::MagnitudeRefinement => {
+                    pass.significant_before = before_sp
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(
+            super::encode_codeblock_styled(&block, style, true),
+            expected
+        );
+        for pass in &mut expected.passes {
+            pass.mse_numerator = 0.0;
+        }
+        assert_eq!(
+            super::encode_codeblock_styled(&block, style, false),
+            expected
+        );
+    }
 
     #[test]
     fn pass_count_matches_the_detailed_plan() {
