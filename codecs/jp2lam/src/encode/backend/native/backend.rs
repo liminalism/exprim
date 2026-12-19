@@ -1,6 +1,6 @@
 use super::{rate, t1, t2};
 use crate::dwt::norms::{band_gain, reversible_exponent};
-use crate::dwt::pcrd::select_for_quality;
+use crate::dwt::pcrd::{CodeBlockPcrdCurve, LayerSelection, PreparedCurves, select_for_quality};
 use crate::encode::backend::CodestreamBackend;
 use crate::encode::block_store::{
     EncodedBlockStore, SharedEncodedBlockStore, StoredTier1Layout, store_tier1_layout,
@@ -1809,6 +1809,46 @@ pub(crate) fn select_stored_tile_passes(
     let pixel_count = u64::from(context.image.width) * u64::from(context.image.height);
     let build_perceptual =
         !document_trim && rate::perceptual_weighting_candidate(context.plan.quality);
+    let (curves, baseline_curves) = stored_curves(
+        stored_tiles,
+        context,
+        build_perceptual,
+        build_perceptual && target_body_bytes.is_none(),
+    )?;
+    let selection = if let Some(target_body_bytes) = target_body_bytes {
+        // Explicit-rate plans use quality 99 as their quantizer precision, so
+        // `build_perceptual` is false and `curves` is the measured-MSE baseline.
+        // Preserve exact-rate behavior until the API exposes an independent
+        // perceptual policy for byte/bpp/ratio targets.
+        crate::dwt::pcrd::select_for_target_bytes(&curves, target_body_bytes)
+    } else if document_trim {
+        crate::dwt::pcrd::select_for_document_trim(&curves)
+    } else if build_perceptual {
+        let baseline = select_for_quality(&baseline_curves, context.plan.quality, pixel_count)
+            .map_err(|error| Jp2LamError::EncodeFailed(error.to_string()))?;
+        if rate::perceptual_weighting_enabled(
+            context.plan.quality,
+            baseline.actual_bytes,
+            pixel_count,
+        ) {
+            crate::dwt::pcrd::select_for_target_bytes(&curves, baseline.actual_bytes)
+        } else {
+            Ok(baseline)
+        }
+    } else {
+        select_for_quality(&curves, context.plan.quality, pixel_count)
+    }
+    .map_err(|error| Jp2LamError::EncodeFailed(error.to_string()))?;
+
+    stored_layouts_for_selection(stored_tiles, curves.len(), selection)
+}
+
+fn stored_curves(
+    stored_tiles: &[(TileRect, Vec<StoredTier1Layout>)],
+    context: &EncodeContext<'_>,
+    build_perceptual: bool,
+    include_baseline: bool,
+) -> Result<(Vec<CodeBlockPcrdCurve>, Vec<CodeBlockPcrdCurve>)> {
     let contrast_mask = build_perceptual
         .then(|| build_luma_contrast_mask(context))
         .flatten();
@@ -1837,7 +1877,7 @@ pub(crate) fn select_stored_tile_passes(
                 build_perceptual,
             )
             .map_err(|error| Jp2LamError::EncodeFailed(error.to_string()))?;
-            if build_perceptual && target_body_bytes.is_none() {
+            if include_baseline {
                 let mut baseline_component_curves = rate::curves_from_stored_layout(
                     layout,
                     baseline_curves.len(),
@@ -1858,32 +1898,15 @@ pub(crate) fn select_stored_tile_passes(
         }
     }
 
-    let selection = if let Some(target_body_bytes) = target_body_bytes {
-        // Explicit-rate plans use quality 99 as their quantizer precision, so
-        // `build_perceptual` is false and `curves` is the measured-MSE baseline.
-        // Preserve exact-rate behavior until the API exposes an independent
-        // perceptual policy for byte/bpp/ratio targets.
-        crate::dwt::pcrd::select_for_target_bytes(&curves, target_body_bytes)
-    } else if document_trim {
-        crate::dwt::pcrd::select_for_document_trim(&curves)
-    } else if build_perceptual {
-        let baseline = select_for_quality(&baseline_curves, context.plan.quality, pixel_count)
-            .map_err(|error| Jp2LamError::EncodeFailed(error.to_string()))?;
-        if rate::perceptual_weighting_enabled(
-            context.plan.quality,
-            baseline.actual_bytes,
-            pixel_count,
-        ) {
-            crate::dwt::pcrd::select_for_target_bytes(&curves, baseline.actual_bytes)
-        } else {
-            Ok(baseline)
-        }
-    } else {
-        select_for_quality(&curves, context.plan.quality, pixel_count)
-    }
-    .map_err(|error| Jp2LamError::EncodeFailed(error.to_string()))?;
+    Ok((curves, baseline_curves))
+}
 
-    let mut flat_selected_passes = vec![0u16; curves.len()];
+fn stored_layouts_for_selection(
+    stored_tiles: &[(TileRect, Vec<StoredTier1Layout>)],
+    block_count: usize,
+    selection: LayerSelection,
+) -> Result<Vec<Vec<t1::NativeTier1SelectionLayout>>> {
+    let mut flat_selected_passes = vec![0u16; block_count];
     for block in selection.selections {
         let slot = flat_selected_passes
             .get_mut(block.block_id)
@@ -2072,10 +2095,12 @@ fn layer_stored_selections(
 
     // Layers from the one below the final downwards, each clamped to the
     // layer above so the selections nest.
+    let prepared = PreparedCurves::new(&curves)
+        .map_err(|error| Jp2LamError::EncodeFailed(error.to_string()))?;
     let mut counts_per_layer = vec![final_counts.clone(); layer_count];
     for index in (0..layer_count - 1).rev() {
         let target = u32::try_from(body_targets[index]).unwrap_or(u32::MAX);
-        let selection = crate::dwt::pcrd::select_for_target_bytes(&curves, target)
+        let selection = prepared.select(target)
             .map_err(|error| Jp2LamError::EncodeFailed(error.to_string()))?;
         let mut counts = vec![0u16; final_counts.len()];
         for block in selection.selections {
@@ -2425,13 +2450,21 @@ fn select_exact_rate_tile_parts(
         })
         .min(u64::from(u32::MAX)) as u32;
 
+    // Explicit rates use the measured distortion curves. Packet headers
+    // still need to be priced at each candidate body size.
+    let (curves, _) = stored_curves(stored_tiles, context, false, false)?;
+    let prepared = PreparedCurves::new(&curves)
+        .map_err(|error| Jp2LamError::EncodeFailed(error.to_string()))?;
     let mut low = 0u32;
     let mut high = max_body_bytes;
     let mut best: Option<(u64, Vec<TilePart>)> = None;
 
     while low <= high {
         let body_target = low + (high - low) / 2;
-        let selections = select_stored_tile_passes(stored_tiles, context, Some(body_target))?;
+        let selection = prepared
+            .select(body_target)
+            .map_err(|error| Jp2LamError::EncodeFailed(error.to_string()))?;
+        let selections = stored_layouts_for_selection(stored_tiles, curves.len(), selection)?;
         let tile_parts =
             build_stored_tile_parts(stored_tiles, selections, shared_store.clone(), context)?;
         let output_bytes =
