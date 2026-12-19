@@ -331,22 +331,15 @@ fn selected_pass_count(
 // Per-band codeblock count helpers
 // ---------------------------------------------------------------------------
 
-fn band_cb_dims(band: &NativeEncodedTier1Band) -> (usize, usize) {
-    if band.blocks.is_empty() {
+/// The first block can be clipped on either axis (Annex B.7). Count
+/// the first row in raster order to size the packet's tag trees.
+fn block_grid_dims<T>(blocks: &[T], y: impl Fn(&T) -> usize) -> (usize, usize) {
+    let Some(first) = blocks.first() else {
         return (0, 0);
-    }
-    let x0 = band.blocks.iter().map(|b| b.x0).min().unwrap();
-    let y0 = band.blocks.iter().map(|b| b.y0).min().unwrap();
-    let cbw = band.blocks[0].x1 - band.blocks[0].x0;
-    let cbh = band.blocks[0].y1 - band.blocks[0].y0;
-    if cbw == 0 || cbh == 0 {
-        return (1, band.blocks.len());
-    }
-    let x1 = band.blocks.iter().map(|b| b.x1).max().unwrap();
-    let y1 = band.blocks.iter().map(|b| b.y1).max().unwrap();
-    let cx = (x1 - x0).div_ceil(cbw);
-    let cy = (y1 - y0).div_ceil(cbh);
-    (cx, cy)
+    };
+    let y0 = y(first);
+    let cols = blocks.iter().take_while(|b| y(b) == y0).count();
+    (cols, blocks.len() / cols)
 }
 
 // ---------------------------------------------------------------------------
@@ -384,7 +377,7 @@ fn build_packet_header(
             continue;
         }
 
-        let (cx, cy) = band_cb_dims(band);
+        let (cx, cy) = block_grid_dims(&band.blocks, |b| b.y0);
         let mut incltree = TagTree::new(cx.max(1), cy.max(1));
         let mut imsbtree = TagTree::new(cx.max(1), cy.max(1));
         incltree.reset();
@@ -529,10 +522,7 @@ fn push_loop_nest(
 /// What a packet header needs to know about one code-block.
 #[derive(Clone, Copy)]
 struct HeaderBlock<'a> {
-    x0: usize,
     y0: usize,
-    x1: usize,
-    y1: usize,
     zero_bitplanes: u8,
     passes: &'a [super::t1::NativeEncodedTier1Pass],
 }
@@ -540,30 +530,11 @@ struct HeaderBlock<'a> {
 impl<'a> From<&'a StoredCodeBlock> for HeaderBlock<'a> {
     fn from(block: &'a StoredCodeBlock) -> Self {
         Self {
-            x0: block.x0,
             y0: block.y0,
-            x1: block.x1,
-            y1: block.y1,
             zero_bitplanes: block.zero_bitplanes,
             passes: &block.passes,
         }
     }
-}
-
-fn header_cb_dims(blocks: &[HeaderBlock<'_>]) -> (usize, usize) {
-    let Some(first) = blocks.first() else {
-        return (0, 0);
-    };
-    let x0 = blocks.iter().map(|b| b.x0).min().unwrap_or(0);
-    let y0 = blocks.iter().map(|b| b.y0).min().unwrap_or(0);
-    let cbw = first.x1 - first.x0;
-    let cbh = first.y1 - first.y0;
-    if cbw == 0 || cbh == 0 {
-        return (1, blocks.len());
-    }
-    let x1 = blocks.iter().map(|b| b.x1).max().unwrap_or(0);
-    let y1 = blocks.iter().map(|b| b.y1).max().unwrap_or(0);
-    ((x1 - x0).div_ceil(cbw), (y1 - y0).div_ceil(cbh))
 }
 
 /// Per-code-block header state that persists from one layer's packet to the
@@ -592,7 +563,7 @@ impl PacketHeaderState {
             bands: bands
                 .iter()
                 .map(|blocks| {
-                    let (cx, cy) = header_cb_dims(blocks);
+                    let (cx, cy) = block_grid_dims(blocks, |b| b.y0);
                     let mut inclusion = TagTree::new(cx.max(1), cy.max(1));
                     let mut zero_bitplanes = TagTree::new(cx.max(1), cy.max(1));
                     inclusion.reset();

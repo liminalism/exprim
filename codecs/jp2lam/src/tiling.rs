@@ -115,12 +115,11 @@ impl TileComponentRect {
 
 /// DWT subband bounding rectangle within a tile-component.
 ///
-/// Coordinates are in component-domain samples. For a single, non-subsampled
-/// tile (the only kind this encoder produces) these match the DWT
-/// coefficient-plane layout from `forward_53_2d_in_place` /
-/// `forward_97_2d_in_place` exactly.
+/// The rectangle locates samples in the packed DWT plane. The separate
+/// subband origin locates the same samples on the code-block grid.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct SubbandRect {
+    grid_origin: (u32, u32),
     pub tile_index: u16,
     pub component: u16,
     pub resolution: u8,
@@ -294,9 +293,20 @@ pub(crate) fn subband_rects(tc: &TileComponentRect, levels: u8) -> Vec<SubbandRe
 
     let mut subbands = Vec::with_capacity(1 + 3 * levels as usize);
 
+    // B.14–B.15. At each resolution the even (low) coordinates start
+    // at ceil(origin / 2), and the odd (high) ones at floor(origin / 2).
+    let origin = |resolution: u8| {
+        let scale = 1u64 << (levels - resolution);
+        (
+            u64::from(tc.x0).div_ceil(scale) as u32,
+            u64::from(tc.y0).div_ceil(scale) as u32,
+        )
+    };
+
     // LL subband at resolution 0 (coarsest approximation).
     let (ll_w, ll_h) = resolutions[0];
     subbands.push(SubbandRect {
+        grid_origin: origin(0),
         tile_index: tc.tile_index,
         component: tc.component,
         resolution: 0,
@@ -310,6 +320,7 @@ pub(crate) fn subband_rects(tc: &TileComponentRect, levels: u8) -> Vec<SubbandRe
     // HL, LH, HH for each decomposition level (resolution 1..=levels).
     for level_idx in 0..levels as usize {
         let resolution = (level_idx + 1) as u8;
+        let (rx, ry) = origin(resolution);
         let (low_w, low_h) = resolutions[level_idx];
         let (full_w, full_h) = resolutions[level_idx + 1];
 
@@ -323,6 +334,7 @@ pub(crate) fn subband_rects(tc: &TileComponentRect, levels: u8) -> Vec<SubbandRe
             component: tc.component,
             resolution,
             band: BandOrientation::Hl,
+            grid_origin: (rx / 2, ry.div_ceil(2)),
             x0: low_x1,
             y0: tc.y0,
             x1: full_x1,
@@ -333,6 +345,7 @@ pub(crate) fn subband_rects(tc: &TileComponentRect, levels: u8) -> Vec<SubbandRe
             component: tc.component,
             resolution,
             band: BandOrientation::Lh,
+            grid_origin: (rx.div_ceil(2), ry / 2),
             x0: tc.x0,
             y0: low_y1,
             x1: low_x1,
@@ -343,6 +356,7 @@ pub(crate) fn subband_rects(tc: &TileComponentRect, levels: u8) -> Vec<SubbandRe
             component: tc.component,
             resolution,
             band: BandOrientation::Hh,
+            grid_origin: (rx / 2, ry / 2),
             x0: low_x1,
             y0: low_y1,
             x1: full_x1,
@@ -355,8 +369,8 @@ pub(crate) fn subband_rects(tc: &TileComponentRect, levels: u8) -> Vec<SubbandRe
 
 /// Partition one subband into code-block rectangles.
 ///
-/// Blocks are aligned to the subband origin and clipped to the subband
-/// boundary (ISO/IEC 15444-1 Annex B.7). Since this encoder uses one
+/// Annex B.7 anchors the partition at (0, 0) in subband coordinates.
+/// Both ends of each axis can be clipped. Since this encoder uses one
 /// precinct per subband, `precinct_index` is always 0.
 ///
 /// `next_block_id` is incremented for each block produced, enabling globally
@@ -374,12 +388,16 @@ pub(crate) fn codeblock_rects_for_subband(
     let cbh = cb_size.height;
     let mut blocks = Vec::new();
 
+    let first_width = cbw - subband.grid_origin.0 % cbw;
+    let first_height = cbh - subband.grid_origin.1 % cbh;
     let mut by = subband.y0;
+    let mut height = first_height;
     while by < subband.y1 {
-        let block_y1 = (by + cbh).min(subband.y1);
+        let block_y1 = by + height.min(subband.y1 - by);
         let mut bx = subband.x0;
+        let mut width = first_width;
         while bx < subband.x1 {
-            let block_x1 = (bx + cbw).min(subband.x1);
+            let block_x1 = bx + width.min(subband.x1 - bx);
             blocks.push(CodeBlockRect {
                 block_id: *next_block_id,
                 tile_index: subband.tile_index,
@@ -393,8 +411,10 @@ pub(crate) fn codeblock_rects_for_subband(
                 y1: block_y1,
             });
             *next_block_id += 1;
+            width = cbw;
             bx = block_x1;
         }
+        height = cbh;
         by = block_y1;
     }
 
@@ -660,6 +680,7 @@ mod tests {
     #[test]
     fn codeblock_rects_partition_subband_without_gaps_or_overlap() {
         let subband = SubbandRect {
+            grid_origin: (0, 0),
             tile_index: 0,
             component: 0,
             resolution: 1,
@@ -698,6 +719,7 @@ mod tests {
     #[test]
     fn codeblock_rects_for_empty_subband_returns_empty() {
         let subband = SubbandRect {
+            grid_origin: (0, 0),
             tile_index: 0,
             component: 0,
             resolution: 2,
