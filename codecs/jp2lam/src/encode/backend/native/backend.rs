@@ -941,11 +941,7 @@ impl NativeBackend {
         Ok(Some(cache))
     }
 
-    fn prepare_codestream_parts(
-        &self,
-        context: &EncodeContext<'_>,
-        dwt_cache: Option<&[UnquantizedTileDwt]>,
-    ) -> Result<CodestreamParts> {
+    fn prepare_codestream_parts(&self, context: &EncodeContext<'_>) -> Result<CodestreamParts> {
         let _p = crate::encode::profile_enter("prepare_codestream_parts");
         if !self.supports_lane(context) {
             return Err(Jp2LamError::EncodeFailed(
@@ -966,8 +962,7 @@ impl NativeBackend {
             || context.plan.layers.len() > 1
         {
             let mut store = EncodedBlockStore::from_resource_limits(&context.plan.resource_limits);
-            let stored_tiles =
-                self.prepare_stored_tiles(context, &tile_rects, dwt_cache, &mut store)?;
+            let stored_tiles = self.prepare_stored_tiles(context, &tile_rects, None, &mut store)?;
             let metadata_bytes = stored_tiles
                 .iter()
                 .flat_map(|(_, layouts)| layouts)
@@ -1039,14 +1034,9 @@ impl NativeBackend {
             (plan.rate_mode, plan.output_rate_target)
             && plan.quant_scale > FINE_TARGET_SCALE
         {
-            // Bound speculative retention even with an unlimited memory budget.
-            // Large images and constrained callers recompute only on underfill.
-            let cache = if u64::from(plan.width) * u64::from(plan.height) <= 512 * 1024 {
-                self.try_cache_unquantized_dwt(context, &tile_grid(plan).tile_rects())?
-            } else {
-                None
-            };
-            let parts = self.prepare_codestream_parts(context, cache.as_deref())?;
+            // Most targets fill on the first encode. Recompute the transform
+            // on a rare retry instead of retaining every unquantized plane.
+            let parts = self.prepare_codestream_parts(context)?;
             let emit = native_emit_plan(plan);
             let bytes = complete_output_len(context, &emit, &parts)?;
             if u128::from(bytes) * 100 >= u128::from(target) * 98 {
@@ -1058,10 +1048,10 @@ impl NativeBackend {
             let mut fine = plan.clone();
             fine.rescale_quantizers(FINE_TARGET_SCALE);
             let retry = context.with_plan(fine);
-            let parts = self.prepare_codestream_parts(&retry, cache.as_deref())?;
+            let parts = self.prepare_codestream_parts(&retry)?;
             return Ok((parts, native_emit_plan(&retry.plan)));
         }
-        let parts = self.prepare_codestream_parts(context, None)?;
+        let parts = self.prepare_codestream_parts(context)?;
         Ok((parts, native_emit_plan(&context.plan)))
     }
 
@@ -2477,27 +2467,79 @@ fn select_exact_rate_tile_parts(
     let (curves, _) = stored_curves(stored_tiles, context, false, false)?;
     let prepared = PreparedCurves::new(&curves)
         .map_err(|error| Jp2LamError::EncodeFailed(error.to_string()))?;
+    let target = if matches!(context.plan.layer_plan, LayerPlan::Single) {
+        let mut probe =
+            t2::SingleLayerProbe::new(stored_tiles.iter().flat_map(|(_, layouts)| layouts));
+        let mut selected = vec![0; curves.len()];
+        let mut indices = Vec::with_capacity(curves.len());
+        // SOC, EOC and one SOT/SOD per tile. No tile header segments.
+        let fixed =
+            4 + main_header_segments.iter().map(Vec::len).sum::<usize>() + 14 * stored_tiles.len();
+        let overhead = complete_output_len_for_codestream(context, fixed)? - fixed as u64;
+        best_body_target(max_body_bytes, target_output_bytes, |target| {
+            prepared
+                .select_into(target, &mut indices, &mut selected)
+                .map_err(|error| Jp2LamError::EncodeFailed(error.to_string()))?;
+            let payload = probe.payload_len(&selected);
+            #[cfg(test)]
+            {
+                let full = prepared.select(target).unwrap();
+                let layouts = stored_layouts_for_selection(stored_tiles, curves.len(), full)?;
+                let parts =
+                    build_stored_tile_parts(stored_tiles, layouts, shared_store.clone(), context)?;
+                assert_eq!(
+                    payload,
+                    parts
+                        .iter()
+                        .map(|part| part.payload.byte_len())
+                        .sum::<usize>()
+                );
+            }
+            let len = fixed
+                .checked_add(payload)
+                .ok_or_else(|| Jp2LamError::EncodeFailed("codestream length overflow".into()))?;
+            // An extended JP2 box may require an additional length field.
+            if len > (u32::MAX as usize) - 8 {
+                return complete_output_len_for_codestream(context, len);
+            }
+            Ok(len as u64 + overhead)
+        })?
+    } else {
+        best_body_target(max_body_bytes, target_output_bytes, |body_target| {
+            let selection = prepared
+                .select(body_target)
+                .map_err(|error| Jp2LamError::EncodeFailed(error.to_string()))?;
+            let selections = stored_layouts_for_selection(stored_tiles, curves.len(), selection)?;
+            let tile_parts =
+                build_stored_tile_parts(stored_tiles, selections, shared_store.clone(), context)?;
+            complete_output_len_slices(context, emit_plan, main_header_segments, &tile_parts)
+        })?
+    };
+    let selection = prepared
+        .select(target)
+        .map_err(|e| Jp2LamError::EncodeFailed(e.to_string()))?;
+    let selections = stored_layouts_for_selection(stored_tiles, curves.len(), selection)?;
+    build_stored_tile_parts(stored_tiles, selections, shared_store, context)
+}
+
+fn best_body_target(
+    max_body_bytes: u32,
+    target_output_bytes: u64,
+    mut price: impl FnMut(u32) -> Result<u64>,
+) -> Result<u32> {
     let mut low = 0u32;
     let mut high = max_body_bytes;
-    let mut best: Option<(u64, Vec<TilePart>)> = None;
+    let mut best: Option<(u64, u32)> = None;
 
     while low <= high {
         let body_target = low + (high - low) / 2;
-        let selection = prepared
-            .select(body_target)
-            .map_err(|error| Jp2LamError::EncodeFailed(error.to_string()))?;
-        let selections = stored_layouts_for_selection(stored_tiles, curves.len(), selection)?;
-        let tile_parts =
-            build_stored_tile_parts(stored_tiles, selections, shared_store.clone(), context)?;
-        let output_bytes =
-            complete_output_len_slices(context, emit_plan, main_header_segments, &tile_parts)?;
-
+        let output_bytes = price(body_target)?;
         if output_bytes <= target_output_bytes {
             if best
                 .as_ref()
                 .is_none_or(|(best_bytes, _)| output_bytes > *best_bytes)
             {
-                best = Some((output_bytes, tile_parts));
+                best = Some((output_bytes, body_target));
             }
             if body_target == u32::MAX {
                 break;
@@ -2510,7 +2552,7 @@ fn select_exact_rate_tile_parts(
         }
     }
 
-    best.map(|(_, tile_parts)| tile_parts).ok_or_else(|| {
+    best.map(|(_, target)| target).ok_or_else(|| {
         Jp2LamError::InvalidInput(format!(
             "target output size {target_output_bytes} bytes is smaller than mandatory codestream/container overhead"
         ))
@@ -3027,7 +3069,7 @@ mod tests {
     }
 
     #[test]
-    fn underfill_retries_once_with_fine_headers_with_or_without_cache() {
+    fn underfill_retries_once_with_fine_headers_under_both_memory_limits() {
         use crate::model::RateControl;
         let mut pixels = vec![240; 128 * 128];
         for row in pixels.chunks_exact_mut(128) {

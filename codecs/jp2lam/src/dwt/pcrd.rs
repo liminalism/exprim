@@ -273,6 +273,43 @@ impl<'a> PreparedCurves<'a> {
     }
 
     pub(crate) fn select(&self, target_bytes: u32) -> Result<LayerSelection, PcrdError> {
+        let mut indices = Vec::with_capacity(self.curves.len());
+        let (actual_bytes, lambda) = self.select_indices(target_bytes, &mut indices)?;
+        let selections = self
+            .curves
+            .iter()
+            .zip(indices)
+            .map(|(curve, index)| BlockSelection {
+                block_id: curve.block_id,
+                passes: curve.points[index].passes,
+            })
+            .collect();
+        Ok(LayerSelection {
+            target_bytes,
+            actual_bytes,
+            lambda,
+            selections,
+        })
+    }
+
+    pub(crate) fn select_into(
+        &self,
+        target: u32,
+        indices: &mut Vec<usize>,
+        selected: &mut [u16],
+    ) -> Result<(), PcrdError> {
+        self.select_indices(target, indices)?;
+        for (curve, &i) in self.curves.iter().zip(indices.iter()) {
+            selected[curve.block_id] = curve.points[i].passes;
+        }
+        Ok(())
+    }
+
+    fn select_indices(
+        &self,
+        target_bytes: u32,
+        indices: &mut Vec<usize>,
+    ) -> Result<(u32, f64), PcrdError> {
         let mut lo = 0.0;
         let mut hi = if self.curves.is_empty() {
             0.0
@@ -295,7 +332,7 @@ impl<'a> PreparedCurves<'a> {
                 hi = mid;
             }
         }
-        let mut indices = Vec::with_capacity(self.curves.len());
+        indices.clear();
         let mut actual_bytes = 0u32;
         for curve in self.curves {
             let index = self.point_index(curve, lambda);
@@ -304,22 +341,8 @@ impl<'a> PreparedCurves<'a> {
                 .checked_add(curve.points[index].bytes)
                 .ok_or(PcrdError::TotalBytesOverflow)?;
         }
-        fill_remaining_budget(self.curves, &mut indices, target_bytes, &mut actual_bytes)?;
-        let selections = self
-            .curves
-            .iter()
-            .zip(indices)
-            .map(|(curve, index)| BlockSelection {
-                block_id: curve.block_id,
-                passes: curve.points[index].passes,
-            })
-            .collect();
-        Ok(LayerSelection {
-            target_bytes,
-            actual_bytes,
-            lambda,
-            selections,
-        })
+        fill_remaining_budget(self.curves, indices, target_bytes, &mut actual_bytes)?;
+        Ok((actual_bytes, lambda))
     }
 }
 
