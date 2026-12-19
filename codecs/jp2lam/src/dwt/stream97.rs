@@ -1737,7 +1737,7 @@ fn synth_row(
 
 /// `target[i] += coeff * (left[i] + right[i])`.
 #[inline]
-fn lift_row(target: &mut [f32], left: &[f32], right: &[f32], coeff: f32, kernel: Kernel) {
+pub(super) fn lift_row(target: &mut [f32], left: &[f32], right: &[f32], coeff: f32, kernel: Kernel) {
     match kernel {
         Kernel::Scalar => super::irrev97::lift_row(target, left, right, coeff, false),
         Kernel::Wide => super::irrev97::lift_row(target, left, right, coeff, true),

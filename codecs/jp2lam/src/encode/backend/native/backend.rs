@@ -215,6 +215,7 @@ impl NativeBackend {
             levels,
             x0 as usize,
             y0 as usize,
+            context.plan.resource_limits.max_working_memory,
         )?;
 
         Ok(UnquantizedComponentDwt {
@@ -345,6 +346,7 @@ impl NativeBackend {
             context.plan.decomposition_levels,
             x0 as usize,
             y0 as usize,
+            context.plan.resource_limits.max_working_memory,
         )?;
 
         Ok(NativeComponentCoefficients {

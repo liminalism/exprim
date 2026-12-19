@@ -1,3 +1,4 @@
+mod forward;
 mod irrev97;
 pub(crate) mod norms;
 pub(crate) mod pcrd;
