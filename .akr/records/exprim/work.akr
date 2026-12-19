@@ -387,7 +387,8 @@ record exprim.jp2.single-pass-rdo/1 : work {
         "Exact FLUSH lengths can shrink by one byte at an unchanged output position. Price each endpoint independently and never subtract lengths as unchecked unsigned deltas.",
         "Use wavelet-domain estimates to schedule work only. The supplied DCT fit is specific to a different transform and cannot guarantee a JPEG 2000 byte bound.",
         "The cursor borrows quantized planes and packs a strided block only on first advance. Measured pass points and exact checkpoint lengths remain separate from histogram estimates.",
-        "The first serial wavefront met all 180 caps and ran faster on Kodak, but lost 0.18–0.33 dB at matched sizes. Diagnose priority errors before accepting the allocator."
+        "The first serial wavefront met all 180 caps and ran faster on Kodak, but lost 0.18–0.33 dB at matched sizes. Diagnose priority errors before accepting the allocator.",
+        "Count affected packet headers with the same bit writer used for final emission. A batch changes multiple leaves, so test one joint price and rollback atomically on rejection."
     ]
     acceptance {
         check checkpoint {

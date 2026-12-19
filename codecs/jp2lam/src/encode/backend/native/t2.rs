@@ -8,6 +8,10 @@ use crate::t2::{PacketSequenceBuilder, StoredPacket, StoredPayloadRange, TilePar
 
 use super::t1::{NativeEncodedTier1Band, NativeEncodedTier1Layout, NativeTier1SelectionLayout};
 
+pub(super) mod frontier;
+#[allow(unused_imports)]
+pub(super) use frontier::{BlockChoice, FrontierBand, FrontierPackets};
+
 /// Part of the legacy pipeline superseded by `TilePartPayload`-direct
 /// building; kept under `#[cfg(test)]` — see `native::layout`'s module doc
 /// comment.
