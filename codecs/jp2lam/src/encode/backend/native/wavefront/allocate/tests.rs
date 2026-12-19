@@ -342,28 +342,56 @@ fn commit_primary_requires_value_or_free_rate() {
         choice: Some(choice),
         action: None,
     };
+    let constrained = SelectionState {
+        cap: 1024,
+        unconstrained: false,
+        failed_since_commit: 0,
+    };
     assert!(!commit_primary(
         &mut cursors,
         &mut packets,
         0,
         zero_value,
-        Limits {
-            cap: 1024,
-            unconstrained: false
-        }
+        &constrained
     ));
     assert_eq!(cursors[0].selected().passes, 0);
+    let unconstrained = SelectionState {
+        cap: 1024,
+        unconstrained: true,
+        failed_since_commit: 0,
+    };
     assert!(commit_primary(
         &mut cursors,
         &mut packets,
         0,
         zero_value,
-        Limits {
-            cap: 1024,
-            unconstrained: true
-        }
+        &unconstrained
     ));
     assert!(cursors[0].selected().passes > 0);
+}
+
+#[test]
+fn many_plans_batch_deterministically_within_cap() {
+    let planes: Vec<Vec<i32>> = (0..48).map(|seed| block_plane(seed + 1)).collect();
+    let weights = [1.0; 48];
+    let cap = 512;
+
+    let first = run(&planes, &weights, cap);
+    let second = run(&planes, &weights, cap);
+    assert_eq!(first, second, "batches must be deterministic");
+    assert!(first.1 <= cap);
+
+    let mut cursors = cursors(&planes);
+    let mut packets = packets(&cursors);
+    allocate(&mut cursors, &weights, &mut packets, cap).expect("allocation");
+    for (id, cursor) in cursors.iter().enumerate() {
+        // One live priority per block: a block is never committed twice.
+        assert_eq!(
+            packets.choices()[id].passes,
+            cursor.selected().passes,
+            "block {id} accounted inconsistently"
+        );
+    }
 }
 
 #[test]

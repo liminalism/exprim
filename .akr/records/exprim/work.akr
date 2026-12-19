@@ -435,7 +435,8 @@ record exprim.jp2.single-pass-rdo/1 : work {
         "Discarded a fused three-channel color transform: preinitializing all destination planes and synchronizing conversion before the DWT cost more than separate channel reads.",
         "Avoid paid zero-gain steps under pressure except to unlock a valuable plane. When every plane fits, preserve final closure passes for full-depth compatibility.",
         "The single tile part must fit the 32-bit Psot field. Clamp the usable body before Tier-1, including the SOT and SOD segment lengths.",
-        "Larger groups and early termination reduced large-image header bottlenecks, bringing four-worker high-rate throughput close to OpenJPEG. Retain matched-size measurements because nominal rates can underfill."
+        "Larger groups and early termination reduced large-image header bottlenecks, bringing four-worker high-rate throughput close to OpenJPEG. Retain matched-size measurements because nominal rates can underfill.",
+        "Fill parallel batches with competitive measured candidates while deferring their projected neighbors. Match the reference choices across all 120 Kodak targets before considering throughput gains."
     ]
     acceptance {
         check checkpoint {

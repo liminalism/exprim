@@ -5,7 +5,7 @@ build {
     tool "akr 0.8.5"
     grammar "0.1"
     vocabulary "0.3"
-    source_graph "sha256:54ce2d95dc986c460a19060b07c7e4da90f7a8c636ed00bd48274c89c866a758"
+    source_graph "sha256:d0396a9a4068abe01d8aa26848e764fb56b234788094b40da1662c0049a1ebe0"
 }
 
 source ".akr/project.akr" {
@@ -44,7 +44,7 @@ source ".akr/records/exprim/questions.akr" {
 }
 
 source ".akr/records/exprim/work.akr" {
-    hash "sha256:c4b37f97f543fa60d9c9c6663f4540cb6401c2939667089cf6e32e29e36fc091"
+    hash "sha256:2b42f883e89709df5a7bd4b7cdd39b86ef148d6b0eb31cfaffa232684e56f7c0"
     records 41
 }
 
@@ -117,7 +117,7 @@ resolution @exprim.jp2.plane-pool/2 {
 resolution @exprim.jp2.quality-slope-encoder/1 {
     slot derived_from
     to @exprim.jp2.single-pass-rdo/1
-    hash "sha256:8222fd6043902a7f36d20bb933cac93ad80252796cba540216fd34c866546309"
+    hash "sha256:0c86812abdde81025879a609ca8701f3d5bd1e771283614b8e0a32164487912c"
 }
 
 resolution @exprim.jp2.session-buffer-pool/1 {

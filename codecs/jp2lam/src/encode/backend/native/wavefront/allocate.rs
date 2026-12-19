@@ -55,8 +55,16 @@ const TAIL_GAIN_BIAS: f64 = 1.50;
 /// below the measured frontier; these values are a balanced operating point,
 /// while the exact packet transaction still enforces the payload cap.
 const MIN_PLANNED_BATCH: usize = 12;
-/// Cap on the widened secondary planned batch.
-const SECONDARY_GROUP: usize = 16;
+/// Target width of the deferred parallel group.
+const DEFER_GROUP: usize = 24;
+/// Slack multiplier on the gathered group's estimated rate.
+const DEFER_SAFETY: f64 = 1.50;
+/// Slack floor in bytes kept before spending measured work.
+const DEFER_RESERVE: f64 = 1024.0;
+/// Maximum extra measured commits per gathered batch.
+const DEFER_MEASURED: usize = 48;
+/// Fraction of the initial measured frontier still worth spending.
+const DEFER_FLOOR: f64 = 0.80;
 /// Below this many real payload bytes, only the planned winner is opened.
 const MIN_PLANNED_SLACK: usize = 64;
 /// Consecutive failed measured entries tolerated near the cap before stopping.
@@ -96,9 +104,10 @@ pub(super) fn allocate(
 
     let lambda = estimate_lambda(cursors, weights, cap - empty_len);
     prefix_phase(cursors, weights, packets, cap, lambda);
-    let limits = Limits {
+    let mut state = SelectionState {
         cap,
         unconstrained: lambda <= 0.0,
+        failed_since_commit: 0,
     };
 
     let block_count = cursors.len();
@@ -107,9 +116,6 @@ pub(super) fn allocate(
     seed(cursors, weights, &mut planned, &mut measured);
 
     let mut group: Vec<HeapEntry> = Vec::with_capacity(planned_group_limit(block_count));
-    // Failed measured entries since the last successful commit.  Planned
-    // batches open cursors but spend no bytes, so they do not reset this.
-    let mut failed_since_commit = 0usize;
 
     loop {
         // Once the O(1) upper bound suggests a tiny residual, verify with exact
@@ -137,9 +143,9 @@ pub(super) fn allocate(
                 packets,
                 &mut measured,
                 &mut planned,
-                limits,
-                &mut failed_since_commit,
-            ) {
+                &mut state,
+            ) == MeasuredStep::Stop
+            {
                 break;
             }
         } else if !open_planned_batch(
@@ -149,7 +155,7 @@ pub(super) fn allocate(
             &mut planned,
             &mut measured,
             &mut group,
-            limits,
+            &mut state,
         ) {
             break;
         }
@@ -211,37 +217,48 @@ fn refresh(
     }
 }
 
-/// Exact payload limit shared by the selection helpers.
-#[derive(Clone, Copy)]
-struct Limits {
+/// Shared selection state: exact cap, depth mode, and near-cap failure count.
+struct SelectionState {
     cap: usize,
     /// Zero estimated lambda: every plane is predicted to fit, so the
     /// original complete-depth behavior (including zero-gain closing passes)
     /// is preserved.
     unconstrained: bool,
+    /// Failed measured entries since the last successful commit.  Planned
+    /// batches open cursors but spend no bytes, so they do not reset this.
+    failed_since_commit: usize,
 }
 
-/// Price and commit the highest measured candidate.  Returns `true` when the
-/// near-cap failure guard says the selection must stop.
+/// Outcome of pricing one measured candidate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MeasuredStep {
+    /// The endpoint was committed and the block re-ranked.
+    Committed,
+    /// Every endpoint of the block failed the exact cap; it was dropped.
+    Failed,
+    /// The near-cap failure guard says the selection must stop.
+    Stop,
+}
+
+/// Price and commit the highest measured candidate.
 fn select_measured(
     cursors: &mut [BlockCursor<'_>],
     weights: &[f64],
     packets: &mut FrontierPackets,
     measured: &mut BinaryHeap<HeapEntry>,
     planned: &mut BinaryHeap<HeapEntry>,
-    limits: Limits,
-    failed_since_commit: &mut usize,
-) -> bool {
+    state: &mut SelectionState,
+) -> MeasuredStep {
     let entry = measured.pop().expect("peeked");
     let id = entry.id;
     let weight = weight_of(weights, id);
     let Some(step) = candidate(&cursors[id], weight) else {
-        return false;
+        return MeasuredStep::Failed;
     };
 
     let (ranked, count) = ranked_endpoints(&cursors[id], weight);
     let next_measured = measured.peek().map_or(f64::NEG_INFINITY, |entry| entry.key);
-    let mut committed = commit_primary(cursors, packets, id, step, limits);
+    let mut committed = commit_primary(cursors, packets, id, step, state);
     if !committed {
         committed = try_commit_fallback(
             cursors,
@@ -250,23 +267,28 @@ fn select_measured(
             step,
             &ranked[..count],
             next_measured,
-            limits,
+            state,
         );
     }
 
     if committed {
-        *failed_since_commit = 0;
+        state.failed_since_commit = 0;
         refresh(cursors, weights, planned, measured, id);
-        return false;
+        return MeasuredStep::Committed;
     }
     // Deliberate drop: every endpoint of this block failed the exact cap.
     // Retrying each failed candidate is quadratic; the only way one could fit
     // later is a single-byte decrease in an exact FLUSH length, which we do
     // not chase.  Near the cap, stop after a bounded run of failures instead.
-    *failed_since_commit += 1;
-    *failed_since_commit >= NEAR_CAP_FAILURES
-        && limits.cap.saturating_sub(packets.payload_upper_bound()) <= NEAR_CAP_SLACK
-        && limits.cap.saturating_sub(packets.payload_len()) <= NEAR_CAP_SLACK
+    state.failed_since_commit += 1;
+    if state.failed_since_commit >= NEAR_CAP_FAILURES
+        && state.cap.saturating_sub(packets.payload_upper_bound()) <= NEAR_CAP_SLACK
+        && state.cap.saturating_sub(packets.payload_len()) <= NEAR_CAP_SLACK
+    {
+        MeasuredStep::Stop
+    } else {
+        MeasuredStep::Failed
+    }
 }
 
 /// Commit the chosen endpoint only when it carries measured value.
@@ -280,16 +302,16 @@ fn commit_primary(
     packets: &mut FrontierPackets,
     id: usize,
     step: Candidate,
-    limits: Limits,
+    state: &SelectionState,
 ) -> bool {
     let Some(choice) = step.choice else {
         return false;
     };
     let free = choice.bytes <= cursors[id].selected().bytes;
-    if !free && step.key <= 0.0 && !limits.unconstrained {
+    if !free && step.key <= 0.0 && !state.unconstrained {
         return false;
     }
-    if !packets.try_set(id, choice, limits.cap) {
+    if !packets.try_set(id, choice, state.cap) {
         return false;
     }
     cursors[id].commit(choice.passes);
@@ -305,7 +327,7 @@ fn try_commit_fallback(
     step: Candidate,
     ranked: &[(PassPoint, f64)],
     next_measured: f64,
-    limits: Limits,
+    state: &SelectionState,
 ) -> bool {
     let selected = cursors[id].selected();
     for &(point, score) in ranked {
@@ -328,7 +350,7 @@ fn try_commit_fallback(
             passes: point.passes,
             bytes: point.bytes,
         };
-        if packets.try_set(id, choice, limits.cap) {
+        if packets.try_set(id, choice, state.cap) {
             cursors[id].commit(point.passes);
             return true;
         }
@@ -368,20 +390,20 @@ fn open_planned_batch(
     planned: &mut BinaryHeap<HeapEntry>,
     measured: &mut BinaryHeap<HeapEntry>,
     group: &mut Vec<HeapEntry>,
-    limits: Limits,
+    state: &mut SelectionState,
 ) -> bool {
     let Some(top) = planned.pop() else {
         return false;
     };
-    let remaining = limits.cap.saturating_sub(packets.payload_upper_bound());
+    let remaining = state.cap.saturating_sub(packets.payload_upper_bound());
     gather_group(
         group,
         planned,
-        measured,
         top,
         remaining,
         planned_group_limit(cursors.len()),
     );
+    defer_topup(cursors, weights, packets, planned, measured, group, state);
 
     // Advance the whole optimistic group in parallel on the current pool.
     // The recursive split carves disjoint mutable borrows without any
@@ -400,7 +422,6 @@ fn open_planned_batch(
 fn gather_group(
     group: &mut Vec<HeapEntry>,
     planned: &mut BinaryHeap<HeapEntry>,
-    measured: &BinaryHeap<HeapEntry>,
     top: HeapEntry,
     remaining: usize,
     group_limit: usize,
@@ -426,34 +447,65 @@ fn gather_group(
         predicted += next.rate;
         group.push(planned.pop().expect("peeked"));
     }
-
-    // An isolated projected winner otherwise becomes dozens of size-one
-    // groups.  When capacity is comfortable, widen to candidates that still
-    // beat 75% of the best measured competitor.
-    let predicted: f64 = group.iter().map(|entry| entry.rate).sum();
-    if group.len() < MIN_PLANNED_BATCH && remaining as f64 > 3.0 * predicted + 2048.0 {
-        fill_secondary(group, planned, measured, top.key, group_limit);
-    }
 }
 
-/// Widen a small planned group without dipping below the measured frontier.
-fn fill_secondary(
-    group: &mut Vec<HeapEntry>,
+/// Reserve a small planned batch and keep it fed by spending measured winners
+/// until it is wide enough for parallel dispatch.
+///
+/// Both heaps hold at most one entry per block, and every pop refreshes the
+/// touched block exactly once, so a cursor never appears twice or in both.
+fn defer_topup(
+    cursors: &mut [BlockCursor<'_>],
+    weights: &[f64],
+    packets: &mut FrontierPackets,
     planned: &mut BinaryHeap<HeapEntry>,
-    measured: &BinaryHeap<HeapEntry>,
-    top_key: f64,
-    group_limit: usize,
+    measured: &mut BinaryHeap<HeapEntry>,
+    group: &mut Vec<HeapEntry>,
+    state: &mut SelectionState,
 ) {
-    let competitor = measured.peek().map_or(top_key, |entry| entry.key);
-    let secondary = 0.75 * top_key.min(competitor);
-    while group.len() < group_limit.min(SECONDARY_GROUP) {
-        let Some(next) = planned.peek().copied() else {
-            break;
-        };
-        if key_cmp(next.key, secondary) == Ordering::Less {
+    let initial = measured.peek().map(|entry| entry.key);
+    let floor = initial.map_or(f64::NEG_INFINITY, |key| key * DEFER_FLOOR);
+    let mut spent = 0usize;
+    while group.len() < DEFER_GROUP {
+        // Approximate expected cost of the reserved group against real slack.
+        let predicted: f64 = group.iter().map(|entry| entry.rate).sum();
+        let slack = state.cap.saturating_sub(packets.payload_upper_bound()) as f64;
+        if slack <= DEFER_RESERVE + DEFER_SAFETY * predicted {
             break;
         }
-        group.push(planned.pop().expect("peeked"));
+        let planned_top = planned.peek().map(|entry| entry.key);
+        let measured_top = measured.peek().map(|entry| entry.key);
+        // Mirror the outer loop: measured wins ties.
+        let take_planned = match (planned_top, measured_top) {
+            (Some(planned), Some(measured)) => planned > measured,
+            (Some(_), None) => true,
+            _ => false,
+        };
+        if take_planned {
+            group.push(planned.pop().expect("peeked"));
+            continue;
+        }
+        // Quality guard: stop once the measured frontier craters, and cap the
+        // extra measured spend per batch.
+        let Some(measured_key) = measured_top else {
+            break;
+        };
+        if measured_key < floor || spent >= DEFER_MEASURED {
+            break;
+        }
+        let before = group.len();
+        match select_measured(cursors, weights, packets, measured, planned, state) {
+            MeasuredStep::Committed => {
+                spent += 1;
+                // No planned competition surfaced: more measured work cannot
+                // widen the group, so do not drain it.
+                if group.len() == before && planned.peek().is_none() {
+                    break;
+                }
+            }
+            MeasuredStep::Failed => {}
+            MeasuredStep::Stop => break,
+        }
     }
 }
 
