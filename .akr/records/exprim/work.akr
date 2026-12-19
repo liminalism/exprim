@@ -58,6 +58,203 @@ record exprim.jbig2.ffi-facade/1 : work {
     author "dk"
 }
 
+record exprim.jp2.encoder-input-and-lifts/1 : work {
+    title "Reduce encoder input and wavelet work within the existing memory plan"
+    state completed
+    scope [ path "codecs/jp2lam/**" ]
+    intent """
+        Measure packed RGB transforms, validated strided reads and bounded forward lifts against a886975 using the same presets.
+        """
+    trace [
+        "The automatic lossless tile plan budgets two planes. Direct packed input can produce one output at a time without three retained i32 inputs."
+    ]
+    acceptance {
+        check input {
+            statement """
+                Packed input matches the generic transform for offset and padded crops, full and reduced precision samples retain range checks, and both modes reproduce the repaired Kodak hashes.
+                """
+            method observation
+            verified_by [ @exprim.evidence.jp2lam-input-and-lifts/1 ]
+        }
+        check measure {
+            statement """
+                Record before and after timing, per-mode profiles, byte equivalence across worker counts and peak memory for large and irregular inputs.
+                """
+            method observation
+            verified_by [ @exprim.evidence.jp2lam-input-and-lifts/1 ]
+        }
+    }
+    author "Joe King"
+}
+
+record exprim.jp2.encoder-parity-iterations/1 : work {
+    title "Iterate toward OpenJPEG encoder throughput with per-image fidelity checks"
+    state completed
+    scope [ path "codecs/jp2lam/**" ]
+    intent """
+        Close the measured Kodak lossless and explicit-rate performance gaps without hiding fidelity, size or memory regressions. Re-profile after each independent change. Proposed milestones are 1.5x then 1.1x OpenJPEG wall time at both thread budgets.
+        """
+    trace [
+        "Freeze 24 Kodak source hashes, streams, one- and four-worker medians and quality before changing output.",
+        "Test 1/4 and 1/2 base steps for explicit rates on a holdout. Separate quantizer precision from policy. Keep fallbacks for underfill and quality outliers.",
+        "Remove duplicate pass planning. Prototype packed StripeFlags and per-worker scratch with differential traces before changing MQ internals.",
+        "Fuse repeated RGB loads for RCT. Measure horizontal and vertical DWT separately. Test bounded cross-band scheduling with deterministic output order.",
+        "Reuse validated PCRD hulls across exact-rate probes. Preserve slope ties, packet lengths and residual fill. Reconsider priority after each profile.",
+        "Treat the original quantizer sweep as workload evidence only. Recalibrate quality against 62a49a8 or later because raw MQ counts lost symbols at every tested first-pass boundary.",
+        "The post-planner lossless profile still spent time on pass distortion. Only single-layer lossless can omit it safely because earlier quality layers allocate measured prefixes.",
+        "Next measure fused RGB preparation and bounded forward transforms with exact hashes. Follow with PCRD reuse, then revisit quantizer scale separately from perceptual weighting.",
+        "Target rate currently implies quality 99. Reuse the existing unquantized tile cache for bounded retries and recheck text, scans and holdout photographs before changing defaults."
+    ]
+    acceptance {
+        check baseline {
+            statement """
+                Record matched release timing, hashes, peak RSS and quality at one and four workers with nine decision repeats.
+                """
+            method observation
+            verified_by [ @exprim.evidence.jp2lam-iteration-one-kodak/1 ]
+        }
+        check planning {
+            statement """
+                Measure removal of redundant planning and lossless metadata work with exact byte comparisons against Rust reference streams.
+                """
+            method observation
+            verified_by [ @exprim.evidence.jp2lam-planner-and-distortion/1 ]
+        }
+        check quantization {
+            statement """
+                Report frontier for 0.25 to 4 bpp on Kodak and holdout photos, text and scans. Preserve byte caps and evaluate suggested median SSIMULACRA2 loss ceiling 0.1, per-image ceiling 1 point and 0.2 dB PSNR.
+                """
+            method observation
+            verified_by [ @exprim.evidence.jp2lam-quantizer-sweep/1 ]
+        }
+        check rate-and-retest {
+            statement """
+                Confirm rate allocator equivalence for byte caps, layers and spill behavior. Repeat corpus timing, quality and memory measurements and record residual gap.
+                """
+            method observation
+            verified_by [ @exprim.evidence.jp2lam-rate-and-stripes/1 ]
+        }
+        check tier-one {
+            statement """
+                Differentially check default and styled paths, partial stripes and MQ termination. Report equal-work Tier-1 ratios and update profiles.
+                """
+            method observation
+            verified_by [ @exprim.evidence.jp2lam-rate-and-stripes/1 ]
+        }
+        check transforms {
+            statement """
+                Measure RGB preparation, 5/3 and 9/7 scaling, RSS and thread equivalence on large and irregular tiles.
+                """
+            method observation
+            verified_by [ @exprim.evidence.jp2lam-input-and-lifts/1 ]
+        }
+    }
+    supported_by [ @exprim.jp2.kodak-encoder-hotspots ]
+    author "Joe King"
+}
+
+record exprim.jp2.kodak-encoder-profile/1 : work {
+    title "Attribute the Kodak encoder gap and plan iterative optimization"
+    state completed
+    scope [
+        path "codecs/jp2lam/src/encode/**",
+        path "codecs/jp2lam/src/plan/**",
+        path "codecs/jp2lam/src/tier1/**"
+    ]
+    intent """
+        Identify the time and workload differences underlying JPEG 2000 encoding throughput so the next session can prioritize changes with measurable fidelity and speed gates.
+        """
+    trace [
+        "Use one-worker CPU samples and separate one- and four-worker wall spans to distinguish function cost from parallel scaling.",
+        "Count pre-truncation work and vary only quantization step scaling to isolate avoidable Tier-1 work at a fixed byte target."
+    ]
+    acceptance {
+        check handoff {
+            statement """
+                Record workload counts, quality checks, and a staged optimization plan with acceptance gates.
+                """
+            method observation
+            verified_by [ @exprim.evidence.kodak-encoder-steps/1 ]
+        }
+        check profiles {
+            statement """
+                Collect Kodak function samples and stage wall times for lossless and target-rate encodes in both libraries.
+                """
+            method observation
+            verified_by [ @exprim.evidence.kodak-encoder-spans/1 ]
+        }
+    }
+    author "Joe King"
+}
+
+record exprim.jp2.mq-pass-prefix/1 : work {
+    title "Repair single-segment MQ pass lengths and measure the Tier-1 planning change"
+    state completed
+    scope [ path "codecs/jp2lam/**" ]
+    intent """
+        Compare every retained MQ prefix to separately terminated passes, remeasure Kodak quality and remove the redundant production pass planner.
+        """
+    trace [
+        "exprim.jp2.encoder-parity-iterations",
+        "The first retained mixed cleanup changed coefficients and a sparse cleanup received zero bytes. Independently terminating passes made both failures reproducible without external encoder assumptions.",
+        "ImageMagick ignored the previous layer-limit option on stock too. Supplying both supported spellings restored progressive decode checks without weakening the assertions.",
+        "Removing the redundant significance scan preserved bytes, leaving an opportunity to specialize only the lossless path that consumes all passes."
+    ]
+    acceptance {
+        check baseline {
+            statement """
+                OpenJPEG decodes all 24 repaired Kodak files in both modes, lossless hashes match stock and lossy quality and size are recorded.
+                """
+            method observation
+            verified_by [ @exprim.evidence.jp2lam-repaired-kodak/1 ]
+        }
+        check planner {
+            statement """
+                Production omits the duplicate planner, with matching repaired bytes and paired release measurements.
+                """
+            method observation
+            verified_by [ @exprim.evidence.jp2lam-planner-and-distortion/1 ]
+        }
+        check prefix {
+            statement """
+                A prefix regression fails before the repair and passes for sparse and mixed blocks after it.
+                """
+            method observation
+            verified_by [ @exprim.evidence.jp2lam-mq-prefix/1 ]
+        }
+    }
+    author "Joe King"
+}
+
+record exprim.jp2.openjpeg-throughput-baseline-20261219/1 : work {
+    title "Measure jp2lam 0.4.2 encode and decode throughput against OpenJPEG"
+    state completed
+    scope [ path "codecs/jp2lam/**" ]
+    intent """
+        Establish where jp2lam gains or loses throughput relative to native OpenJPEG on photo and document input at equal codec settings and comparable lossy output sizes.
+        """
+    trace [
+        "Use matched JP2 coding settings and a shared packed-raster boundary to measure codec work independently of CLI and PNG conversion. Decode streams from both producers, and retain encoded bitrate and source PSNR because exact-rate and nominal-rate outputs can differ."
+    ]
+    acceptance {
+        check decoding {
+            statement """
+                Capture identical-stream decode timings for both decoders at one and four threads, and verify lossless reconstruction against source pixels.
+                """
+            method observation
+            verified_by [ @exprim.evidence.jp2-openjpeg-decode-20261219/1 ]
+        }
+        check encoding {
+            statement """
+                Capture reproducible in-memory lossless and target-rate encode timings and resulting stream sizes for both codecs at one and four threads.
+                """
+            method observation
+            verified_by [ @exprim.evidence.jp2-openjpeg-encode-20261219/1 ]
+        }
+    }
+    author "Joe King"
+}
+
 record exprim.jp2.plane-pool/1 : work {
     title "Session-scoped byte-capped pool for JPEG 2000 subband and DWT planes"
     state superseded
@@ -924,7 +1121,9 @@ record exprim.release.pre-050-verification/1 : work {
         "All six codec optimization lanes and host-seam updates landed with targeted unit/integration passes; full corpus benchmarks and multi-oracle sweeps remain gated here before final commit.",
         "Visual inspection of round-trip binarize -> encode -> decode halftone PNGs caught raw 1-bit dither speckle triggering EdgeVQ slots in smooth gradients; fixed with global 3x3 PSF gating, 4x4 structural clustering, and tone-vs-edge PSF competition.",
         "Pre-commit hygiene items uncovered during dry checks: clean 16 dead_code warnings in jp2lam, resolve 40 control-flow hits in root from the prepress unification commit, and update stale ../color-print-project paths in unpublished agent and pdfium-diff manifests.",
-        "Required benchmark runs before commit: jp2lam decode_benchmark (t=1, t=4, and strip ROI) to refresh @exprim.jp2.buffer-pool-20261127, jbig2 quality_benchmark.py + symbol_speed + measure_encode_memory.py, and exprim render-probe + pdfium-diff + pdfium-text-diff sweeps."
+        "Required benchmark runs before commit: jp2lam decode_benchmark (t=1, t=4, and strip ROI) to refresh @exprim.jp2.buffer-pool-20261127, jbig2 quality_benchmark.py + symbol_speed + measure_encode_memory.py, and exprim render-probe + pdfium-diff + pdfium-text-diff sweeps.",
+        "The existing photo-corpus harness uses ImageMagick for reconstruction and does not time both libraries on identical compressed inputs, so a paired codec comparison is needed.",
+        "The allocator declined a separate High-RAM CPU VM. An existing High-RAM CPU VM has eight visible vCPUs and roughly 51 GiB of RAM."
     ]
     acceptance {
         check exprim-unified-and-chaos {

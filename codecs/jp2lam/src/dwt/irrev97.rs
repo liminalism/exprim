@@ -63,12 +63,19 @@ pub(crate) fn forward_97_2d_in_place_at(
     levels: u8,
     x0: usize,
     y0: usize,
+    max_working_memory: Option<usize>,
 ) -> Result<()> {
     validate_area(data.len(), width, height)?;
     if width == 0 || height == 0 || levels == 0 {
         return Ok(());
     }
     let steps = phase_steps(x0, y0, width, height, levels);
+    // With an explicit memory budget keep the original two-line workspace.
+    // The line kernels also handle singleton and empty subbands.
+    if max_working_memory.is_none() && steps.iter().all(|&(w, h, ..)| w >= 2 && h >= 2) {
+        super::forward::transform(data, width, &steps, super::forward::lift_97);
+        return Ok(());
+    }
     crate::encode::counters::record_dwt_scratch(width.max(height) * 2 * std::mem::size_of::<f32>());
     let mut line = vec![0.0f32; width.max(height)];
     let mut scratch = vec![0.0f32; width.max(height)];
@@ -1238,7 +1245,7 @@ mod tests {
             })
             .collect::<Vec<_>>();
         let mut data = original.clone();
-        forward_97_2d_in_place_at(&mut data, width, height, levels, x0, y0)
+        forward_97_2d_in_place_at(&mut data, width, height, levels, x0, y0, None)
             .expect("phase-aware forward 9/7");
         inverse_97_2d_in_place_at(&mut data, width, height, levels, x0, y0)
             .expect("phase-aware inverse 9/7");

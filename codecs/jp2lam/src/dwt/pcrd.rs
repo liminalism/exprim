@@ -1,7 +1,5 @@
 // src/pcrd.rs
 
-use core::cmp::Ordering;
-
 /// Alpha PCRD (post-compression rate-distortion) support for a JPEG 2000 encoder.
 ///
 /// This module assumes Tier-1 has already produced an embedded stream for each
@@ -221,57 +219,108 @@ pub fn select_for_target_bytes(
     curves: &[CodeBlockPcrdCurve],
     target_bytes: u32,
 ) -> Result<LayerSelection, PcrdError> {
-    if curves.is_empty() {
-        return Ok(LayerSelection {
-            target_bytes,
-            actual_bytes: 0,
-            lambda: 0.0,
-            selections: Vec::new(),
-        });
+    PreparedCurves::new(curves)?.select(target_bytes)
+}
+
+/// Borrow the immutable hulls across the packet-size search. Only the
+/// threshold and residual budget change between probes.
+pub(crate) struct PreparedCurves<'a> {
+    curves: &'a [CodeBlockPcrdCurve],
+    upper: f64,
+    sorted: bool,
+}
+
+impl<'a> PreparedCurves<'a> {
+    pub(crate) fn new(curves: &'a [CodeBlockPcrdCurve]) -> Result<Self, PcrdError> {
+        let mut max = 0.0f64;
+        let mut sorted = true;
+        for curve in curves {
+            validate_curve(curve)?;
+            let mut prev = f64::INFINITY;
+            for point in &curve.points[1..] {
+                sorted &= prev >= point.slope;
+                prev = point.slope;
+                if prev.is_finite() {
+                    max = max.max(prev);
+                }
+            }
+        }
+        Ok(Self {
+            curves,
+            upper: if max > 0.0 { max } else { 1.0 },
+            sorted,
+        })
     }
 
-    validate_curves(curves)?;
-
-    let max_lambda = max_slope(curves)?;
-    let mut lo = 0.0f64;
-    let mut hi = if max_lambda.is_finite() && max_lambda > 0.0 {
-        max_lambda
-    } else {
-        1.0
-    };
-
-    // Best known selection that does not exceed target.
-    let mut best = evaluate_lambda(curves, hi)?;
-    if best.actual_bytes > target_bytes {
-        // If even very high lambda still overshoots, force all omitted.
-        best = evaluate_lambda(curves, f64::INFINITY)?;
-    }
-
-    // Search for a maximal quality solution within budget.
-    for _ in 0..48 {
-        let mid = 0.5 * (lo + hi);
-        let trial = evaluate_lambda(curves, mid)?;
-
-        match trial.actual_bytes.cmp(&target_bytes) {
-            Ordering::Greater => {
-                // Too many bytes => require steeper slopes.
-                lo = mid;
-            }
-            Ordering::Less | Ordering::Equal => {
-                best = trial;
-                hi = mid;
-            }
+    #[inline]
+    fn point_index(&self, curve: &CodeBlockPcrdCurve, lambda: f64) -> usize {
+        let points = &curve.points[1..];
+        // Raw curves may have increasing slopes. Preserve the original
+        // first-failure rule for those callers.
+        if self.sorted {
+            points.partition_point(|p| p.slope >= lambda)
+        } else {
+            points.iter().take_while(|p| p.slope >= lambda).count()
         }
     }
 
-    let mut selection = LayerSelection {
-        target_bytes,
-        actual_bytes: best.actual_bytes,
-        lambda: best.lambda,
-        selections: best.selections,
-    };
-    fill_remaining_budget(curves, &mut selection)?;
-    Ok(selection)
+    fn bytes_at(&self, lambda: f64) -> Result<u32, PcrdError> {
+        self.curves.iter().try_fold(0u32, |total, curve| {
+            total
+                .checked_add(curve.points[self.point_index(curve, lambda)].bytes)
+                .ok_or(PcrdError::TotalBytesOverflow)
+        })
+    }
+
+    pub(crate) fn select(&self, target_bytes: u32) -> Result<LayerSelection, PcrdError> {
+        let mut lo = 0.0;
+        let mut hi = if self.curves.is_empty() {
+            0.0
+        } else {
+            self.upper
+        };
+        // The maximum finite slope is inclusive. If even that point is
+        // too expensive, retain only infinite slopes until a probe fits.
+        let mut lambda = if self.bytes_at(hi)? <= target_bytes {
+            hi
+        } else {
+            f64::INFINITY
+        };
+        for _ in 0..48 {
+            let mid = 0.5 * (lo + hi);
+            if self.bytes_at(mid)? > target_bytes {
+                lo = mid;
+            } else {
+                lambda = mid;
+                hi = mid;
+            }
+        }
+        let mut indices = Vec::with_capacity(self.curves.len());
+        let mut actual_bytes = 0u32;
+        for curve in self.curves {
+            let index = self.point_index(curve, lambda);
+            indices.push(index);
+            actual_bytes = actual_bytes
+                .checked_add(curve.points[index].bytes)
+                .ok_or(PcrdError::TotalBytesOverflow)?;
+        }
+        fill_remaining_budget(self.curves, &mut indices, target_bytes, &mut actual_bytes)?;
+        let selections = self
+            .curves
+            .iter()
+            .zip(indices)
+            .map(|(curve, index)| BlockSelection {
+                block_id: curve.block_id,
+                passes: curve.points[index].passes,
+            })
+            .collect();
+        Ok(LayerSelection {
+            target_bytes,
+            actual_bytes,
+            lambda,
+            selections,
+        })
+    }
 }
 
 /// Greedily add the best next valid hull point that fits the residual budget.
@@ -279,25 +328,16 @@ pub fn select_for_target_bytes(
 /// avoids systematic undershoot when code-block pass boundaries are coarse.
 fn fill_remaining_budget(
     curves: &[CodeBlockPcrdCurve],
-    selection: &mut LayerSelection,
+    indices: &mut [usize],
+    target: u32,
+    actual: &mut u32,
 ) -> Result<(), PcrdError> {
     loop {
-        let remaining = selection
-            .target_bytes
-            .saturating_sub(selection.actual_bytes);
+        let remaining = target.saturating_sub(*actual);
         let mut best: Option<(usize, PcrdPoint, f64)> = None;
-
-        for (selection_index, (curve, chosen)) in
-            curves.iter().zip(selection.selections.iter()).enumerate()
+        for (selection_index, (curve, &point_index)) in
+            curves.iter().zip(indices.iter()).enumerate()
         {
-            let point_index = curve
-                .points
-                .iter()
-                .position(|point| point.passes == chosen.passes)
-                .ok_or(PcrdError::InvalidSelectedPassCount {
-                    block_id: curve.block_id,
-                    passes: chosen.passes,
-                })?;
             let Some(next) = curve.points.get(point_index + 1).copied() else {
                 continue;
             };
@@ -324,20 +364,12 @@ fn fill_remaining_budget(
             break;
         };
         let curve = &curves[selection_index];
-        let chosen = &mut selection.selections[selection_index];
-        let previous = curve
-            .points
-            .iter()
-            .find(|point| point.passes == chosen.passes)
-            .ok_or(PcrdError::InvalidSelectedPassCount {
-                block_id: curve.block_id,
-                passes: chosen.passes,
-            })?;
-        selection.actual_bytes = selection
-            .actual_bytes
+        let index = &mut indices[selection_index];
+        let previous = curve.points[*index];
+        *actual = actual
             .checked_add(next.bytes - previous.bytes)
             .ok_or(PcrdError::TotalBytesOverflow)?;
-        chosen.passes = next.passes;
+        *index += 1;
     }
     Ok(())
 }
@@ -351,8 +383,6 @@ pub fn evaluate_lambda(
     curves: &[CodeBlockPcrdCurve],
     lambda: f64,
 ) -> Result<LayerSelection, PcrdError> {
-    validate_curves(curves)?;
-
     let mut actual_bytes = 0u32;
     let mut selections = Vec::with_capacity(curves.len());
 
@@ -450,13 +480,6 @@ pub fn cumulative_to_incremental_passes(
     Ok(out)
 }
 
-fn validate_curves(curves: &[CodeBlockPcrdCurve]) -> Result<(), PcrdError> {
-    for curve in curves {
-        validate_curve(curve)?;
-    }
-    Ok(())
-}
-
 fn validate_curve(curve: &CodeBlockPcrdCurve) -> Result<(), PcrdError> {
     if curve.points.is_empty() {
         return Err(PcrdError::EmptyCurve {
@@ -527,19 +550,6 @@ fn rd_slope(a: PcrdPoint, b: PcrdPoint) -> Result<f64, PcrdError> {
     }
 
     Ok(dd / db)
-}
-
-fn max_slope(curves: &[CodeBlockPcrdCurve]) -> Result<f64, PcrdError> {
-    let mut max_value = 0.0f64;
-    for curve in curves {
-        validate_curve(curve)?;
-        for point in curve.points.iter().skip(1) {
-            if point.slope.is_finite() {
-                max_value = max_value.max(point.slope);
-            }
-        }
-    }
-    Ok(max_value)
 }
 
 // ---------------------------------------------------------------------------
@@ -875,10 +885,6 @@ pub enum PcrdError {
     },
     NegativeByteDelta,
     TotalBytesOverflow,
-    InvalidSelectedPassCount {
-        block_id: usize,
-        passes: u16,
-    },
     /// Only ever returned by the `#[cfg(test)]`-gated
     /// `cumulative_to_incremental_passes` (production always emits a single
     /// layer, so multi-layer cumulative-to-incremental conversion is
@@ -970,10 +976,6 @@ impl core::fmt::Display for PcrdError {
             ),
             Self::NegativeByteDelta => write!(f, "PCRD point had negative byte delta"),
             Self::TotalBytesOverflow => write!(f, "PCRD total byte count overflowed u32"),
-            Self::InvalidSelectedPassCount { block_id, passes } => write!(
-                f,
-                "PCRD selection for block {block_id} references absent pass count {passes}"
-            ),
             #[cfg(test)]
             Self::InconsistentSelectionBlockCounts {
                 layer_index,
@@ -1019,6 +1021,70 @@ mod tests {
             ],
         )
         .expect("build sample curve")
+    }
+
+    #[test]
+    fn prepared_budgets_keep_equal_slope_ties_and_free_passes() {
+        let curve = |id| {
+            build_hull_curve(
+                id,
+                &[
+                    RawPassRecord::new(0, 0, 0, 1.0),
+                    RawPassRecord::new(1, 3, 3, 6.0),
+                    RawPassRecord::new(2, 2, 5, 1.0),
+                ],
+            )
+            .expect("hull")
+        };
+        let curves = [curve(9), curve(2)];
+        let prepared = PreparedCurves::new(&curves).expect("prepare");
+        for (budget, bytes, passes) in [
+            (10, 10, [3, 3]),
+            (0, 0, [1, 1]),
+            (3, 3, [1, 2]),
+            (8, 8, [2, 3]),
+            (5, 5, [1, 3]),
+            (6, 6, [2, 2]),
+        ] {
+            let selected = prepared.select(budget).expect("select");
+            assert_eq!(selected.actual_bytes, bytes);
+            assert_eq!(
+                [selected.selections[0].passes, selected.selections[1].passes],
+                passes
+            );
+        }
+    }
+
+    #[test]
+    fn prepared_probes_match_linear_walk_on_raw_and_pruned_points() {
+        let raw = build_raw_curve(
+            0,
+            &[
+                RawPassRecord::new(0, 1, 1, 1.0),
+                RawPassRecord::new(1, 2, 3, 12.0),
+                RawPassRecord::new(2, 4, 7, 1.0),
+            ],
+        )
+        .expect("raw");
+        for curves in [vec![raw], vec![sample_curve(4), sample_curve(8)], vec![]] {
+            let prepared = PreparedCurves::new(&curves).expect("prepare");
+            for lambda in [0.0, 0.5, 1.0, 2.0, 6.0, f64::INFINITY] {
+                let reference = evaluate_lambda(&curves, lambda).expect("linear");
+                assert_eq!(prepared.bytes_at(lambda), Ok(reference.actual_bytes));
+            }
+        }
+    }
+
+    #[test]
+    fn prepared_probe_reports_byte_overflow() {
+        let curve =
+            build_hull_curve(0, &[RawPassRecord::new(0, u32::MAX, u32::MAX, 1.0)]).expect("hull");
+        let curves = [curve.clone(), curve];
+        let prepared = PreparedCurves::new(&curves).expect("prepare");
+        assert_eq!(
+            prepared.select(u32::MAX),
+            Err(PcrdError::TotalBytesOverflow)
+        );
     }
 
     #[test]

@@ -171,6 +171,16 @@ pub(crate) fn level_shift_i32(input: &[i32], shift: i32, out: &mut [i32]) {
     }
 }
 
+#[inline]
+pub(crate) fn forward_ict_sample(rf: f32, gf: f32, bf: f32, component_index: usize) -> f32 {
+    match component_index {
+        0 => 0.299f32 * rf + 0.587f32 * gf + 0.114f32 * bf,
+        1 => -0.168_75f32 * rf + -0.331_26f32 * gf + 0.5f32 * bf,
+        2 => 0.5f32 * rf - 0.418_69f32 * gf - 0.081_31f32 * bf,
+        _ => unreachable!("ICT only has components 0..2"),
+    }
+}
+
 pub(crate) fn forward_ict_component(
     r: &[i32],
     g: &[i32],
@@ -186,12 +196,17 @@ pub(crate) fn forward_ict_component(
         let rf = (r[i] - shift) as f32;
         let gf = (g[i] - shift) as f32;
         let bf = (b[i] - shift) as f32;
-        out[i] = match component_index {
-            0 => 0.299f32 * rf + 0.587f32 * gf + 0.114f32 * bf,
-            1 => -0.168_75f32 * rf + -0.331_26f32 * gf + 0.5f32 * bf,
-            2 => 0.5f32 * rf - 0.418_69f32 * gf - 0.081_31f32 * bf,
-            _ => unreachable!("ICT only has components 0..2"),
-        };
+        out[i] = forward_ict_sample(rf, gf, bf, component_index);
+    }
+}
+
+#[inline]
+pub(crate) fn forward_rct_sample(rv: i32, gv: i32, bv: i32, component_index: usize) -> i32 {
+    match component_index {
+        0 => (rv + 2 * gv + bv) >> 2,
+        1 => bv - gv,
+        2 => rv - gv,
+        _ => unreachable!("RCT only has components 0..2"),
     }
 }
 
@@ -210,12 +225,7 @@ pub(crate) fn forward_rct_component(
         let rv = r[i] - shift;
         let gv = g[i] - shift;
         let bv = b[i] - shift;
-        out[i] = match component_index {
-            0 => (rv + 2 * gv + bv) >> 2,
-            1 => bv - gv,
-            2 => rv - gv,
-            _ => unreachable!("RCT only has components 0..2"),
-        };
+        out[i] = forward_rct_sample(rv, gv, bv, component_index);
     }
 }
 

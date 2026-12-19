@@ -1,4 +1,4 @@
-//! Packed stripe-column Tier-1 coding state for the decoder.
+//! Packed stripe-column Tier-1 coding state for encoding and decoding.
 //!
 //! One `u32` per column of a four-row stripe holds everything the three
 //! coding passes ask about that column (the OpenJPEG `opj_flag_t` layout):
@@ -80,4 +80,81 @@ impl StripeFlags {
     pub(crate) fn has_visited(&self) -> bool {
         self.words.iter().any(|&word| word & T1_PI_ALL != 0)
     }
+}
+
+use super::consts::{
+    T1_LUT_SGN_E, T1_LUT_SGN_N, T1_LUT_SGN_S, T1_LUT_SGN_W, T1_SIGMA_E, T1_SIGMA_N, T1_SIGMA_NE,
+    T1_SIGMA_NW, T1_SIGMA_S, T1_SIGMA_W,
+};
+
+pub(crate) const COLUMN_SAMPLES: u32 = 0o1111;
+
+/// The samples of a column the significance propagation pass codes: not yet
+/// significant, not already coded in this pass, and with at least one
+/// significant neighbour (D.3.1).
+#[inline(always)]
+pub(crate) fn significance_candidates(word: u32) -> u32 {
+    // Bit `3 j` of `any_in_row` says row `j` of the 3 × 6 neighbourhood has
+    // a significant sample, and of `beside` that its west or east one is.
+    // Sample `ci` sits in row `ci + 1`: its neighbours are all of rows `ci`
+    // and `ci + 2` and the two beside it.
+    let any_in_row = word | (word >> 1) | (word >> 2);
+    let beside = word | (word >> 2);
+    let has_neighbour = any_in_row | (any_in_row >> 6) | (beside >> 3);
+    has_neighbour & !(word >> 4) & !(word >> 21) & COLUMN_SAMPLES
+}
+
+/// Sign-coding LUT index (Table D.3 contribution bits) for the sample at
+/// `shift` from its column word and the west and east column words.
+#[inline(always)]
+pub(crate) fn sign_lut_index_const<const ROW: usize>(word: u32, west: u32, east: u32) -> usize {
+    let shift = (ROW as u32) * 3;
+    let mut lu = (word >> shift) & (T1_SIGMA_N | T1_SIGMA_W | T1_SIGMA_E | T1_SIGMA_S);
+    lu |= (west >> (T1_CHI_1_I + shift)) & T1_LUT_SGN_W;
+    lu |= (east >> (T1_CHI_1_I - 2 + shift)) & T1_LUT_SGN_E;
+    // The sign above sample 0 is the stripe above's; above the others it is
+    // the previous sample's.
+    let north = if ROW == 0 {
+        T1_CHI_0_I - 4
+    } else {
+        T1_CHI_1_I - 7 + shift
+    };
+    lu |= (word >> north) & T1_LUT_SGN_N;
+    lu |= (word >> (T1_CHI_2_I - 6 + shift)) & T1_LUT_SGN_S;
+    (lu & 0xff) as usize
+}
+
+/// Record that the sample at `ROW` of column `x` became significant with
+/// sign `sign` (1 = negative). In vertically causal mode the stripe above
+/// never learns about row 0 (Annex D.7).
+#[inline(always)]
+pub(crate) fn mark_significant_const<const VC: bool, const ROW: usize>(
+    north: &mut [u32],
+    mid: &mut [u32],
+    south: &mut [u32],
+    x: usize,
+    word: &mut u32,
+    sign: u32,
+) {
+    let shift = (ROW as u32) * 3;
+    mid[x] |= T1_SIGMA_E << shift;
+    *word |= ((sign << T1_CHI_1_I) | T1_SIGMA_THIS) << shift;
+    mid[x + 2] |= T1_SIGMA_W << shift;
+    if ROW == 0 && !VC {
+        north[x + 1] |= (sign << T1_CHI_5_I) | T1_SIGMA_16;
+        north[x] |= T1_SIGMA_17;
+        north[x + 2] |= T1_SIGMA_15;
+    }
+    if ROW == 3 {
+        south[x + 1] |= (sign << T1_CHI_0_I) | T1_SIGMA_N;
+        south[x] |= T1_SIGMA_NE;
+        south[x + 2] |= T1_SIGMA_NW;
+    }
+}
+
+/// The samples of a column the magnitude refinement pass codes: significant
+/// before this bit-plane's significance pass (D.3.3).
+#[inline(always)]
+pub(crate) fn refinement_samples(word: u32) -> u32 {
+    (word >> 4) & !(word >> 21) & COLUMN_SAMPLES
 }

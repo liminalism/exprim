@@ -102,6 +102,39 @@ fn lossless_fixed_tiles_roundtrip_exactly_for_odd_rgb_edges() {
 }
 
 #[test]
+fn annex_b7_lossless_grid_clips_first_and_last_blocks_of_odd_tiles() {
+    let image = gray_fixture(76, 60, |x, y| ((x * 17 + y * 29 + x * y) & 255) as u8);
+    for layers in [jp2lam::QualityLayers::One, jp2lam::QualityLayers::Count(3)] {
+        let encoded = encode(
+            &image,
+            &EncodeOptions {
+                quality: 100,
+                format: OutputFormat::Jp2,
+                tile_policy: TilePolicy::Fixed {
+                    width: 39,
+                    height: 31,
+                },
+                coding: jp2lam::CodingOptions {
+                    decomposition_levels: Some(2),
+                    code_block_size: Some((8, 8)),
+                    layers,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .expect("misaligned tile encode");
+        let decoded = decode_jp2(&encoded).expect("misaligned tile decode");
+        assert!(decoded.components[0].data == image.components[0].data);
+        if imagemagick_jp2_available() {
+            let external =
+                decode_with_imagemagick(&encoded, image.width, image.height, FixtureKind::Gray);
+            assert!(external == planar_source_bytes(&image));
+        }
+    }
+}
+
+#[test]
 fn lossless_auto_tiles_honor_low_memory_plan_and_roundtrip_exactly() {
     let image = gray_fixture(130, 70, |x, y| {
         ((x * 7 + y * 31 + (x ^ (3 * y))) & 0xff) as u8

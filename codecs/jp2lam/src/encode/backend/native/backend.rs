@@ -1,12 +1,12 @@
 use super::{rate, t1, t2};
 use crate::dwt::norms::{band_gain, reversible_exponent};
-use crate::dwt::pcrd::select_for_quality;
+use crate::dwt::pcrd::{CodeBlockPcrdCurve, LayerSelection, PreparedCurves, select_for_quality};
 use crate::encode::backend::CodestreamBackend;
 use crate::encode::block_store::{
     EncodedBlockStore, SharedEncodedBlockStore, StoredTier1Layout, store_tier1_layout,
     stored_layout_metadata_bytes,
 };
-use crate::encode::context::EncodeContext;
+use crate::encode::context::{EncodeContext, PackedRgb8};
 use crate::encode::profile_enter;
 use crate::error::{Jp2LamError, Result};
 use crate::j2k::{CodestreamParts, TilePart, TilePartHeader, build_main_header_segments};
@@ -215,6 +215,7 @@ impl NativeBackend {
             levels,
             x0 as usize,
             y0 as usize,
+            context.plan.resource_limits.max_working_memory,
         )?;
 
         Ok(UnquantizedComponentDwt {
@@ -345,6 +346,7 @@ impl NativeBackend {
             context.plan.decomposition_levels,
             x0 as usize,
             y0 as usize,
+            context.plan.resource_limits.max_working_memory,
         )?;
 
         Ok(NativeComponentCoefficients {
@@ -452,6 +454,11 @@ impl NativeBackend {
                     component_index as u16,
                     context.plan.code_block_size,
                     context.plan.code_block_style,
+                    // Single-layer lossless takes all passes. Earlier layers
+                    // still need measured distortion to select their prefixes.
+                    context.plan.quality < 100
+                        || context.plan.layers.len() != 1
+                        || !context.plan.is_lossless(),
                     |_, band| t1::band_max_bitplanes(effective_precision, guard_bits, band),
                 )
             }
@@ -462,6 +469,7 @@ impl NativeBackend {
                     component_index as u16,
                     context.plan.code_block_size,
                     context.plan.code_block_style,
+                    true,
                     |resolution, band| {
                         subband_quants
                             .iter()
@@ -477,10 +485,8 @@ impl NativeBackend {
         Ok(encoded)
     }
 
-    /// Prepare all irreversible-MCT tile components from one retained RGB input
-    /// triple. The live preparation set is R/G/B plus one ICT output plane,
-    /// exactly the four-plane budget used by the resource planner; it avoids
-    /// rebuilding the same R/G/B planes for every output component.
+    /// Prepare all irreversible-MCT tile components from one borrowed RGB
+    /// rectangle or at most three expanded inputs and one ICT output plane.
     fn prepare_tier1_encoded_mct_components_rect(
         &self,
         context: &EncodeContext<'_>,
@@ -935,9 +941,10 @@ impl NativeBackend {
         Ok(Some(cache))
     }
 
-    pub(crate) fn prepare_codestream_parts(
+    fn prepare_codestream_parts(
         &self,
         context: &EncodeContext<'_>,
+        dwt_cache: Option<&[UnquantizedTileDwt]>,
     ) -> Result<CodestreamParts> {
         let _p = crate::encode::profile_enter("prepare_codestream_parts");
         if !self.supports_lane(context) {
@@ -959,19 +966,14 @@ impl NativeBackend {
             || context.plan.layers.len() > 1
         {
             let mut store = EncodedBlockStore::from_resource_limits(&context.plan.resource_limits);
-            let mut stored_tiles = Vec::with_capacity(tile_rects.len());
-            for tile in &tile_rects {
-                stored_tiles.push((
-                    *tile,
-                    self.prepare_stored_tier1_for_tile_rect(context, *tile, &mut store)?,
-                ));
-                let metadata_bytes = stored_tiles
-                    .iter()
-                    .flat_map(|(_, layouts)| layouts)
-                    .map(stored_layout_metadata_bytes)
-                    .sum();
-                crate::encode::counters::record_rd_metadata(metadata_bytes);
-            }
+            let stored_tiles =
+                self.prepare_stored_tiles(context, &tile_rects, dwt_cache, &mut store)?;
+            let metadata_bytes = stored_tiles
+                .iter()
+                .flat_map(|(_, layouts)| layouts)
+                .map(stored_layout_metadata_bytes)
+                .sum();
+            crate::encode::counters::record_rd_metadata(metadata_bytes);
             let shared_store = store.into_shared();
             if let Some(OutputRateTarget::Bytes(target_bytes)) = context.plan.output_rate_target {
                 select_exact_rate_tile_parts(
@@ -1031,7 +1033,35 @@ impl NativeBackend {
                 emit_plan,
             ));
         }
-        let parts = self.prepare_codestream_parts(context)?;
+        use crate::plan::{FINE_TARGET_SCALE, RateMode};
+        let plan = &context.plan;
+        if let (RateMode::ExplicitTarget, Some(OutputRateTarget::Bytes(target))) =
+            (plan.rate_mode, plan.output_rate_target)
+            && plan.quant_scale > FINE_TARGET_SCALE
+        {
+            // Bound speculative retention even with an unlimited memory budget.
+            // Large images and constrained callers recompute only on underfill.
+            let cache = if u64::from(plan.width) * u64::from(plan.height) <= 512 * 1024 {
+                self.try_cache_unquantized_dwt(context, &tile_grid(plan).tile_rects())?
+            } else {
+                None
+            };
+            let parts = self.prepare_codestream_parts(context, cache.as_deref())?;
+            let emit = native_emit_plan(plan);
+            let bytes = complete_output_len(context, &emit, &parts)?;
+            if u128::from(bytes) * 100 >= u128::from(target) * 98 {
+                return Ok((parts, emit));
+            }
+            // A smooth image may exhaust all passes before filling the cap.
+            // Retry once at full precision, including fresh QCD/QCC headers.
+            drop(parts);
+            let mut fine = plan.clone();
+            fine.rescale_quantizers(FINE_TARGET_SCALE);
+            let retry = context.with_plan(fine);
+            let parts = self.prepare_codestream_parts(&retry, cache.as_deref())?;
+            return Ok((parts, native_emit_plan(&retry.plan)));
+        }
+        let parts = self.prepare_codestream_parts(context, None)?;
         Ok((parts, native_emit_plan(&context.plan)))
     }
 
@@ -1160,7 +1190,7 @@ impl NativeBackend {
         dwt_cache: Option<&[UnquantizedTileDwt]>,
     ) -> Result<(Vec<TilePart>, EncodingPlan)> {
         use crate::encode::ssim::{QualityBudget, StreamEvaluator};
-        use crate::plan::{apply_perceptual_quant_scale, perceptual_quant_scale_for_quality};
+        use crate::plan::perceptual_quant_scale_for_quality;
 
         let target = context.plan.perceptual.ok_or_else(|| {
             Jp2LamError::EncodeFailed("perceptual search requires a perceptual target".into())
@@ -1188,16 +1218,8 @@ impl NativeBackend {
             }
             let scale = perceptual_quant_scale_for_quality(quality);
             let mut plan = context.plan.clone();
-            plan.quant_scale = scale;
             plan.quality = quality;
-            plan.subband_quants = plan.base_subband_quants.clone();
-            apply_perceptual_quant_scale(&mut plan.subband_quants, scale);
-            for cq in &mut plan.component_quants {
-                if matches!(cq.style, QuantizationStyle::ScalarExpounded) {
-                    cq.subband_quants = cq.base_subband_quants.clone();
-                    apply_perceptual_quant_scale(&mut cq.subband_quants, scale);
-                }
-            }
+            plan.rescale_quantizers(scale);
             let rung_emit = native_emit_plan(&plan);
             let rung_headers = build_main_header_segments(&rung_emit)?;
             let rung_context = context.with_plan(plan.clone());
@@ -1427,25 +1449,29 @@ fn irreversible_input_component_rect(
     IctTileInputs::load(context, x0, y0, width, height)?.output_component(component_index)
 }
 
-/// Dense RGB source planes retained while all three irreversible-MCT outputs
-/// for a tile are derived. Keeping this state tile-scoped removes repeated
-/// deinterleave/load work without raising the four-plane peak already required
-/// for one ICT output.
-struct IctTileInputs {
-    r: Vec<i32>,
-    g: Vec<i32>,
-    b: Vec<i32>,
-    level_shift: i32,
+/// Packed RGB8 can feed the transform directly. For other input layouts,
+/// reuse the expanded input planes across all three outputs.
+enum IctTileInputs<'a> {
+    Packed(PackedRgb8<'a>),
+    Planar {
+        r: Vec<i32>,
+        g: Vec<i32>,
+        b: Vec<i32>,
+        level_shift: i32,
+    },
 }
 
-impl IctTileInputs {
+impl<'a> IctTileInputs<'a> {
     fn load(
-        context: &EncodeContext<'_>,
+        context: &EncodeContext<'a>,
         x0: u32,
         y0: u32,
         width: u32,
         height: u32,
     ) -> Result<Self> {
+        if let Some(rgb) = context.packed_rgb8_rect(x0, y0, width, height) {
+            return Ok(Self::Packed(rgb));
+        }
         // The transform covers components 0..3; a fourth (alpha) is coded
         // outside it.
         if context.plan.component_count < 3 {
@@ -1462,7 +1488,7 @@ impl IctTileInputs {
             ));
         }
         let precision = SamplePrecision::new(context.plan.components[0].precision)?;
-        Ok(Self {
+        Ok(Self::Planar {
             r,
             g,
             b,
@@ -1476,16 +1502,33 @@ impl IctTileInputs {
                 "irreversible MCT only supports component index 0..2, got {component_index}"
             )));
         }
-        let mut out = vec![0.0f32; self.r.len()];
-        (PRIMITIVES.color.forward_ict_component)(
-            &self.r,
-            &self.g,
-            &self.b,
-            component_index,
-            self.level_shift,
-            &mut out,
-        );
-        Ok(out)
+        match self {
+            Self::Packed(rgb) => Ok(rgb.transform(|r, g, b| {
+                crate::simd::scalar::forward_ict_sample(
+                    r as f32,
+                    g as f32,
+                    b as f32,
+                    component_index,
+                )
+            })),
+            Self::Planar {
+                r,
+                g,
+                b,
+                level_shift,
+            } => {
+                let mut out = vec![0.0f32; r.len()];
+                (PRIMITIVES.color.forward_ict_component)(
+                    r,
+                    g,
+                    b,
+                    component_index,
+                    *level_shift,
+                    &mut out,
+                );
+                Ok(out)
+            }
+        }
     }
 }
 
@@ -1510,6 +1553,11 @@ fn reversible_input_component_rect(
         return Err(Jp2LamError::EncodeFailed(
             "reversible MCT requires three colour components".to_string(),
         ));
+    }
+    if let Some(rgb) = context.packed_rgb8_rect(x0, y0, width, height) {
+        return Ok(rgb.transform(|r, g, b| {
+            crate::simd::scalar::forward_rct_sample(r, g, b, component_index)
+        }));
     }
     let r = context.load_component_rect_i32(0, x0, y0, width, height)?;
     let g = context.load_component_rect_i32(1, x0, y0, width, height)?;
@@ -1777,6 +1825,46 @@ pub(crate) fn select_stored_tile_passes(
     let pixel_count = u64::from(context.image.width) * u64::from(context.image.height);
     let build_perceptual =
         !document_trim && rate::perceptual_weighting_candidate(context.plan.quality);
+    let (curves, baseline_curves) = stored_curves(
+        stored_tiles,
+        context,
+        build_perceptual,
+        build_perceptual && target_body_bytes.is_none(),
+    )?;
+    let selection = if let Some(target_body_bytes) = target_body_bytes {
+        // Explicit-rate plans use quality 99 as their quantizer precision, so
+        // `build_perceptual` is false and `curves` is the measured-MSE baseline.
+        // Preserve exact-rate behavior until the API exposes an independent
+        // perceptual policy for byte/bpp/ratio targets.
+        crate::dwt::pcrd::select_for_target_bytes(&curves, target_body_bytes)
+    } else if document_trim {
+        crate::dwt::pcrd::select_for_document_trim(&curves)
+    } else if build_perceptual {
+        let baseline = select_for_quality(&baseline_curves, context.plan.quality, pixel_count)
+            .map_err(|error| Jp2LamError::EncodeFailed(error.to_string()))?;
+        if rate::perceptual_weighting_enabled(
+            context.plan.quality,
+            baseline.actual_bytes,
+            pixel_count,
+        ) {
+            crate::dwt::pcrd::select_for_target_bytes(&curves, baseline.actual_bytes)
+        } else {
+            Ok(baseline)
+        }
+    } else {
+        select_for_quality(&curves, context.plan.quality, pixel_count)
+    }
+    .map_err(|error| Jp2LamError::EncodeFailed(error.to_string()))?;
+
+    stored_layouts_for_selection(stored_tiles, curves.len(), selection)
+}
+
+fn stored_curves(
+    stored_tiles: &[(TileRect, Vec<StoredTier1Layout>)],
+    context: &EncodeContext<'_>,
+    build_perceptual: bool,
+    include_baseline: bool,
+) -> Result<(Vec<CodeBlockPcrdCurve>, Vec<CodeBlockPcrdCurve>)> {
     let contrast_mask = build_perceptual
         .then(|| build_luma_contrast_mask(context))
         .flatten();
@@ -1803,9 +1891,13 @@ pub(crate) fn select_stored_tile_passes(
                 tile.x0 as usize,
                 tile.y0 as usize,
                 build_perceptual,
+                matches!(
+                    context.plan.rate_mode,
+                    crate::plan::RateMode::ExplicitTarget
+                ),
             )
             .map_err(|error| Jp2LamError::EncodeFailed(error.to_string()))?;
-            if build_perceptual && target_body_bytes.is_none() {
+            if include_baseline {
                 let mut baseline_component_curves = rate::curves_from_stored_layout(
                     layout,
                     baseline_curves.len(),
@@ -1818,6 +1910,7 @@ pub(crate) fn select_stored_tile_passes(
                     tile.x0 as usize,
                     tile.y0 as usize,
                     false,
+                    false,
                 )
                 .map_err(|error| Jp2LamError::EncodeFailed(error.to_string()))?;
                 baseline_curves.append(&mut baseline_component_curves);
@@ -1826,32 +1919,15 @@ pub(crate) fn select_stored_tile_passes(
         }
     }
 
-    let selection = if let Some(target_body_bytes) = target_body_bytes {
-        // Explicit-rate plans use quality 99 as their quantizer precision, so
-        // `build_perceptual` is false and `curves` is the measured-MSE baseline.
-        // Preserve exact-rate behavior until the API exposes an independent
-        // perceptual policy for byte/bpp/ratio targets.
-        crate::dwt::pcrd::select_for_target_bytes(&curves, target_body_bytes)
-    } else if document_trim {
-        crate::dwt::pcrd::select_for_document_trim(&curves)
-    } else if build_perceptual {
-        let baseline = select_for_quality(&baseline_curves, context.plan.quality, pixel_count)
-            .map_err(|error| Jp2LamError::EncodeFailed(error.to_string()))?;
-        if rate::perceptual_weighting_enabled(
-            context.plan.quality,
-            baseline.actual_bytes,
-            pixel_count,
-        ) {
-            crate::dwt::pcrd::select_for_target_bytes(&curves, baseline.actual_bytes)
-        } else {
-            Ok(baseline)
-        }
-    } else {
-        select_for_quality(&curves, context.plan.quality, pixel_count)
-    }
-    .map_err(|error| Jp2LamError::EncodeFailed(error.to_string()))?;
+    Ok((curves, baseline_curves))
+}
 
-    let mut flat_selected_passes = vec![0u16; curves.len()];
+fn stored_layouts_for_selection(
+    stored_tiles: &[(TileRect, Vec<StoredTier1Layout>)],
+    block_count: usize,
+    selection: LayerSelection,
+) -> Result<Vec<Vec<t1::NativeTier1SelectionLayout>>> {
+    let mut flat_selected_passes = vec![0u16; block_count];
     for block in selection.selections {
         let slot = flat_selected_passes
             .get_mut(block.block_id)
@@ -2023,6 +2099,7 @@ fn layer_stored_selections(
                 tile.x0 as usize,
                 tile.y0 as usize,
                 false,
+                false,
             )
             .map_err(|error| Jp2LamError::EncodeFailed(error.to_string()))?;
             curves.extend(component_curves);
@@ -2040,10 +2117,12 @@ fn layer_stored_selections(
 
     // Layers from the one below the final downwards, each clamped to the
     // layer above so the selections nest.
+    let prepared = PreparedCurves::new(&curves)
+        .map_err(|error| Jp2LamError::EncodeFailed(error.to_string()))?;
     let mut counts_per_layer = vec![final_counts.clone(); layer_count];
     for index in (0..layer_count - 1).rev() {
         let target = u32::try_from(body_targets[index]).unwrap_or(u32::MAX);
-        let selection = crate::dwt::pcrd::select_for_target_bytes(&curves, target)
+        let selection = prepared.select(target)
             .map_err(|error| Jp2LamError::EncodeFailed(error.to_string()))?;
         let mut counts = vec![0u16; final_counts.len()];
         for block in selection.selections {
@@ -2393,13 +2472,21 @@ fn select_exact_rate_tile_parts(
         })
         .min(u64::from(u32::MAX)) as u32;
 
+    // Explicit rates use the measured distortion curves. Packet headers
+    // still need to be priced at each candidate body size.
+    let (curves, _) = stored_curves(stored_tiles, context, false, false)?;
+    let prepared = PreparedCurves::new(&curves)
+        .map_err(|error| Jp2LamError::EncodeFailed(error.to_string()))?;
     let mut low = 0u32;
     let mut high = max_body_bytes;
     let mut best: Option<(u64, Vec<TilePart>)> = None;
 
     while low <= high {
         let body_target = low + (high - low) / 2;
-        let selections = select_stored_tile_passes(stored_tiles, context, Some(body_target))?;
+        let selection = prepared
+            .select(body_target)
+            .map_err(|error| Jp2LamError::EncodeFailed(error.to_string()))?;
+        let selections = stored_layouts_for_selection(stored_tiles, curves.len(), selection)?;
         let tile_parts =
             build_stored_tile_parts(stored_tiles, selections, shared_store.clone(), context)?;
         let output_bytes =
@@ -2917,6 +3004,98 @@ mod tests {
     use crate::perceptual::{ContrastMask, ContrastMaskMap};
     use crate::tiling::TileRect;
 
+    #[test]
+    fn equivalent_explicit_budgets_share_quantizers_and_bytes() {
+        use crate::model::RateControl;
+        let pixels = (0..128 * 128 * 3)
+            .map(|i| (i * 37 + i / 17) as u8)
+            .collect::<Vec<_>>();
+        let image = Image::from_rgb_bytes(128, 128, &pixels).unwrap();
+        let encode = |rate| {
+            let options = EncodeOptions {
+                rate_control: Some(rate),
+                ..Default::default()
+            };
+            let ctx = EncodeContext::new(&image, &options).unwrap();
+            assert_eq!(ctx.plan.quant_scale, 0.5);
+            NativeBackend.prepare_codestream_bytes(&ctx).unwrap()
+        };
+        let bytes = encode(RateControl::TargetBytes(2048));
+        assert!(bytes.len() <= 2048);
+        assert_eq!(bytes, encode(RateControl::TargetBitsPerPixel(1.0)));
+        assert_eq!(bytes, encode(RateControl::CompressionRatio(24.0)));
+    }
+
+    #[test]
+    fn underfill_retries_once_with_fine_headers_with_or_without_cache() {
+        use crate::model::RateControl;
+        let mut pixels = vec![240; 128 * 128];
+        for row in pixels.chunks_exact_mut(128) {
+            row[38] = 8;
+        }
+        let image = Image::from_gray_bytes(128, 128, &pixels).unwrap();
+        let encode = |max_working_memory| {
+            let options = EncodeOptions {
+                rate_control: Some(RateControl::TargetBytes(8192)),
+                resource_limits: ResourceLimits {
+                    max_working_memory,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let ctx = EncodeContext::new(&image, &options).unwrap();
+            assert_eq!(ctx.plan.quant_scale, 0.25);
+            let (parts, winner) = NativeBackend
+                .prepare_codestream_parts_and_plan(&ctx)
+                .unwrap();
+            assert_eq!(winner.quant_scale, crate::plan::FINE_TARGET_SCALE);
+            let bytes = parts.encode(&winner).unwrap();
+            let mut fine = ctx.plan.clone();
+            fine.rescale_quantizers(crate::plan::FINE_TARGET_SCALE);
+            assert_eq!(
+                bytes,
+                NativeBackend
+                    .prepare_codestream_bytes(&ctx.with_plan(fine))
+                    .unwrap()
+            );
+            bytes
+        };
+        assert_eq!(encode(None), encode(Some(65536)));
+    }
+
+    #[test]
+    fn uncalibrated_targets_keep_legacy_quantizers() {
+        use crate::model::{RateControl, TilePolicy};
+        let options = EncodeOptions {
+            rate_control: Some(RateControl::TargetBytes(2048)),
+            ..Default::default()
+        };
+        let check = |image: &Image, options: &EncodeOptions| {
+            let ctx = EncodeContext::new(image, options).unwrap();
+            assert_eq!(ctx.plan.rate_mode, crate::plan::RateMode::QualityLambda);
+        };
+        let data = vec![0; 128 * 128 * 4];
+        check(&Image::from_rgba_bytes(128, 128, &data).unwrap(), &options);
+        check(&Image::from_cmyk_bytes(128, 128, &data).unwrap(), &options);
+        let mut gray = Image::from_gray_bytes(128, 128, &data[..128 * 128]).unwrap();
+        gray.components[0].precision = 16;
+        check(&gray, &options);
+        gray.components[0].precision = 8;
+        let mut layered = options.clone();
+        layered.coding.layers = crate::model::QualityLayers::Count(2);
+        check(&gray, &layered);
+        check(
+            &gray,
+            &EncodeOptions {
+                tile_policy: TilePolicy::Fixed {
+                    width: 64,
+                    height: 64,
+                },
+                ..options
+            },
+        );
+    }
+
     fn rgb_context(
         width: u32,
         height: u32,
@@ -3097,6 +3276,51 @@ mod tests {
         assert_eq!(rect.width, 8);
         assert_eq!(rect.height, 8);
         assert_eq!(rect.data.len(), 64);
+    }
+
+    #[test]
+    fn annex_g_packed_rgb_matches_planar_on_padded_offset_tiles() {
+        use crate::model::{ComponentSampleData, ImageView};
+
+        let data: Vec<u8> = (0..286).map(|i| (37 * i + i / 17) as u8).collect();
+        let mut image = ImageView::from_rgb8_interleaved(17, 5, &data[..255]).unwrap();
+        for c in &mut image.components {
+            c.offset += 3;
+            c.row_stride = 58;
+            c.samples = ComponentSampleData::U8(&data);
+        }
+        let options = EncodeOptions::default();
+        let packed = EncodeContext::new_view(image.clone(), &options).unwrap();
+        let planes: Vec<Vec<u8>> = image
+            .components
+            .iter()
+            .map(|c| {
+                (0..85)
+                    .map(|i| c.sample_at(i % 17, i / 17).unwrap() as u8)
+                    .collect()
+            })
+            .collect();
+        for (c, samples) in image.components.iter_mut().zip(&planes) {
+            *c = crate::model::ComponentView::planar_u8(17, 5, samples).unwrap();
+        }
+        let planar = EncodeContext::new_view(image, &options).unwrap();
+        assert!(packed.plan.use_mct);
+        assert!(packed.packed_rgb8_rect(1, 1, 16, 4).is_some());
+        assert!(planar.packed_rgb8_rect(1, 1, 16, 4).is_none());
+        for component in 0..3 {
+            let rct = |c: &EncodeContext<'_>| {
+                super::reversible_input_component_rect(c, component, 1, 1, 16, 4).unwrap()
+            };
+            let ict = |c: &EncodeContext<'_>| {
+                irreversible_input_component_rect(c, component, 1, 1, 16, 4)
+                    .unwrap()
+                    .into_iter()
+                    .map(f32::to_bits)
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(rct(&packed), rct(&planar));
+            assert_eq!(ict(&packed), ict(&planar));
+        }
     }
 
     #[test]

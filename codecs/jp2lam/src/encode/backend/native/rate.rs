@@ -94,7 +94,7 @@ pub(crate) fn curves_from_tier1_layout(
     let mut next_taubman_weight = 0usize;
 
     for band in &layout.bands {
-        let weight = subband_weight_for(num_resolutions, band.resolution, band.band);
+        let weight = subband_weight_for(num_resolutions, band.resolution, band.band, false);
         let band_x0 = band.blocks.iter().map(|block| block.x0).min().unwrap_or(0);
         let band_y0 = band.blocks.iter().map(|block| block.y0).min().unwrap_or(0);
         let quant_step = subband_quants
@@ -160,11 +160,13 @@ pub(crate) fn curves_from_stored_layout(
     tile_x0: usize,
     tile_y0: usize,
     perceptual: bool,
+    normalize_gain: bool,
 ) -> Result<Vec<CodeBlockPcrdCurve>, PcrdError> {
     let mut curves = Vec::new();
 
     for band in &layout.bands {
-        let weight = subband_weight_for(num_resolutions, band.resolution, band.band);
+        let weight =
+            subband_weight_for(num_resolutions, band.resolution, band.band, normalize_gain);
         let band_x0 = band.blocks.iter().map(|block| block.x0).min().unwrap_or(0);
         let band_y0 = band.blocks.iter().map(|block| block.y0).min().unwrap_or(0);
         let quant_step = subband_quants
@@ -436,7 +438,12 @@ fn perceptual_weighting_strength(quality: u8) -> f64 {
     }
 }
 
-fn subband_weight_for(num_resolutions: u8, resolution: u8, band: BandOrientation) -> f64 {
+fn subband_weight_for(
+    num_resolutions: u8,
+    resolution: u8,
+    band: BandOrientation,
+    normalize_gain: bool,
+) -> f64 {
     // 9/7 synthesis norm squared: contribution of a unit coefficient in this
     // subband to the reconstructed image's squared-error budget.
     let level = match band {
@@ -444,6 +451,14 @@ fn subband_weight_for(num_resolutions: u8, resolution: u8, band: BandOrientation
         _ => num_resolutions.saturating_sub(1).saturating_sub(resolution),
     };
     let norm = get_norm_97(u32::from(level), band);
+    // The 9/7 table includes 2^gain, already present in the decoded step.
+    // Counting it twice overweights HL/LH by 4 and HH by 16 in squared error.
+    // Keep legacy weighting for modes calibrated to the original slopes.
+    let norm = if normalize_gain {
+        norm / f64::from(1u32 << band_gain(band))
+    } else {
+        norm
+    };
     norm * norm
 }
 
@@ -465,6 +480,15 @@ mod tests {
     use crate::encode::backend::native::NativeBackend;
     use crate::encode::context::EncodeContext;
     use crate::model::{ColorSpace, Component, EncodeOptions, Image, OutputFormat, Preset};
+
+    #[test]
+    fn explicit_synthesis_weights_remove_squared_band_gain() {
+        use crate::plan::BandOrientation::{Hh, Hl, Lh, Ll};
+        for (band, factor) in [(Ll, 1.0), (Lh, 4.0), (Hl, 4.0), (Hh, 16.0)] {
+            let legacy = super::subband_weight_for(5, 1, band, false);
+            assert_eq!(legacy, factor * super::subband_weight_for(5, 1, band, true));
+        }
+    }
 
     fn tiny_gray_ctx() -> (Image, EncodeOptions) {
         let image = Image {
