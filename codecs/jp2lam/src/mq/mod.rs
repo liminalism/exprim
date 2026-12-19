@@ -580,6 +580,284 @@ impl MqCoder {
     pub(crate) fn numbytes(&self) -> usize {
         self.pos
     }
+
+    /// The arithmetic interval at this point, for a coding-pass boundary whose
+    /// byte length is only resolved once the segment is terminated.
+    pub(crate) fn snapshot(&self) -> MqSnapshot {
+        // `byteout` keeps `c * 2^ct` below 2^28 - the pending byte plus the
+        // carry bit - and `a` below 2^16, so both bounds fit a u32 with room to
+        // spare. Saturating instead of wrapping means a broken invariant could
+        // only make the prefix test stricter (`low` pinned to the maximum can
+        // never be below a virtual value, and a `high` above the maximum still
+        // bounds every value), never unsafe.
+        let bound = u64::from(u32::MAX);
+        let low = (u64::from(self.c) << self.ct).min(bound);
+        let high = ((u64::from(self.c) + u64::from(self.a)) << self.ct).min(bound);
+        MqSnapshot {
+            position: self.pos as u32,
+            pending: self.out[self.pos],
+            low: low as u32,
+            high: high as u32,
+        }
+    }
+
+    /// Snapshot the arithmetic registers, write position, pending byte and
+    /// adaptive context states, for a resumable encode. Taken from a coder
+    /// that has not been flushed; see [`MqCheckpoint::flushed_len`] and
+    /// [`MqCoder::restore_and_flush`].
+    pub(crate) fn checkpoint(&self) -> MqCheckpoint {
+        MqCheckpoint {
+            ctxs: self.ctxs,
+            a: self.a,
+            c: self.c,
+            ct: self.ct as u8,
+            byte_at_pos: self.out[self.pos],
+            pos: self.pos,
+        }
+    }
+
+    /// Restore `cp`, a checkpoint taken earlier on this coder's forward
+    /// stream, and perform the ordinary final flush exactly once, returning
+    /// precisely the bytes it writes (no leading sentinel byte).
+    ///
+    /// Precondition: `cp` was produced by [`MqCoder::checkpoint`] on this same
+    /// coder (or a clone of it) before the current write position. A
+    /// checkpoint that fails that condition is rejected with an empty vector:
+    /// the position is range-checked before use, so an invalid checkpoint can
+    /// never read out of bounds.
+    pub(crate) fn restore_and_flush(mut self, cp: MqCheckpoint) -> Vec<u8> {
+        if !self.accepts(&cp) {
+            return Vec::new();
+        }
+        // Bytes before the checkpoint position are immutable once written;
+        // a later carry can only have changed the pending byte at the
+        // checkpoint position, which the checkpoint still holds.
+        self.out.truncate(cp.pos + 1);
+        self.out[cp.pos] = cp.byte_at_pos;
+        self.a = cp.a;
+        self.c = cp.c;
+        self.ct = u32::from(cp.ct);
+        self.pos = cp.pos;
+        self.ctxs = cp.ctxs;
+        self.flush();
+        self.take_bytes()
+    }
+
+    /// Whether `cp` can be restored without reading outside the live prefix.
+    /// `out.len() == pos + 1`, so `cp.pos <= self.pos` also keeps `cp.pos + 1`
+    /// in bounds. The register ranges are the invariants maintained by
+    /// [`MqCoder::encode_with_ctx`].
+    fn accepts(&self, cp: &MqCheckpoint) -> bool {
+        cp.pos <= self.pos && (0x8000..=0xffff).contains(&cp.a) && cp.ct <= 12
+    }
+}
+
+/// A resumable encoder checkpoint: the arithmetic interval and pending bits,
+/// the output position and its pending byte, and every adaptive context state.
+/// Compact enough to keep a stack of them (96 bytes on a 64-bit target), and
+/// `Copy` so a scheduler can retain many cuts without touching the coder.
+///
+/// Only [`MqCoder::checkpoint`] constructs one, so a value always describes a
+/// real state of a forward MQ stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct MqCheckpoint {
+    /// Packed adaptive states, exactly the coder's context array.
+    ctxs: [u32; MQC_NUMCTXS],
+    a: u32,
+    c: u32,
+    ct: u8,
+    /// `out[pos]` at the checkpoint. A later carry may have changed it, so a
+    /// restore writes it back.
+    byte_at_pos: u8,
+    pos: usize,
+}
+
+impl MqCheckpoint {
+    /// Exact length of the byte vector [`MqCoder::restore_and_flush`] returns
+    /// for this checkpoint: the ordinary final flush simulated on the stack
+    /// with the same BYTEOUT rules, including carry propagation and 0xff
+    /// stuffing. O(1) time and space, no allocation and no mutation.
+    pub(crate) fn flushed_len(&self) -> usize {
+        let mut c = self.c;
+        let mut ct = u32::from(self.ct);
+        let mut pos = self.pos;
+        let mut pending = self.byte_at_pos;
+        // SETBITS (C.3.5).
+        let temp = c.wrapping_add(self.a);
+        c |= 0xffff;
+        if c >= temp {
+            c = c.wrapping_sub(0x8000);
+        }
+        // The two BYTEOUT calls of the final FLUSH.
+        c <<= ct;
+        byteout_sim(&mut c, &mut ct, &mut pos, &mut pending);
+        c <<= ct;
+        byteout_sim(&mut c, &mut ct, &mut pos, &mut pending);
+        // take_bytes drops a trailing pending 0xff.
+        if pending == 0xff { pos - 1 } else { pos }
+    }
+}
+
+/// Stack-only mirror of [`MqCoder::byteout`] for [`MqCheckpoint::flushed_len`]:
+/// `pending` is the byte at `pos`, and the byte written past it becomes the new
+/// pending byte. Kept separate so the encoder's hot byteout is unchanged.
+#[inline]
+fn byteout_sim(c: &mut u32, ct: &mut u32, pos: &mut usize, pending: &mut u8) {
+    let written;
+    if *pending == 0xff {
+        written = (*c >> 20) as u8;
+        *c &= 0x000f_ffff;
+        *ct = 7;
+    } else if (*c & 0x0800_0000) == 0 {
+        written = (*c >> 19) as u8;
+        *c &= 0x0007_ffff;
+        *ct = 8;
+    } else {
+        *pending = (*pending).wrapping_add(1);
+        if *pending == 0xff {
+            *c &= 0x07ff_ffff;
+            written = (*c >> 20) as u8;
+            *c &= 0x000f_ffff;
+            *ct = 7;
+        } else {
+            written = (*c >> 19) as u8;
+            *c &= 0x0007_ffff;
+            *ct = 8;
+        }
+    }
+    *pos += 1;
+    *pending = written;
+}
+
+/// Weight of the byte pending at the MQ encoder's write position, in the units
+/// a [`MqSnapshot`] interval is expressed in: `byteout` leaves at most 27 bits
+/// below that byte in `c`, and every byte after it sits seven or eight bits
+/// lower again.
+const PENDING_SHIFT: i32 = 27;
+
+/// The MQ encoder's arithmetic interval at a coding-pass boundary, resolved
+/// against the terminated segment afterwards.
+///
+/// `low`/`high` bound the code value with the pending byte at weight `2^27`,
+/// so the value coded so far lies in `[pending * 2^27 + low, pending * 2^27 +
+/// high)`. The pending byte can still take a carry before the coder is
+/// flushed, which is why the final bytes - not the registers - decide how much
+/// of a pass a decoder really needs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct MqSnapshot {
+    /// Write position at the snapshot; `u32` covers any code block.
+    position: u32,
+    /// `out[position]` when the snapshot was taken.
+    pending: u8,
+    low: u32,
+    high: u32,
+}
+
+impl MqSnapshot {
+    /// Shortest prefix of `payload` - the final bytes of the terminated
+    /// segment - that still reproduces every decision coded up to this
+    /// snapshot, at least `previous` and at most `limit` bytes long, or `None`
+    /// when no such prefix is proven in that range.
+    ///
+    /// ISO/IEC 15444-1 C.3.4: a decoder that reaches the end of a codeword
+    /// segment before it has all the bits a pass needs feeds 0xff bytes. The
+    /// virtual code value such a prefix decodes to is therefore the value of
+    /// the actual bytes followed by ones, which is strictly below
+    /// `value + 2^shift`: the fill never carries a run of trailing ones into an
+    /// already written byte, so the bound is exclusive. The prefix is safe once
+    /// that virtual value is inside `[low, high)`, which is why `sup == high`
+    /// still passes (the decoder value stays below it) while `sup == low` does
+    /// not (the decoder value would fall below the interval). The virtual value
+    /// is always above the encoder's own value, which `low` already bounds.
+    pub(crate) fn shortest_prefix(
+        &self,
+        payload: &[u8],
+        previous: usize,
+        limit: usize,
+    ) -> Option<usize> {
+        let total = payload.len();
+        let position = self.position as usize;
+        let limit = limit.min(total);
+        // Nothing is proven for an empty segment, a position past the end, or a
+        // previous pass already beyond the range this call may use.
+        if total == 0 || position > total || previous > limit {
+            return None;
+        }
+        // A terminated segment drops a trailing 0xff, so the pending byte is
+        // part of the payload exactly when the payload reaches it.
+        let pending = if position > 0 {
+            payload[position - 1]
+        } else {
+            0
+        };
+        // Only a carry can have changed it since the snapshot.
+        let carry = i32::from(pending) - i32::from(self.pending);
+        if carry != 0 && carry != 1 {
+            return None;
+        }
+        let low = u64::from(self.low);
+        let high = u64::from(self.high);
+        let mut index = position;
+        let mut last = pending;
+        // What the bytes from the pending one onwards contribute, and the
+        // weight of the last byte folded in.
+        let mut value = (carry as u64) << PENDING_SHIFT;
+        let mut shift = PENDING_SHIFT;
+        // A prefix ends on a non-0xff byte: after one, the fill reads as a
+        // marker. Fold in whatever the previous pass already spent first.
+        let mut start = position.max(1).max(previous);
+        while start < total && payload[start - 1] == 0xff {
+            start += 1;
+        }
+        if start > limit {
+            return None;
+        }
+        while index < start {
+            if !fold(&mut value, &mut shift, &mut last, payload[index]) {
+                return None;
+            }
+            index += 1;
+        }
+        loop {
+            if index >= total {
+                // The whole segment always decodes.
+                return Some(total);
+            }
+            // A prefix ends on a non-0xff byte: after one, the fill reads as a
+            // marker and repeats at the same eight-bit granularity.
+            if last != 0xff {
+                // The fill is 0xff from the next byte slot on, so the virtual
+                // value is just below `value + 2^shift`.
+                let sup = value + (1u64 << shift);
+                if low < sup && sup <= high {
+                    return Some(index);
+                }
+            }
+            if index >= limit {
+                return None;
+            }
+            if !fold(&mut value, &mut shift, &mut last, payload[index]) {
+                return None;
+            }
+            index += 1;
+        }
+    }
+}
+
+/// Fold one more byte of the segment into the running value. Fails when the
+/// byte would read as a marker (more than 0x8f after 0xff) or when the
+/// remaining weight is too small to reason about exactly.
+fn fold(value: &mut u64, shift: &mut i32, last: &mut u8, byte: u8) -> bool {
+    if *last == 0xff && byte > 0x8f {
+        return false;
+    }
+    *shift -= if *last == 0xff { 7 } else { 8 };
+    if *shift < 1 {
+        return false;
+    }
+    *value += u64::from(byte) << *shift;
+    *last = byte;
+    true
 }
 
 #[rustfmt::skip]
@@ -1010,6 +1288,201 @@ mod tests {
         roundtrip_bits(&bits);
     }
 
+    /// The interval test is exact at both boundaries: the virtual value is
+    /// strictly below `sup`, so `sup == high` is inside the interval while
+    /// `sup == low` is not. Also pins that impossible inputs prove nothing.
+    #[test]
+    fn shortest_prefix_boundaries_are_exact() {
+        use super::MqSnapshot;
+        // A pending byte of 0x00 and one payload byte of 0x00: folded once,
+        // the virtual all-ones value is 0 + 2^19.
+        let payload = [0x00u8, 0x00];
+        let sup = 1u32 << 19;
+        let at = |low: u32, high: u32| MqSnapshot {
+            position: 0,
+            pending: 0,
+            low,
+            high,
+        };
+        // sup == high: the decoder value stays below it, so the prefix is safe.
+        assert_eq!(at(sup - 1, sup).shortest_prefix(&payload, 0, 1), Some(1));
+        // sup == low: the decoder value would fall below the interval.
+        assert_eq!(at(sup, sup + 1).shortest_prefix(&payload, 0, 1), None);
+        // sup one above high: rejected as well.
+        assert_eq!(at(sup - 2, sup - 1).shortest_prefix(&payload, 0, 1), None);
+        // Nothing is proven for impossible inputs.
+        assert_eq!(at(0, sup).shortest_prefix(&payload, 3, 1), None);
+        assert_eq!(at(0, sup).shortest_prefix(&[], 0, 1), None);
+        assert_eq!(at(0, sup).shortest_prefix(&payload, 0, 0), None);
+    }
+
+    /// The prefix the interval rule proves must decode exactly the decisions
+    /// coded up to that snapshot, for skewed, biased and uniform streams and
+    /// for every pass boundary, empty ones included. Also pins that the corpus
+    /// really reaches the awkward states: no output yet, a promoted pending
+    /// byte, a 0xff tail and passes that code nothing. A pending 0xff has its
+    /// own test, since it is too rare to expect here.
+    #[test]
+    fn snapshot_prefixes_reproduce_every_decision() {
+        let ctxs = [
+            super::T1_CTXNO_ZC,
+            super::T1_CTXNO_SC,
+            super::T1_CTXNO_MAG,
+            T1_CTXNO_AGG,
+            T1_CTXNO_UNI,
+        ];
+        let mut seed = 0x5EED_1234_9ABC_DEF0u64;
+        let mut tightened_total = 0usize;
+        let mut conservative_total = 0usize;
+        let mut strict = 0usize;
+        let mut no_output = 0usize;
+        let mut promoted = 0usize;
+        let mut ff_tail = 0usize;
+        let mut empty_pass = 0usize;
+        for case in 0..60 {
+            let mut coder = MqCoder::new();
+            let mut bits: Vec<(u8, u8)> = Vec::new();
+            let mut snapshots: Vec<(super::MqSnapshot, usize)> = Vec::new();
+            let passes = 1 + (xorshift(&mut seed) % 7) as usize;
+            for _ in 0..passes {
+                // Some passes code nothing at all, keeping the snapshot.
+                let count = if xorshift(&mut seed) % 3 == 0 {
+                    0
+                } else {
+                    (xorshift(&mut seed) % 60) as usize
+                };
+                // 0: uniform, otherwise a stream biased towards one symbol.
+                let bias = (xorshift(&mut seed) % 5) as u8;
+                for _ in 0..count {
+                    let r = xorshift(&mut seed);
+                    let ctx = ctxs[(r as usize) % ctxs.len()];
+                    let bit = if bias == 0 {
+                        ((r >> 8) & 1) as u8
+                    } else {
+                        u8::from((r >> 8) % u64::from(bias) != 0)
+                    };
+                    coder.encode_with_ctx(ctx, bit);
+                    bits.push((ctx, bit));
+                }
+                snapshots.push((coder.snapshot(), bits.len()));
+            }
+            let payload = coder.finish();
+            let mut previous = 0;
+            let mut previous_count = 0;
+            for (snapshot, count) in snapshots {
+                let position = snapshot.position as usize;
+                let limit = (position + 3).min(payload.len());
+                if position == 0 {
+                    no_output += 1;
+                }
+                if position > 0 && payload[position - 1] != snapshot.pending {
+                    promoted += 1;
+                }
+                let mut skipped = position.max(1).max(previous);
+                while skipped < payload.len() && payload[skipped - 1] == 0xff {
+                    skipped += 1;
+                }
+                if skipped > position.max(1).max(previous) {
+                    ff_tail += 1;
+                }
+                if count == previous_count {
+                    empty_pass += 1;
+                }
+                previous_count = count;
+                // The contract for a proven prefix: positive, inside the
+                // limit, inside the payload and never ending on 0xff.
+                let proven = snapshot.shortest_prefix(&payload, previous, limit);
+                if let Some(prefix) = proven {
+                    assert!(prefix > 0, "case {case}: empty prefix");
+                    assert!(prefix <= limit, "case {case}: prefix {prefix} past limit");
+                    assert!(prefix <= payload.len(), "case {case}: prefix past the end");
+                    assert_ne!(payload[prefix - 1], 0xff, "case {case}: 0xff tail");
+                }
+                let chosen = proven.unwrap_or_else(|| {
+                    let mut end = limit.max(previous);
+                    while end < payload.len() && payload[end - 1] == 0xff {
+                        end += 1;
+                    }
+                    end
+                });
+                assert!(chosen >= previous, "case {case}: prefixes must not shrink");
+                assert!(chosen <= payload.len(), "case {case}: prefix past the end");
+                if chosen > 0 {
+                    assert_ne!(
+                        payload[chosen - 1],
+                        0xff,
+                        "case {case}: prefix ends on 0xff"
+                    );
+                }
+                let mut decoder = MqDecoder::new(&payload[..chosen]);
+                for (index, &(ctx, expected)) in bits.iter().take(count).enumerate() {
+                    assert_eq!(
+                        decoder.decode_with_ctx(ctx),
+                        expected,
+                        "case {case}: prefix {chosen} diverges at symbol {index}"
+                    );
+                }
+                previous = chosen;
+                tightened_total += chosen;
+                conservative_total += limit;
+                strict += usize::from(chosen < limit);
+            }
+        }
+        assert!(
+            tightened_total < conservative_total,
+            "expected savings: {tightened_total} vs {conservative_total}"
+        );
+        assert!(strict > 0);
+        // The corpus must keep covering the states the rule is fragile in.
+        assert!(no_output > 0, "no snapshot before the first byte");
+        assert!(promoted > 0, "no snapshot whose pending byte took a carry");
+        assert!(ff_tail > 0, "no 0xff tail to skip");
+        assert!(empty_pass > 0, "no pass that codes nothing");
+    }
+
+    /// A pending 0xff at a boundary is the case where the fill after the prefix
+    /// reads as a marker; the prefix may then only end past that byte. Such a
+    /// state is rare, so the test drives a deterministic stream until one
+    /// occurs instead of hoping a corpus contains it.
+    #[test]
+    fn snapshot_prefixes_past_a_pending_ff() {
+        let mut coder = MqCoder::new();
+        let mut bits = Vec::new();
+        let mut state = 0xDEAD_BEEF_CAFE_BABEu64;
+        let mut snapshot = None;
+        for _ in 0..4096 {
+            let r = xorshift(&mut state);
+            let ctx = if r & 1 == 0 {
+                T1_CTXNO_AGG
+            } else {
+                T1_CTXNO_UNI
+            };
+            let bit = ((r >> 8) & 1) as u8;
+            coder.encode_with_ctx(ctx, bit);
+            bits.push((ctx, bit));
+            let current = coder.snapshot();
+            if current.pending == 0xff && current.position > 0 {
+                snapshot = Some(current);
+                break;
+            }
+        }
+        let snapshot = snapshot.expect("no pending 0xff in 4096 symbols");
+        let payload = coder.finish();
+        let position = snapshot.position as usize;
+        let prefix = snapshot
+            .shortest_prefix(&payload, 0, position + 3)
+            .expect("a prefix is proven");
+        assert!(prefix > position, "the prefix must end past the 0xff byte");
+        let mut decoder = MqDecoder::new(&payload[..prefix]);
+        for (index, &(ctx, expected)) in bits.iter().enumerate() {
+            assert_eq!(
+                decoder.decode_with_ctx(ctx),
+                expected,
+                "symbol {index} after a pending 0xff"
+            );
+        }
+    }
+
     #[test]
     fn decoder_initializes_special_contexts_like_encoder() {
         let decoder = MqDecoder::new(&[]);
@@ -1088,5 +1561,201 @@ mod tests {
         let actual = coder.erterm_flush();
         reference.erterm();
         assert_eq!(actual, reference.bytes().to_vec());
+    }
+
+    // ------------- resumable checkpoints -------------
+
+    fn random_stream(seed: &mut u64, count: usize, bias: u8) -> Vec<(u8, u8)> {
+        let ctxs = [
+            super::T1_CTXNO_ZC,
+            super::T1_CTXNO_SC,
+            super::T1_CTXNO_MAG,
+            T1_CTXNO_AGG,
+            T1_CTXNO_UNI,
+        ];
+        (0..count)
+            .map(|_| {
+                let r = xorshift(seed);
+                let ctx = ctxs[(r as usize) % ctxs.len()];
+                let bit = if bias == 0 {
+                    ((r >> 8) & 1) as u8
+                } else {
+                    u8::from((r >> 8) % u64::from(bias) != 0)
+                };
+                (ctx, bit)
+            })
+            .collect()
+    }
+
+    /// Every cut of a forward stream must restore to exactly the bytes a fresh
+    /// encode to that cut flushes, and those bytes must decode the cut's
+    /// decisions. Cuts are visited in reverse, so each checkpoint is restored
+    /// onto a coder that has moved past it. `flushed_len` is checked against
+    /// the real flush at every cut, and the corpus must contain a pending byte
+    /// that a later carry changed.
+    #[test]
+    fn checkpoint_restore_matches_fresh_flush_at_every_cut() {
+        let mut seed = 0xC0FF_EE00_1234_5678u64;
+        let mut carried = 0usize;
+        for case in 0..10 {
+            let count = (xorshift(&mut seed) % 400) as usize;
+            let bias = (xorshift(&mut seed) % 5) as u8;
+            let bits = random_stream(&mut seed, count, bias);
+            let mut coder = MqCoder::new();
+            let mut checkpoints = Vec::with_capacity(count + 1);
+            checkpoints.push(coder.checkpoint());
+            for &(ctx, bit) in &bits {
+                coder.encode_with_ctx(ctx, bit);
+                checkpoints.push(coder.checkpoint());
+            }
+            // Taking a checkpoint again without coding anything is identical.
+            assert_eq!(checkpoints[count], coder.checkpoint());
+            for cut in (0..=count).rev() {
+                let cp = checkpoints[cut];
+                let mut fresh = MqCoder::new();
+                for &(ctx, bit) in &bits[..cut] {
+                    fresh.encode_with_ctx(ctx, bit);
+                }
+                let expected = fresh.finish();
+                assert_eq!(
+                    cp.flushed_len(),
+                    expected.len(),
+                    "case {case} cut {cut}: flushed_len"
+                );
+                if cp.pos < coder.out.len() && coder.out[cp.pos] != cp.byte_at_pos {
+                    carried += 1;
+                }
+                let restored = coder.clone().restore_and_flush(cp);
+                assert_eq!(restored, expected, "case {case} cut {cut}: restored bytes");
+                let mut decoder = MqDecoder::new(&restored);
+                for (index, &(ctx, bit)) in bits[..cut].iter().enumerate() {
+                    assert_eq!(
+                        decoder.decode_with_ctx(ctx),
+                        bit,
+                        "case {case} cut {cut} symbol {index}"
+                    );
+                }
+            }
+        }
+        assert!(
+            carried > 0,
+            "corpus never exercised a later carry over a checkpoint byte"
+        );
+    }
+
+    /// A pending 0xff (BYTEOUT's seven-bit path) and 0xfe (the byte a carry
+    /// leaves behind) are rare, so drive a long stream until both occur.
+    #[test]
+    fn checkpoint_at_pending_ff_and_fe() {
+        let mut seed = 0x1234_5678_9ABC_DEF0u64;
+        let mut coder = MqCoder::new();
+        let mut bits = Vec::new();
+        let mut ff = None;
+        let mut fe = None;
+        for _ in 0..200_000 {
+            let r = xorshift(&mut seed);
+            let ctx = [T1_CTXNO_AGG, T1_CTXNO_UNI, super::T1_CTXNO_ZC][(r as usize) % 3];
+            let bit = ((r >> 8) & 1) as u8;
+            coder.encode_with_ctx(ctx, bit);
+            bits.push((ctx, bit));
+            let cp = coder.checkpoint();
+            if ff.is_none() && cp.byte_at_pos == 0xff {
+                ff = Some((cp, bits.len()));
+            }
+            if fe.is_none() && cp.byte_at_pos == 0xfe {
+                fe = Some((cp, bits.len()));
+            }
+            if ff.is_some() && fe.is_some() {
+                break;
+            }
+        }
+        for (name, entry) in [("0xff", ff), ("0xfe", fe)] {
+            let (cp, cut) = entry.unwrap_or_else(|| panic!("no pending {name} checkpoint"));
+            let mut fresh = MqCoder::new();
+            for &(ctx, bit) in &bits[..cut] {
+                fresh.encode_with_ctx(ctx, bit);
+            }
+            let expected = fresh.finish();
+            assert_eq!(cp.flushed_len(), expected.len(), "pending {name}");
+            let restored = coder.clone().restore_and_flush(cp);
+            assert_eq!(restored, expected, "pending {name}");
+            let mut decoder = MqDecoder::new(&restored);
+            for (index, &(ctx, bit)) in bits[..cut].iter().enumerate() {
+                assert_eq!(
+                    decoder.decode_with_ctx(ctx),
+                    bit,
+                    "pending {name} symbol {index}"
+                );
+            }
+        }
+    }
+
+    /// Invalid checkpoints are rejected before any indexing, including a
+    /// position past the end and `usize::MAX`.
+    #[test]
+    fn checkpoint_invalid_or_out_of_range_is_safely_rejected() {
+        let mut coder = MqCoder::new();
+        for i in 0..64u32 {
+            coder.encode_with_ctx(T1_CTXNO_AGG, (i & 1) as u8);
+        }
+        let good = coder.checkpoint();
+        assert!(!coder.clone().restore_and_flush(good).is_empty());
+
+        let mut past_end = good;
+        past_end.pos = coder.pos + 1;
+        assert!(coder.clone().restore_and_flush(past_end).is_empty());
+
+        let mut far = good;
+        far.pos = usize::MAX;
+        assert!(coder.clone().restore_and_flush(far).is_empty());
+
+        let mut bad_a = good;
+        bad_a.a = 0;
+        assert!(coder.clone().restore_and_flush(bad_a).is_empty());
+
+        let mut bad_ct = good;
+        bad_ct.ct = 13;
+        assert!(coder.clone().restore_and_flush(bad_ct).is_empty());
+    }
+
+    #[test]
+    fn checkpoint_is_compact() {
+        let size = std::mem::size_of::<super::MqCheckpoint>();
+        assert!(size <= 104, "checkpoint is {size} bytes");
+        #[cfg(target_pointer_width = "64")]
+        assert!(size <= 96, "checkpoint is {size} bytes on 64-bit");
+    }
+
+    /// The exact flush length is *not* monotone over cuts: the write position
+    /// never decreases, but when it stays put the final pending byte can become
+    /// 0xff, which `take_bytes` drops, shortening the result by exactly one.
+    /// A scheduler must therefore accept decreases of one at an unchanged
+    /// position; a larger drop, or one while the position advances, is a bug.
+    #[test]
+    fn flush_length_is_not_monotone() {
+        let mut seed = 0x0BAD_F00D_DEAD_BEEFu64;
+        let bits = random_stream(&mut seed, 4000, 3);
+        let mut coder = MqCoder::new();
+        let mut previous: Option<(usize, usize)> = None;
+        let mut decreases = 0usize;
+        for &(ctx, bit) in &bits {
+            coder.encode_with_ctx(ctx, bit);
+            let cp = coder.checkpoint();
+            let current = (cp.flushed_len(), cp.pos);
+            assert!(
+                current.0 == current.1 + 1 || current.0 == current.1 + 2,
+                "flush length is always one past the position, or two with a kept pending byte"
+            );
+            if let Some((prev_len, prev_pos)) = previous {
+                assert!(current.1 >= prev_pos, "the write position never decreases");
+                if current.0 < prev_len {
+                    assert_eq!(prev_len - current.0, 1);
+                    assert_eq!(current.1, prev_pos);
+                    decreases += 1;
+                }
+            }
+            previous = Some(current);
+        }
+        assert!(decreases > 0, "no decrease observed in 4000 decisions");
     }
 }

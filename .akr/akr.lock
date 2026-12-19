@@ -5,7 +5,7 @@ build {
     tool "akr 0.8.5"
     grammar "0.1"
     vocabulary "0.3"
-    source_graph "sha256:fc96745f569f93f00b9e85a91eef5d940fdb45e135340ca3bf9d51dd200d4088"
+    source_graph "sha256:52275032adade281a88dec1048a2e5dfad1c70638d0683b8f918d047a0bf116a"
 }
 
 source ".akr/project.akr" {
@@ -29,8 +29,8 @@ source ".akr/records/exprim/observations.akr" {
 }
 
 source ".akr/records/exprim/papercuts.akr" {
-    hash "sha256:9f56887eda3314b8a23ff95249c7af42c3cc7b9039757d9cefe27ecd94caedc5"
-    records 46
+    hash "sha256:07f8fccea76857e360feb05c4b54f81f222aadc6497f76207a90d6f0396e9119"
+    records 48
 }
 
 source ".akr/records/exprim/policies.akr" {
@@ -44,8 +44,8 @@ source ".akr/records/exprim/questions.akr" {
 }
 
 source ".akr/records/exprim/work.akr" {
-    hash "sha256:936b55ade502a5447c6ee55bd00a2702ff49bef88dcb5633a220f15851662d08"
-    records 38
+    hash "sha256:dd5de9eaab38543d8ccc2fac776ff3fea777cffd0a202a4dc18f2d1928a7b8bf"
+    records 40
 }
 
 resolution @exprim.jbig2.ffi-facade/1 {
@@ -70,6 +70,12 @@ resolution @exprim.jp2.kodak-encoder-hotspots/1 {
     slot supported_by
     to @exprim.evidence.kodak-encoder-steps/1
     hash "sha256:272db1d678b572bed5fde05fb76e53fcdb1cbf939eeaa4875ad390c93bb82c58"
+}
+
+resolution @exprim.jp2.lossy-encoder-parity/1 {
+    slot after
+    to @exprim.jp2.encoder-parity-iterations/1
+    hash "sha256:36bcddfd1b9cef89cd8680af76dc1b7b638e20951ec52989d4941f7280edfd3f"
 }
 
 resolution @exprim.jp2.openjpeg-throughput-observation-20261219/1 {
@@ -112,6 +118,12 @@ resolution @exprim.jp2.session-buffer-pool/1 {
     slot supported_by
     to @exprim.jp2.buffer-pool-20261127/3
     hash "sha256:db9151514b9fd4fcbf32235995d220ada971622617828b3a7c91b49e57966e1a"
+}
+
+resolution @exprim.jp2.single-pass-rdo/1 {
+    slot derived_from
+    to @exprim.jp2.lossy-encoder-parity/1
+    hash "sha256:9d90fc62f6bc86aa2c5f5e2d02fddb3cbeda20f52b78ed3764b1987a87095907"
 }
 
 resolution @exprim.memory.chunked-lowering/1 {
@@ -870,6 +882,11 @@ seal @exprim.papercut.the-installed-colab-cli-was-outside-path-in/1 {
     hash "sha256:f1d2e768f1316c9d40b66b62a344c639cd81bba710843db19eff7cae7d95eff6"
 }
 
+seal @exprim.papercut.the-iteration-five-benchmark-archive-is-ignored/1 {
+    state verified
+    hash "sha256:8f0d17f76ffccaf8587555393a093f014fe008896b8ea862b8859b39bb0e2ff3"
+}
+
 seal @exprim.papercut.the-normalized-fine-reference-missed-the-97/1 {
     state verified
     hash "sha256:96f979a203c22d685eaa3a284d674082b9aeb5115bb695cb6fbd2b4c26cc1590"
@@ -898,6 +915,11 @@ seal @exprim.papercut.the-scratch-evidence-recorder-used-method-for/1 {
 seal @exprim.papercut.the-tiled-corpus-driver-hard-coded-five/1 {
     state verified
     hash "sha256:5752ac370365715c0205ab7a5862593b1cbd4c6b693d9bee8464553df306260d"
+}
+
+seal @exprim.papercut.this-distro-uses-a-tmpfs-for-tmp-it-vanished/1 {
+    state verified
+    hash "sha256:c80d697f043fe47932be0c4304b40dd8ebb017bd6b7964d4cfde2cc0eb52aaca"
 }
 
 seal @exprim.papercut.while-locating-native-dwt-dispatch-the-x86/1 {

@@ -429,6 +429,17 @@ record exprim.papercut.the-installed-colab-cli-was-outside-path-in/1 : papercut 
     created_at 2026-12-19
 }
 
+record exprim.papercut.the-iteration-five-benchmark-archive-is-ignored/1 : papercut {
+    title "The iteration five benchmark archive is ignored in the merged checkout.…"
+    state verified
+    statement """
+        The iteration five benchmark archive is ignored in the merged checkout. Reproducing the measurements needs a fresh driver and corpus, and the original Kodak host returned HTTP 401 during a batch download.
+        """
+    observed_at git:6035a82819a563534f1e9b90a114c713fc32329a
+    author "codex"
+    created_at 2026-12-19
+}
+
 record exprim.papercut.the-normalized-fine-reference-missed-the-97/1 : papercut {
     title "The normalized fine reference missed the 97% fill regression at 1200…"
     state verified
@@ -491,6 +502,18 @@ record exprim.papercut.the-tiled-corpus-driver-hard-coded-five/1 : papercut {
         The tiled corpus driver hard-coded five decomposition levels, which left an empty low-pass band at an edge tile. Use automatic levels and verify every shard's output count.
         """
     observed_at git:6736433fa5ca47613fa84b9a7b908eda56a1f32c
+    author "codex"
+    created_at 2026-12-19
+}
+
+record exprim.papercut.this-distro-uses-a-tmpfs-for-tmp-it-vanished/1 : papercut {
+    title "This distro uses a tmpfs for /tmp. It vanished between benchmark…"
+    state verified
+    statement """
+        This distro uses a tmpfs for /tmp. It vanished between benchmark commands when WSL went idle, so keep baselines and inputs in a persistent per-user cache.
+        """
+    observed_at git:6035a82819a563534f1e9b90a114c713fc32329a
+    about "WSL"
     author "codex"
     created_at 2026-12-19
 }

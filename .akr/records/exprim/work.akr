@@ -213,6 +213,46 @@ record exprim.jp2.kodak-encoder-profile/1 : work {
     author "Joe King"
 }
 
+record exprim.jp2.lossy-encoder-parity/1 : work {
+    title "Match OpenJPEG lossy encoding throughput and quality at equal size"
+    state proposed
+    scope [ path "codecs/jp2lam/**", path "docs/benchmarks/jp2lam-encoder-*" ]
+    intent """
+        Close the remaining lossy encoding gaps across the Kodak rate ladder and verify on independent images without weakening interoperability, byte caps or fidelity. Leave lossless behavior unchanged.
+        """
+    trace [
+        "The merge left codec sources identical to iteration five despite stale profile watches. Recreate timings on one host and freeze the merged encoder as control.",
+        "Prior sweeps lost fidelity with coarser steps. First measure which fine-precision Tier-1 passes never reach packet output, then bound work before entropy coding.",
+        "The isolated trace exactly reproduced all 120 baseline Kodak streams. At four bpp Tier-1 produced 522600 bytes per image and PCRD retained 195664, leaving scope for prefix coding.",
+        "The conservative three-byte MQ allowance protects against pending bits but spends scarce budget. Use the saved pass interval to prove shorter one-filled prefixes and verify decoded decisions.",
+        "Dropping four low planes indiscriminately cost up to 3.166 SSIMULACRA2 points. Three through two bpp and two at four bpp reduced work substantially with negligible Kodak loss.",
+        "Shorter MQ prefixes alone raised matched-size mean PSNR above OpenJPEG at all five rates, but Kodak SSIMULACRA2 still trailed at one and four bpp.",
+        "A shared fine quantizer plus truncated passes removes two chroma QCCs. The saved 76 header bytes matter most around one bpp; test generalization and fallback before adopting."
+    ]
+    acceptance {
+        check fidelity {
+            statement """
+                Check each cap and per-image fidelity against iteration five. Compare actual bytes versus PSNR and SSIMULACRA2 against OpenJPEG including independent images. Reach equal or better quality for the size.
+                """
+            method observation
+        }
+        check regressions {
+            statement """
+                Run default and minimal tests, verify interoperability, worker determinism and lossless output invariance. Record any verification limitations.
+                """
+            method observation
+        }
+        check throughput {
+            statement """
+                Measure matched release encoding against iteration five and OpenJPEG at 0.25, 0.5, 1, 2 and 4 bpp, including one and four workers. Reach parity or faster.
+                """
+            method observation
+        }
+    }
+    after [ @exprim.jp2.encoder-parity-iterations ]
+    author "dk"
+}
+
 record exprim.jp2.mq-pass-prefix/1 : work {
     title "Repair single-segment MQ pass lengths and measure the Tier-1 planning change"
     state completed
@@ -331,6 +371,55 @@ record exprim.jp2.plane-pool/2 : work {
     implements [ @exprim.jp2.session-buffer-pool ]
     supersedes [ @exprim.jp2.plane-pool/1 ]
     supported_by [ @exprim.jp2.buffer-pool-20261127 ]
+    author "dk"
+}
+
+record exprim.jp2.single-pass-rdo/1 : work {
+    title "Drive single-layer lossy encoding from a live rate-distortion frontier"
+    state proposed
+    scope [ path "codecs/jp2lam/src/**", path "codecs/jp2lam/tests/**" ]
+    intent """
+        Minimize discarded Tier-1 work under a hard byte cap. For default-style single-tile explicit lossy targets, price exact terminations and packet headers, advance blocks on demand and write each packet once without spill or retry. Preserve bounded, styled, layered and reversible behavior.
+        """
+    trace [
+        "User extended the goal from parity to one-pass RDO. Keep the measured interval-prefix path as a fallback while replacing full-depth single-tile exact-rate coding.",
+        "A checkpoint restores the pending carry byte and MQ registers only for terminal flush. Tier-1 significance flags stay forward-only, so never resume after terminal rollback.",
+        "Exact FLUSH lengths can shrink by one byte at an unchanged output position. Price each endpoint independently and never subtract lengths as unchecked unsigned deltas.",
+        "Use wavelet-domain estimates to schedule work only. The supplied DCT fit is specific to a different transform and cannot guarantee a JPEG 2000 byte bound."
+    ]
+    acceptance {
+        check checkpoint {
+            statement """
+                Compare restored MQ terminations with fresh prefix encodes across generated decisions and real blocks. Quantify bytes saved and verify decode.
+                """
+            method observation
+        }
+        check corpus {
+            statement """
+                Compare single- and four-worker Kodak rates, caps, quality and holdouts with OpenJPEG and the merged baseline. Report residuals, and pass regression suites.
+                """
+            method observation
+        }
+        check cursor {
+            statement """
+                Verify resumable Tier-1 decisions, distortion, flags and every partial pass, including partial stripes, against the independent batch path.
+                """
+            method observation
+        }
+        check frontier {
+            statement """
+                Measure generated, retained and rejected passes, work, flushes, store and retry behavior, memory, worker equivalence and preserved fallback semantics. Enforce at most one frontier bitplane per block for hard budgets.
+                """
+            method observation
+        }
+        check header {
+            statement """
+                Compare exact header and payload accounting with emitted bytes for sparse blocks, tag trees, stuffing, pass and length transitions. Verify exact file caps and single emission.
+                """
+            method observation
+        }
+    }
+    derived_from [ @exprim.jp2.lossy-encoder-parity ]
     author "dk"
 }
 
