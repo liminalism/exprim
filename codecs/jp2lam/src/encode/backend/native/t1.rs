@@ -50,7 +50,6 @@ pub(crate) struct NativeTier1CodeBlock {
     pub zero_bitplanes: u8,
     /// Fraction of quantized coefficients that are non-zero (0.0–1.0).
     pub nonzero_fraction: f32,
-    pub coding_passes: Vec<NativeTier1Pass>,
     pub coefficients: Vec<i32>,
 }
 
@@ -135,8 +134,9 @@ pub(crate) enum NativeTier1PassCodingMode {
     Raw,
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct NativeTier1Pass {
+struct NativeTier1Pass {
     pub kind: NativeTier1PassKind,
     pub bitplane: u8,
     pub pass_index: u16,
@@ -410,7 +410,6 @@ fn analyze_codeblock_coefficients(
         (u32::BITS - max_magnitude.leading_zeros()) as u8
     };
     let zero_bitplanes = mb.saturating_sub(magnitude_bitplanes);
-    let coding_passes = plan_coding_passes(&coefficients, magnitude_bitplanes);
     let nonzero_fraction = if coefficients.is_empty() {
         0.0f32
     } else {
@@ -432,7 +431,6 @@ fn analyze_codeblock_coefficients(
         magnitude_bitplanes,
         zero_bitplanes,
         nonzero_fraction,
-        coding_passes,
         coefficients,
     }
 }
@@ -517,7 +515,8 @@ pub(crate) fn encode_codeblock_styled(
             .saturating_mul(std::mem::size_of::<i32>() + std::mem::size_of::<u16>())
             .saturating_add(sample_count / 2 + 64)
             .saturating_add(
-                block.coding_passes.len() * std::mem::size_of::<NativeEncodedTier1Pass>(),
+                coding_pass_count(block.magnitude_bitplanes)
+                    * std::mem::size_of::<NativeEncodedTier1Pass>(),
             ),
     );
     if block.magnitude_bitplanes == 0 {
@@ -545,7 +544,7 @@ pub(crate) fn encode_codeblock_styled(
 
     let causal = style.vertical_causal;
     let top = block.magnitude_bitplanes - 1;
-    let mut schedule = Vec::with_capacity(1 + 3 * usize::from(top));
+    let mut schedule = Vec::with_capacity(coding_pass_count(block.magnitude_bitplanes));
     schedule.push((NativeTier1PassKind::Cleanup, top));
     for bitplane in (0..top).rev() {
         schedule.push((NativeTier1PassKind::SignificancePropagation, bitplane));
@@ -724,7 +723,7 @@ fn encode_codeblock_single_term(block: &NativeTier1CodeBlock) -> NativeEncodedTi
     let mut flags = FlagGrid::new(block.width, block.height);
     // (kind, bitplane, newly_significant, snapshot_after, significant_before, mse_numerator)
     let mut metas: Vec<(NativeTier1PassKind, u8, usize, usize, usize, f64)> =
-        Vec::with_capacity(block.coding_passes.len());
+        Vec::with_capacity(coding_pass_count(block.magnitude_bitplanes));
     let mut significant_so_far = 0usize;
 
     let top = block.magnitude_bitplanes - 1;
@@ -1370,8 +1369,18 @@ fn encode_symbol(coder: &mut MqCoder, mode: NativeTier1PassCodingMode, ctx: u8, 
     }
 }
 
+/// The top plane has only a cleanup pass. Every lower plane has three
+/// passes, independent of which samples turn significant.
+fn coding_pass_count(magnitude_bitplanes: u8) -> usize {
+    match magnitude_bitplanes {
+        0 => 0,
+        planes => 1 + 3 * usize::from(planes - 1),
+    }
+}
+
 /// Marks the coefficients that first become significant at `bitplane` and
 /// returns how many there are.
+#[cfg(test)]
 fn mark_newly_significant(coefficients: &[i32], significant: &mut [bool], bitplane: u8) -> usize {
     // Optimized: direct loop instead of iterator chain
     let mut newly_significant = 0;
@@ -1388,6 +1397,7 @@ fn mark_newly_significant(coefficients: &[i32], significant: &mut [bool], bitpla
     newly_significant
 }
 
+#[cfg(test)]
 fn plan_coding_passes(coefficients: &[i32], magnitude_bitplanes: u8) -> Vec<NativeTier1Pass> {
     if magnitude_bitplanes == 0 {
         return Vec::new();
@@ -1484,6 +1494,19 @@ mod tests {
     use crate::plan::{BandOrientation, CodeBlockSize};
 
     #[test]
+    fn pass_count_matches_the_detailed_plan() {
+        for planes in 0..=32 {
+            let coefficient = if planes == 0 { 0 } else { 1i32 << (planes - 1) };
+            let plan = super::plan_coding_passes(&[0, coefficient], planes);
+            assert_eq!(
+                super::coding_pass_count(planes),
+                plan.len(),
+                "planes={planes}"
+            );
+        }
+    }
+
+    #[test]
     fn tier1_analysis_computes_bitplane_metadata() {
         let coefficients = NativeComponentCoefficients {
             x0: 0,
@@ -1513,22 +1536,15 @@ mod tests {
         assert_eq!(ll.blocks[0].magnitude_bitplanes, 6);
         // Mb(LL) = guard_bits - 1 + expn = 2 - 1 + 8 = 9; zero_bitplanes = 9 - 6 = 3.
         assert_eq!(ll.blocks[0].zero_bitplanes, 3);
-        assert_eq!(ll.blocks[0].coding_passes.len(), 16);
-        assert_eq!(
-            ll.blocks[0].coding_passes[0].kind,
-            NativeTier1PassKind::Cleanup
-        );
-        assert_eq!(
-            ll.blocks[0].coding_passes[0].coding_mode,
-            NativeTier1PassCodingMode::Mq
-        );
-        assert_eq!(
-            ll.blocks[0].coding_passes[0].termination,
-            NativeTier1PassTermination::TermAll
-        );
-        assert!(!ll.blocks[0].coding_passes[0].segmark);
-        assert_eq!(ll.blocks[0].coding_passes[0].bitplane, 5);
-        assert_eq!(ll.blocks[0].coding_passes[0].newly_significant, 1);
+        let passes =
+            super::plan_coding_passes(&ll.blocks[0].coefficients, ll.blocks[0].magnitude_bitplanes);
+        assert_eq!(passes.len(), 16);
+        assert_eq!(passes[0].kind, NativeTier1PassKind::Cleanup);
+        assert_eq!(passes[0].coding_mode, NativeTier1PassCodingMode::Mq);
+        assert_eq!(passes[0].termination, NativeTier1PassTermination::TermAll);
+        assert!(!passes[0].segmark);
+        assert_eq!(passes[0].bitplane, 5);
+        assert_eq!(passes[0].newly_significant, 1);
 
         let hh2 = analyzed
             .bands
@@ -1539,7 +1555,10 @@ mod tests {
         assert_eq!(hh2.blocks[0].magnitude_bitplanes, 0);
         // Empty HH band: Mb(HH) = guard_bits - 1 + expn = 2 - 1 + 10 = 11.
         assert_eq!(hh2.blocks[0].zero_bitplanes, 11);
-        assert!(hh2.blocks[0].coding_passes.is_empty());
+        assert_eq!(
+            super::coding_pass_count(hh2.blocks[0].magnitude_bitplanes),
+            0
+        );
     }
 
     #[test]
@@ -1636,10 +1655,11 @@ mod tests {
         assert_eq!(hh.blocks[0].coefficient_count, 4);
         assert_eq!(hh.blocks[0].max_magnitude, 28);
         assert_eq!(hh.blocks[0].magnitude_bitplanes, 5);
-        assert_eq!(hh.blocks[0].coding_passes.len(), 13);
+        let passes =
+            super::plan_coding_passes(&hh.blocks[0].coefficients, hh.blocks[0].magnitude_bitplanes);
+        assert_eq!(passes.len(), 13);
         assert_eq!(
-            hh.blocks[0]
-                .coding_passes
+            passes
                 .iter()
                 .filter(|pass| pass.kind == NativeTier1PassKind::SignificancePropagation)
                 .count(),
