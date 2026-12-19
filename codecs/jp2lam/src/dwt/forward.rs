@@ -24,12 +24,8 @@ pub(super) fn transform<T: Copy + Default>(
             let pitch = columns.min(w - x);
             let band = &mut scratch[..h * pitch];
             let (low, high) = band.split_at_mut(low_rows * pitch);
-            for (rows, parity) in [(&mut *low, !y_even), (&mut *high, y_even)] {
-                for (i, dst) in rows.chunks_exact_mut(pitch).enumerate() {
-                    let start = (2 * i + usize::from(parity)) * stride + x;
-                    dst.copy_from_slice(&data[start..start + pitch]);
-                }
-            }
+            gather_rows(&data[x..], stride, low, pitch, !y_even);
+            gather_rows(&data[x..], stride, high, pitch, y_even);
             lift(low, high, pitch, y_even);
             for (i, src) in band.chunks_exact(pitch).enumerate() {
                 let start = i * stride + x;
@@ -40,17 +36,29 @@ pub(super) fn transform<T: Copy + Default>(
         let line = &mut scratch[..w];
         for row in data.chunks_exact_mut(stride).take(h) {
             let (low, high) = line.split_at_mut((w + usize::from(x_even)) / 2);
-            for (dst, parity) in [(&mut *low, !x_even), (&mut *high, x_even)] {
-                for (v, &sample) in dst
-                    .iter_mut()
-                    .zip(row[usize::from(parity)..w].iter().step_by(2))
-                {
-                    *v = sample;
-                }
-            }
+            gather_samples(&row[..w], low, !x_even);
+            gather_samples(&row[..w], high, x_even);
             lift(low, high, 1, x_even);
             row[..w].copy_from_slice(line);
         }
+    }
+}
+
+#[inline]
+fn gather_rows<T: Copy>(data: &[T], stride: usize, rows: &mut [T], pitch: usize, odd: bool) {
+    for (i, dst) in rows.chunks_exact_mut(pitch).enumerate() {
+        let start = (2 * i + usize::from(odd)) * stride;
+        dst.copy_from_slice(&data[start..start + pitch]);
+    }
+}
+
+#[inline]
+fn gather_samples<T: Copy>(row: &[T], dst: &mut [T], odd: bool) {
+    for (v, &sample) in dst
+        .iter_mut()
+        .zip(row[usize::from(odd)..].iter().step_by(2))
+    {
+        *v = sample;
     }
 }
 
