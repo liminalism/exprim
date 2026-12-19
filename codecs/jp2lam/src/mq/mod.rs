@@ -496,16 +496,30 @@ impl MqCoder {
         self.take_bytes()
     }
 
-    #[inline]
+    #[inline(always)]
     fn renorme(&mut self) {
-        while (self.a & 0x8000) == 0 {
-            self.a <<= 1;
-            self.c <<= 1;
-            self.ct -= 1;
-            if self.ct == 0 {
-                self.byteout();
-            }
+        // A is a nonzero 16-bit interval. Move its top bit to bit 15.
+        let shift = self.a.leading_zeros() - 16;
+        self.a <<= shift;
+        if shift < self.ct {
+            self.c <<= shift;
+            self.ct -= shift;
+        } else {
+            self.renorm_byteout(shift);
         }
+    }
+
+    #[inline(never)]
+    fn renorm_byteout(&mut self, mut shift: u32) {
+        // BYTEOUT handles carry propagation and may reload CT with seven
+        // instead of eight. Never shift past that boundary in one step.
+        while shift >= self.ct {
+            shift -= self.ct;
+            self.c <<= self.ct;
+            self.byteout();
+        }
+        self.c <<= shift;
+        self.ct -= shift;
     }
 
     fn setbits(&mut self) {

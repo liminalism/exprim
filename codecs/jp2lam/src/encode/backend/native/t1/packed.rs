@@ -1,7 +1,5 @@
 //! Annex D default MQ passes. The styled encoder retains the general scan.
-use super::{
-    MqCoder, NativeTier1CodeBlock, T1_CTXNO_AGG, T1_CTXNO_UNI, mr_mse_delta, sig_mse_delta,
-};
+use super::{MqCoder, T1_CTXNO_AGG, T1_CTXNO_UNI, mr_mse_delta, sig_mse_delta};
 use crate::tier1::consts::T1_SIGMA_NEIGHBOURS;
 use crate::tier1::helpers::{magnitude_context, orientation_index};
 use crate::tier1::luts::{LUT_CTXNO_ZC, LUT_SC_CTX_SPB};
@@ -9,6 +7,42 @@ use crate::tier1::stripe::{
     StripeFlags, T1_MU_0, T1_PI_0, T1_PI_ALL, T1_SIGMA_THIS, mark_significant_const,
     refinement_samples, sign_lut_index_const, significance_candidates,
 };
+
+// For bitplanes 0..=19 every squared midpoint error is below 2^40
+// and a legal block has at most 4096 samples. Both the original f64
+// deltas and their sum are exact, including quarter-unit intermediates.
+// Preserve the original rounding order above this range.
+#[derive(Default)]
+struct Distortion {
+    exact: i64,
+    wide: f64,
+}
+
+impl Distortion {
+    #[inline(always)]
+    fn add<const REFINEMENT: bool>(&mut self, mag: u32, one: u32) {
+        if one >= 1 << 20 {
+            self.wide += if REFINEMENT {
+                mr_mse_delta(mag, one)
+            } else {
+                sig_mse_delta(mag, one)
+            };
+            return;
+        }
+        let x = if REFINEMENT {
+            i64::from(mag & (2 * one - 1)) - i64::from(one)
+        } else {
+            i64::from(mag)
+        };
+        let y = i64::from(mag & (one - 1)) - i64::from(one >> 1);
+        // (x + 0.5)^2 - (y + 0.5)^2
+        self.exact += (x - y) * (x + y + 1);
+    }
+
+    fn total(self) -> f64 {
+        self.wide + self.exact as f64
+    }
+}
 
 pub(super) struct Packed {
     columns: Vec<[u32; 4]>,
@@ -29,12 +63,53 @@ impl Packed {
         }
     }
 
-    pub(super) fn reset(&mut self, block: &NativeTier1CodeBlock) {
+    pub(super) fn load(
+        &mut self,
+        src: &super::NativeComponentCoefficients,
+        rect: &super::CodeBlockRect,
+    ) -> (u32, usize) {
+        let width = (rect.x1 - rect.x0) as usize;
+        let height = (rect.y1 - rect.y0) as usize;
+        self.width = width;
+        self.height = height;
+        self.lut = &LUT_CTXNO_ZC[orientation_index(rect.band)];
+        self.columns.resize(width * height.div_ceil(4), [0; 4]);
+        let mut max = [0u32; 4];
+        let mut nnz = [0usize; 4];
+        for (k, stripe) in self.columns.chunks_exact_mut(width).enumerate() {
+            let rows = (height - 4 * k).min(4);
+            let start = (rect.y0 as usize + 4 * k) * src.width + rect.x0 as usize;
+            let row = |i: usize| {
+                let offset = start + i.min(rows - 1) * src.width;
+                &src.data[offset..offset + width]
+            };
+            let (a, b, c, d) = (row(0), row(1), row(2), row(3));
+            for (x, col) in stripe.iter_mut().enumerate() {
+                let mut samples = [a[x], b[x], c[x], d[x]];
+                samples[rows..].fill(0);
+                for i in 0..4 {
+                    let value = samples[i];
+                    let mag = value.unsigned_abs();
+                    max[i] = max[i].max(mag);
+                    nnz[i] += usize::from(mag != 0);
+                    col[i] = mag | (value as u32 & (1 << 31));
+                }
+            }
+        }
+        (*max.iter().max().unwrap(), nnz.iter().sum())
+    }
+
+    pub(super) fn reset_flags(&mut self) {
+        self.flags.reset(self.width, self.height);
+    }
+
+    #[cfg(test)]
+    pub(super) fn reset(&mut self, block: &super::NativeTier1CodeBlock) {
         let (width, height) = (block.width, block.height);
         self.width = width;
         self.height = height;
         self.lut = &LUT_CTXNO_ZC[orientation_index(block.band)];
-        self.flags.reset(width, height);
+
         let columns = &mut self.columns;
         // Unused rows of a partial stripe are masked in every pass.
         columns.resize(width * height.div_ceil(4), [0; 4]);
@@ -59,7 +134,7 @@ impl Packed {
             one: 1 << bp,
             lut: self.lut,
             count: 0,
-            mse: 0.0,
+            mse: Distortion::default(),
         };
         let stride = self.flags.stride();
         let flags = self.flags.words_mut();
@@ -72,15 +147,21 @@ impl Packed {
                 south: &mut rest[..stride],
                 rows: (self.height - 4 * k).min(4),
             };
-            for (x, col) in columns.iter().enumerate() {
-                pass.column::<M, SP>(&mut stripe, x, col);
+            if SP && stripe.rows == 4 {
+                for (x, col) in columns.iter().enumerate() {
+                    pass.column::<M, true, true>(&mut stripe, x, col);
+                }
+            } else {
+                for (x, col) in columns.iter().enumerate() {
+                    pass.column::<M, SP, false>(&mut stripe, x, col);
+                }
             }
         }
-        (pass.count, pass.mse)
+        (pass.count, pass.mse.total())
     }
 
     pub(super) fn refine<const M: bool>(&mut self, mq: &mut MqCoder, bp: u8) -> f64 {
-        let mut mse = 0.0;
+        let mut mse = Distortion::default();
         let one = 1 << bp;
         let stride = self.flags.stride();
         let words = self.flags.words_mut()[stride..].chunks_exact_mut(stride);
@@ -97,7 +178,7 @@ impl Packed {
                 *word |= active * T1_MU_0;
             }
         }
-        mse
+        mse.total()
     }
 }
 
@@ -108,7 +189,7 @@ fn refine_row<const M: bool, const ROW: usize>(
     col: &[u32; 4],
     active: u32,
     one: u32,
-    mse: &mut f64,
+    mse: &mut Distortion,
 ) {
     let shift = 3 * ROW;
     if active & (1 << shift) == 0 {
@@ -118,7 +199,7 @@ fn refine_row<const M: bool, const ROW: usize>(
     let ctx = magnitude_context(local & T1_SIGMA_NEIGHBOURS != 0, local & T1_MU_0 != 0);
     mq.encode_with_ctx(ctx, u8::from(col[ROW] & one != 0));
     if M {
-        *mse += mr_mse_delta(col[ROW] & 0x7fff_ffff, one);
+        mse.add::<true>(col[ROW] & 0x7fff_ffff, one);
     }
 }
 
@@ -134,12 +215,12 @@ struct Pass<'a> {
     one: u32,
     lut: &'static [u8; 512],
     count: usize,
-    mse: f64,
+    mse: Distortion,
 }
 
 impl Pass<'_> {
     #[inline(always)]
-    fn column<const M: bool, const SP: bool>(
+    fn column<const M: bool, const SP: bool, const FULL: bool>(
         &mut self,
         s: &mut Stripe<'_>,
         x: usize,
@@ -162,15 +243,15 @@ impl Pass<'_> {
             self.mq.encode_with_ctx(T1_CTXNO_UNI, (first & 1) as u8);
             run = Some(first);
         }
-        self.row::<M, SP, 0>(s, x, &mut word, col[0], run);
-        self.row::<M, SP, 1>(s, x, &mut word, col[1], run);
-        self.row::<M, SP, 2>(s, x, &mut word, col[2], run);
-        self.row::<M, SP, 3>(s, x, &mut word, col[3], run);
+        self.row::<M, SP, FULL, 0>(s, x, &mut word, col[0], run);
+        self.row::<M, SP, FULL, 1>(s, x, &mut word, col[1], run);
+        self.row::<M, SP, FULL, 2>(s, x, &mut word, col[2], run);
+        self.row::<M, SP, FULL, 3>(s, x, &mut word, col[3], run);
         s.mid[x + 1] = if SP { word } else { word & !T1_PI_ALL };
     }
 
     #[inline(always)]
-    fn row<const M: bool, const SP: bool, const ROW: usize>(
+    fn row<const M: bool, const SP: bool, const FULL: bool, const ROW: usize>(
         &mut self,
         s: &mut Stripe<'_>,
         x: usize,
@@ -178,7 +259,7 @@ impl Pass<'_> {
         sample: u32,
         run: Option<usize>,
     ) {
-        if ROW >= s.rows || run.is_some_and(|first| ROW < first) {
+        if (!FULL && ROW >= s.rows) || run.is_some_and(|first| ROW < first) {
             return;
         }
         // Read the updated word for each row. Earlier samples in this
@@ -206,7 +287,7 @@ impl Pass<'_> {
         mark_significant_const::<false, ROW>(s.north, s.mid, s.south, x, word, sign);
         self.count += 1;
         if M {
-            self.mse += sig_mse_delta(sample & 0x7fff_ffff, self.one);
+            self.mse.add::<false>(sample & 0x7fff_ffff, self.one);
         }
     }
 }

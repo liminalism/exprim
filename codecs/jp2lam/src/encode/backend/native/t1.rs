@@ -52,6 +52,7 @@ pub(crate) struct NativeTier1CodeBlock {
     pub zero_bitplanes: u8,
     /// Fraction of quantized coefficients that are non-zero (0.0–1.0).
     pub nonzero_fraction: f32,
+    /// Empty when a default-style worker already holds packed columns.
     pub coefficients: Vec<i32>,
 }
 
@@ -320,20 +321,14 @@ where
     let mut encoded: Vec<_> = jobs
         .par_iter()
         .map_init(Worker::default, |worker, &(band, planes, rect)| {
-            pack_codeblock_coefficients_into(coefficients, &rect, &mut worker.samples);
-            let analyzed = analyze_codeblock_coefficients(
-                rect.tile_index,
-                rect.resolution,
-                rect.band,
+            let block = encode_rect(
+                coefficients,
+                &rect,
                 planes,
-                rect.x0 as usize,
-                rect.y0 as usize,
-                rect.x1 as usize,
-                rect.y1 as usize,
-                std::mem::take(&mut worker.samples),
+                style,
+                measure_distortion,
+                worker,
             );
-            let block = encode_with_worker(&analyzed, style, measure_distortion, worker);
-            worker.samples = analyzed.coefficients;
             (rect.block_id, band, block)
         })
         .collect();
@@ -365,6 +360,52 @@ pub(crate) fn encode_component_coefficients_with(
         code_block_size,
         |_, band| band_max_bitplanes(precision, guard_bits, band),
     )
+}
+
+fn encode_rect(
+    coefficients: &NativeComponentCoefficients,
+    rect: &CodeBlockRect,
+    planes: u8,
+    style: CodeBlockStyle,
+    measure: bool,
+    worker: &mut Worker,
+) -> NativeEncodedTier1CodeBlock {
+    if style == CodeBlockStyle::default() {
+        let packed = worker.packed.get_or_insert_with(packed::Packed::new);
+        let (max, nnz) = packed.load(coefficients, rect);
+        // The sign bit is unavailable for the magnitude of i32::MIN.
+        if max <= i32::MAX as u32 {
+            let block = block_from_stats(
+                rect.tile_index,
+                rect.resolution,
+                rect.band,
+                planes,
+                rect.x0 as usize,
+                rect.y0 as usize,
+                rect.x1 as usize,
+                rect.y1 as usize,
+                Vec::new(),
+                max,
+                nnz,
+            );
+            return encode_with_worker(&block, style, measure, worker);
+        }
+    }
+    pack_codeblock_coefficients_into(coefficients, rect, &mut worker.samples);
+    let analyzed = analyze_codeblock_coefficients(
+        rect.tile_index,
+        rect.resolution,
+        rect.band,
+        planes,
+        rect.x0 as usize,
+        rect.y0 as usize,
+        rect.x1 as usize,
+        rect.y1 as usize,
+        std::mem::take(&mut worker.samples),
+    );
+    let block = encode_with_worker(&analyzed, style, measure, worker);
+    worker.samples = analyzed.coefficients;
+    block
 }
 
 fn pack_codeblock_coefficients_into(
@@ -416,23 +457,49 @@ fn analyze_codeblock_coefficients(
     y1: usize,
     coefficients: Vec<i32>,
 ) -> NativeTier1CodeBlock {
+    let (max, nnz) = (PRIMITIVES.analyze.i32_max_magnitude_and_nnz)(&coefficients);
+    block_from_stats(
+        tile_index,
+        resolution,
+        band,
+        mb,
+        x0,
+        y0,
+        x1,
+        y1,
+        coefficients,
+        max,
+        nnz,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn block_from_stats(
+    tile_index: u16,
+    resolution: u8,
+    band: BandOrientation,
+    mb: u8,
+    x0: usize,
+    y0: usize,
+    x1: usize,
+    y1: usize,
+    coefficients: Vec<i32>,
+    max_magnitude: u32,
+    nonzero_count: usize,
+) -> NativeTier1CodeBlock {
     let width = x1 - x0;
     let height = y1 - y0;
-
-    // Fuse max_magnitude and nonzero_count into a single primitive scan.
-    let (max_magnitude, nonzero_count) =
-        (PRIMITIVES.analyze.i32_max_magnitude_and_nnz)(&coefficients);
-
+    let coefficient_count = width * height;
     let magnitude_bitplanes = if max_magnitude == 0 {
         0
     } else {
         (u32::BITS - max_magnitude.leading_zeros()) as u8
     };
     let zero_bitplanes = mb.saturating_sub(magnitude_bitplanes);
-    let nonzero_fraction = if coefficients.is_empty() {
+    let nonzero_fraction = if coefficient_count == 0 {
         0.0f32
     } else {
-        nonzero_count as f32 / coefficients.len() as f32
+        nonzero_count as f32 / coefficient_count as f32
     };
 
     NativeTier1CodeBlock {
@@ -445,7 +512,7 @@ fn analyze_codeblock_coefficients(
         y1,
         width,
         height,
-        coefficient_count: coefficients.len(),
+        coefficient_count,
         max_magnitude,
         magnitude_bitplanes,
         zero_bitplanes,
@@ -777,7 +844,11 @@ fn encode_codeblock_single_term<const MEASURE: bool>(
     let estimated_capacity = (block.width * block.height) / 2 + 64;
     let mut coder = MqCoder::with_output(std::mem::take(&mut worker.output), estimated_capacity);
     let packed = worker.packed.get_or_insert_with(packed::Packed::new);
-    packed.reset(block);
+    #[cfg(test)]
+    if !block.coefficients.is_empty() {
+        packed.reset(block);
+    }
+    packed.reset_flags();
     // (kind, bitplane, newly_significant, snapshot_after, significant_before, mse_numerator)
     let mut metas: Vec<(NativeTier1PassKind, u8, usize, usize, usize, f64)> =
         Vec::with_capacity(coding_pass_count(block.magnitude_bitplanes));
@@ -1573,7 +1644,7 @@ mod tests {
                 }
             })
             .collect();
-        data[0] = -1025;
+        data[0] = if density == 23 { -(1 << 22) } else { -1025 };
         let block = super::analyze_codeblock_coefficients(0, 0, band, 18, 0, 0, w, h, data);
         let style = CodeBlockStyle::default();
         let mut expected = super::encode_general(&block, style);
@@ -1594,6 +1665,32 @@ mod tests {
             super::encode_codeblock_styled(&block, style, true),
             expected
         );
+        let source = super::NativeComponentCoefficients {
+            x0: 0,
+            y0: 0,
+            width: w,
+            height: h,
+            levels: 0,
+            data: block.coefficients.clone(),
+        };
+        let rect = super::CodeBlockRect {
+            tile_index: 0,
+            block_id: 0,
+            component: 0,
+            resolution: 0,
+            band,
+            precinct_index: 0,
+            x0: 0,
+            y0: 0,
+            x1: w as u32,
+            y1: h as u32,
+        };
+        let mut worker = super::Worker::default();
+        assert_eq!(
+            super::encode_rect(&source, &rect, 18, style, true, &mut worker),
+            expected
+        );
+        assert_eq!(worker.samples.capacity(), 0);
         for pass in &mut expected.passes {
             pass.mse_numerator = 0.0;
         }
