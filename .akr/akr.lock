@@ -5,7 +5,7 @@ build {
     tool "akr 0.8.5"
     grammar "0.1"
     vocabulary "0.3"
-    source_graph "sha256:ab06a6dfafac8f33073de5f5b014e7d6b48fa5cf92c62ae112ca3ec30a8b8cdd"
+    source_graph "sha256:fc96745f569f93f00b9e85a91eef5d940fdb45e135340ca3bf9d51dd200d4088"
 }
 
 source ".akr/project.akr" {
@@ -19,18 +19,18 @@ source ".akr/records/exprim/decisions.akr" {
 }
 
 source ".akr/records/exprim/evidence.akr" {
-    hash "sha256:78f00d1ca0bc282e6692be6495ac635479e87315a2d7723089f46ff6782b126e"
-    records 23
+    hash "sha256:3182df67d643ce99b6cd7b9fdab81d039b6fbd5e24543d3b0b8033696cfb097a"
+    records 25
 }
 
 source ".akr/records/exprim/observations.akr" {
-    hash "sha256:5c39126639f6b1cb47095959cca2d6851f414527a1eacfbeabccfcd02eb32ef8"
-    records 29
+    hash "sha256:259fc1ac267177a830928d6d1c41fdf6d81cd45e6cc75de50f9b1d709920bae2"
+    records 31
 }
 
 source ".akr/records/exprim/papercuts.akr" {
-    hash "sha256:a8d14cb17269f56f5c4940b1ff38269545adab29b82c0bf29f77bdfa3a3cf8dd"
-    records 41
+    hash "sha256:9f56887eda3314b8a23ff95249c7af42c3cc7b9039757d9cefe27ecd94caedc5"
+    records 46
 }
 
 source ".akr/records/exprim/policies.akr" {
@@ -44,8 +44,8 @@ source ".akr/records/exprim/questions.akr" {
 }
 
 source ".akr/records/exprim/work.akr" {
-    hash "sha256:67d6f8735d8f9494cb8f2af8316af8f94e754de927b12710557ec42cbb4429da"
-    records 37
+    hash "sha256:936b55ade502a5447c6ee55bd00a2702ff49bef88dcb5633a220f15851662d08"
+    records 38
 }
 
 resolution @exprim.jbig2.ffi-facade/1 {
@@ -56,8 +56,8 @@ resolution @exprim.jbig2.ffi-facade/1 {
 
 resolution @exprim.jp2.encoder-parity-iterations/1 {
     slot supported_by
-    to @exprim.jp2.kodak-encoder-hotspots/1
-    hash "sha256:9b0aaa5e93e855dfab52ab5a19aab3d4a802528466a6a4e8b4f4c665449ae30e"
+    to @exprim.jp2.kodak-encoder-hotspots/2
+    hash "sha256:5d19cd89f373ef9c9b46d23a7059cab48b9e9cbd38754a9f0f75738c4c50c4cc"
 }
 
 resolution @exprim.jp2.kodak-encoder-hotspots/1 {
@@ -380,6 +380,16 @@ seal @exprim.evidence.jp2-openjpeg-encode-20261219/1 {
     hash "sha256:ed6bb15f29985404d59a0d77c108fe99435d517415578f5be915e933987e36f1"
 }
 
+seal @exprim.evidence.jp2lam-five-comparison/1 {
+    state verified
+    hash "sha256:04d9d50d27c04ce25ae283fb07ca3d0aee2033ccd5fbc4d6b9b05024eb13463f"
+}
+
+seal @exprim.evidence.jp2lam-five-profiles/1 {
+    state verified
+    hash "sha256:5f4392a0666fae12a5b5998d9a78a6e79861da027f75fcb2af451e1b5d3680aa"
+}
+
 seal @exprim.evidence.jp2lam-input-and-lifts/1 {
     state verified
     hash "sha256:f3a7045ed1f2330434a7323596683c32aba12111f64aebf914434ac024db6c37"
@@ -485,14 +495,24 @@ seal @exprim.jp2.encoder-input-and-lifts/1 {
     hash "sha256:372b7a5f15f03865d6f4c5c51470f5401d43a89570d79ff724140808ca820510"
 }
 
+seal @exprim.jp2.encoder-iteration-five/1 {
+    state completed
+    hash "sha256:eceecd329d70ee17b64c45cc6666f0f8481d07a243d8938a2c00af6fdd9736e1"
+}
+
 seal @exprim.jp2.encoder-parity-iterations/1 {
     state completed
     hash "sha256:36bcddfd1b9cef89cd8680af76dc1b7b638e20951ec52989d4941f7280edfd3f"
 }
 
 seal @exprim.jp2.kodak-encoder-hotspots/1 {
+    state superseded
+    hash "sha256:479e943e1687368e91ef6ca3968adacb80bde6567b7d90e3b93e26aff684cbcb"
+}
+
+seal @exprim.jp2.kodak-encoder-hotspots/2 {
     state verified
-    hash "sha256:9b0aaa5e93e855dfab52ab5a19aab3d4a802528466a6a4e8b4f4c665449ae30e"
+    hash "sha256:5d19cd89f373ef9c9b46d23a7059cab48b9e9cbd38754a9f0f75738c4c50c4cc"
 }
 
 seal @exprim.jp2.kodak-encoder-profile/1 {
@@ -511,8 +531,13 @@ seal @exprim.jp2.openjpeg-throughput-baseline-20261219/1 {
 }
 
 seal @exprim.jp2.openjpeg-throughput-observation-20261219/1 {
+    state superseded
+    hash "sha256:e499038bf37f4fe61f26e429a71bcc8a394ac76ef132bd0db6354797335c6f27"
+}
+
+seal @exprim.jp2.openjpeg-throughput-observation-20261219/2 {
     state verified
-    hash "sha256:b4c8345c99b29e5eed76e41e91ae7c1b933b795f0670967cbbc26423354b6947"
+    hash "sha256:38256c78771af4d5d3ce602573cd19be5b02dbd0927b55081d98c4c2515b225c"
 }
 
 seal @exprim.jp2.plane-pool/1 {
@@ -695,6 +720,11 @@ seal @exprim.papercut.akr-change-begin-related-decision-rejects-non/2 {
     hash "sha256:086d3859f57072c4eadaf5d9139bf02b7952c8427f3212df06d898bbdf15d71e"
 }
 
+seal @exprim.papercut.akr-prepare-required-a-primary-work-record-for/1 {
+    state verified
+    hash "sha256:3e8b11e881a0e38617c722f7fa6d11b00d25fafeb8605c9667955c0bcbe7d3e7"
+}
+
 seal @exprim.papercut.akr-propose-uses-a-specific-body-file-flag-not/1 {
     state verified
     hash "sha256:e156a1445c24930d30f51fc75f9d09c48a472ae3c7d29f6112630216eb309ac8"
@@ -723,6 +753,11 @@ seal @exprim.papercut.akr-start-takes-the-task-string-positionally/1 {
 seal @exprim.papercut.akr-start-takes-the-task-string-positionally/2 {
     state verified
     hash "sha256:48ae3a91f6b5132deb0aa82a1bc6c8612b1bfefdaa01d3f423669c55c21d2750"
+}
+
+seal @exprim.papercut.an-archived-jp2lam-checkout-omits-its/1 {
+    state verified
+    hash "sha256:e640e6bd8d09787330e9c02c158857a246fc7e8c87b25180f9890921e59c9a2c"
 }
 
 seal @exprim.papercut.assumed-exprim-image-decodedformat-grayalpha8/1 {
@@ -768,6 +803,11 @@ seal @exprim.papercut.forcing-spill-in-the-exact-rate-compatibility/1 {
 seal @exprim.papercut.jp2lam-inspect-jp2-with-limits-returns-jp2lam/1 {
     state verified
     hash "sha256:3099087bc60e6226010e739087829cc46bacdcd26d1865ff3dec3acc3dc65a8c"
+}
+
+seal @exprim.papercut.knowledge-context-calls-the-record-identifier/1 {
+    state verified
+    hash "sha256:0ed2865ce011789ff4cc6c1bf12a27ae06d270830b0fcbad58fd03b552f09cf4"
 }
 
 seal @exprim.papercut.powershell-5-1-array-splatting-featargs-before/1 {
@@ -845,9 +885,19 @@ seal @exprim.papercut.the-pair-py-comparison-harness-overwrites-the/1 {
     hash "sha256:8f75ef063e46655a0be799bb2b0c3f112491d6df419026ff487dced9efebcacd"
 }
 
+seal @exprim.papercut.the-scratch-benchmark-driver-shifts-positional/1 {
+    state verified
+    hash "sha256:09339c0d23c0abfb0a1c8480648b3bc483ed0700b047ad5e8c06b2c95140e091"
+}
+
 seal @exprim.papercut.the-scratch-evidence-recorder-used-method-for/1 {
     state verified
     hash "sha256:80e60281a847da2e18ca3841a5894265982158df7fde244bafc4b8fe5017d164"
+}
+
+seal @exprim.papercut.the-tiled-corpus-driver-hard-coded-five/1 {
+    state verified
+    hash "sha256:5752ac370365715c0205ab7a5862593b1cbd4c6b693d9bee8464553df306260d"
 }
 
 seal @exprim.papercut.while-locating-native-dwt-dispatch-the-x86/1 {

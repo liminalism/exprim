@@ -241,7 +241,7 @@ record exprim.jp2.buffer-pool-20261127/3 : observation {
 
 record exprim.jp2.kodak-encoder-hotspots/1 : observation {
     title "Excess precision multiplies Tier-1 work at 1 bpp and per-block costs dominate lossless"
-    state verified
+    state superseded
     scope [ path "codecs/jp2lam/**" ]
     statement """
         24 Kodak images at 1 bpp use quality 99 internally, 1/32 base quantization step. About five extra magnitude planes per block drive 2.27 times as many passes as OpenJPEG. At matching pass counts jp2lam Tier-1 still costs about twice as much. Single-worker significance propagation, cleanup and refinement account for 42.9%, 20.7%, 13.5% of lossless CPU samples and 35.1%, 16.3%, 29.7% of lossy. MQ coding is nested. Pass planning consumes another 8.4% and 7.4%. Lossless reversible input preparation reloads three channels for each output. The 20.2 exact-rate probes cost about 15 ms at either worker count. OpenJPEG leads at stock settings by median 1.06 dB PSNR and 6.48 SSIMULACRA2 points.
@@ -253,9 +253,29 @@ record exprim.jp2.kodak-encoder-hotspots/1 : observation {
     author "Joe King"
 }
 
+record exprim.jp2.kodak-encoder-hotspots/2 : observation {
+    title "Tier-1 and MQ dominate the remaining Kodak encoder work"
+    state verified
+    scope [ path "codecs/jp2lam/src/**" ]
+    statement """
+        On Kodak at one worker, the default Tier-1 block encoder accounted for 86.2% and 88.3% of inclusive CPU samples on 6736433 at 1 and 4 bpp. After batched MQ shifts, packed block analysis and selective chroma quantization those shares were 83.6% and 83.9%. MQ symbol encoding accounted for 44.9% and 43.9% and includes renormalization. The exact-rate search accounted for 2.0% and 2.4%. The two lowest chroma bitplanes at resolution five contributed no retained passes at 1, 2 or 4 bpp across 40 images. CPU timer sampling used 1413 and 1899 stacks before and 1324 and 1730 after. The later profiles preceded the small-budget QCC guard, which does not affect these Kodak cases.
+        """
+    observed_at git:84c668ae6439e3fd5c2f09d329e9ec0378559be8
+    method instrumented
+    watches [
+        "codecs/jp2lam/src/encode/**",
+        "codecs/jp2lam/src/mq/**",
+        "codecs/jp2lam/src/plan/**",
+        "codecs/jp2lam/src/dwt/**"
+    ]
+    supersedes [ @exprim.jp2.kodak-encoder-hotspots/1 ]
+    supported_by [ @exprim.evidence.jp2lam-five-profiles/1 ]
+    author "Joe King"
+}
+
 record exprim.jp2.openjpeg-throughput-observation-20261219/1 : observation {
     title "jp2lam 0.4.2 trails OpenJPEG at encoding and leads at packed decoding"
-    state verified
+    state superseded
     scope [ path "codecs/jp2lam/**" ]
     statement """
         For single-tile 8-bit JP2 on AMD EPYC 9V74, jp2lam 0.4.2 took 2.05–3.20 times OpenJPEG 2.5.4 lossless encode time and 4.11–6.30 times its target-rate encode time in corpus aggregates. At the nominal 1 bpp target, Kodak sizes were within 0.2% and OpenJPEG led by a median paired 1.06 dB PSNR. Both decoders reconstructed every lossless fixture exactly. A warm jp2lam decoder session writing packed 8-bit pixels used 72–82% of OpenJPEG wall time with one worker and 39–69% with four workers across matched codestreams. The timing includes OpenJPEG decoder setup and packing. The source corpus consists of 24 Kodak photos, nine grayscale scikit-image images, and three rasterized repository PDF fixtures.
@@ -268,6 +288,21 @@ record exprim.jp2.openjpeg-throughput-observation-20261219/1 : observation {
         @exprim.evidence.jp2-openjpeg-decode-20261219,
         @exprim.evidence.jp2-openjpeg-encode-20261219
     ]
+    author "Joe King"
+}
+
+record exprim.jp2.openjpeg-throughput-observation-20261219/2 : observation {
+    title "Kodak encoding and matched packed decoding versus OpenJPEG 2.5.4"
+    state verified
+    scope [ path "codecs/jp2lam/src/**" ]
+    statement """
+        Kodak 24 mean per-image median ms for 6736433/84c668a/OpenJPEG 2.5.4, one worker, were 0.25 bpp 52.52/52.62/52.72, 0.5 bpp 54.16/54.63/55.84, 1 bpp 75.30/65.88/54.32, 2 bpp 99.67/85.18/54.36, 4 bpp 100.97/85.06/54.87. Four workers at 1 bpp took 28.02/26.29/20.85 ms. Lossless took 72.44/69.88/77.54 and 23.61/23.02/26.99 ms at one and four workers. Nine interleaved rounds at 1 bpp and three elsewhere after a warmup. At 1, 2 and 4 bpp mean PSNR (dB) and SSIMULACRA2 for the final encoder/OpenJPEG were 35.970/35.978 and 65.937/65.934, 40.789/40.791 and 82.953/82.659, 47.058/47.057 and 93.008/92.423. Single-worker peak process KiB at 1 bpp was 38852/35856/41864. Across both producers' lossless and 1 bpp Kodak files, jp2lam packed RGB8 decode took 0.39 to 0.83 times OpenJPEG time with one and four workers (three rounds). jp2lam reused a session and OpenJPEG included codec setup and packing. All lossless pixels agreed.
+        """
+    observed_at git:84c668ae6439e3fd5c2f09d329e9ec0378559be8
+    method instrumented
+    watches [ "codecs/jp2lam/src/**" ]
+    supersedes [ @exprim.jp2.openjpeg-throughput-observation-20261219/1 ]
+    supported_by [ @exprim.evidence.jp2lam-five-comparison/1 ]
     author "Joe King"
 }
 

@@ -32,6 +32,8 @@ pub(crate) struct NativePacketSequence {
 // ---------------------------------------------------------------------------
 
 struct PacketBio {
+    count_only: bool,
+    bytes: usize,
     buf: Vec<u8>,
     reg: u32,
     ct: u32,
@@ -40,6 +42,8 @@ struct PacketBio {
 impl PacketBio {
     fn new() -> Self {
         Self {
+            count_only: false,
+            bytes: 0,
             buf: Vec::new(),
             reg: 0,
             ct: 8,
@@ -49,7 +53,10 @@ impl PacketBio {
     fn byteout(&mut self) {
         self.reg = (self.reg << 8) & 0xffff;
         self.ct = if self.reg == 0xff00 { 7 } else { 8 };
-        self.buf.push((self.reg >> 8) as u8);
+        self.bytes += 1;
+        if !self.count_only {
+            self.buf.push((self.reg >> 8) as u8);
+        }
     }
 
     fn putbit(&mut self, b: u32) {
@@ -66,11 +73,15 @@ impl PacketBio {
         }
     }
 
-    fn flush(mut self) -> Vec<u8> {
+    fn finish(&mut self) {
         self.byteout();
         if self.ct == 7 {
             self.byteout();
         }
+    }
+
+    fn flush(mut self) -> Vec<u8> {
+        self.finish();
         self.buf
     }
 }
@@ -282,11 +293,16 @@ fn put_commacode(bio: &mut PacketBio, n: u32) {
 
 fn codeblock_segments(passes: &[super::t1::NativeEncodedTier1Pass]) -> Vec<(u32, u32)> {
     let mut segments = Vec::new();
+    append_segments(&mut segments, passes);
+    segments
+}
+
+fn append_segments(segments: &mut Vec<(u32, u32)>, passes: &[super::t1::NativeEncodedTier1Pass]) {
     let mut seg_len = 0u32;
     let mut seg_nump = 0u32;
 
     if passes.is_empty() {
-        return segments;
+        return;
     }
 
     let last = passes.len() - 1;
@@ -300,8 +316,6 @@ fn codeblock_segments(passes: &[super::t1::NativeEncodedTier1Pass]) -> Vec<(u32,
             seg_nump = 0;
         }
     }
-
-    segments
 }
 
 fn length_increment(numlenbits: u32, segments: &[(u32, u32)]) -> u32 {
@@ -554,12 +568,21 @@ struct BandHeaderState {
 /// Header state for every band of one (resolution, component) packet, in the
 /// band order the packets use.
 pub(crate) struct PacketHeaderState {
+    segments: Vec<(u32, u32)>,
     bands: Vec<BandHeaderState>,
 }
 
 impl PacketHeaderState {
     fn new(bands: &[Vec<HeaderBlock<'_>>]) -> Self {
         Self {
+            segments: Vec::with_capacity(
+                bands
+                    .iter()
+                    .flatten()
+                    .map(|b| b.passes.len())
+                    .max()
+                    .unwrap_or(0),
+            ),
             bands: bands
                 .iter()
                 .map(|blocks| {
@@ -612,33 +635,137 @@ fn build_layer_packet_header(
         return header;
     }
 
+    write_layer_header(&mut bio, bands, layer, state, |band_index, index, block| {
+        let start = usize::from(starts[band_index][index]).min(block.passes.len());
+        let end = usize::from(ends[band_index][index])
+            .min(block.passes.len())
+            .max(start);
+        (start, end)
+    });
+    let header = bio.flush();
+    crate::encode::counters::record_packet_header(header.len());
+    header
+}
+
+/// Header trees persist across probes, but their coding state starts fresh
+/// for every candidate. Packet order cannot affect a single layer's length.
+pub(super) struct SingleLayerProbe<'a> {
+    packets: Vec<ProbePacket<'a>>,
+}
+
+struct ProbePacket<'a> {
+    bands: Vec<Vec<HeaderBlock<'a>>>,
+    offsets: Vec<usize>,
+    state: PacketHeaderState,
+}
+
+impl<'a> SingleLayerProbe<'a> {
+    pub(super) fn new(layouts: impl Iterator<Item = &'a StoredTier1Layout>) -> Self {
+        let mut packets = Vec::new();
+        let mut offset = 0;
+        for layout in layouts {
+            let mut groups = std::collections::BTreeMap::<u8, (Vec<_>, Vec<_>)>::new();
+            for band in &layout.bands {
+                let (bands, offsets) = groups.entry(band.resolution).or_default();
+                offsets.push(offset);
+                offset += band.blocks.len();
+                bands.push(band.blocks.iter().map(HeaderBlock::from).collect());
+            }
+            for (bands, offsets) in groups.into_values() {
+                packets.push(ProbePacket {
+                    state: PacketHeaderState::new(&bands),
+                    bands,
+                    offsets,
+                });
+            }
+        }
+        Self { packets }
+    }
+
+    pub(super) fn payload_len(&mut self, selected: &[u16]) -> usize {
+        self.packets
+            .iter_mut()
+            .map(|packet| packet.len(selected))
+            .sum()
+    }
+}
+
+impl ProbePacket<'_> {
+    fn len(&mut self, selected: &[u16]) -> usize {
+        let mut body = 0;
+        for ((blocks, &offset), state) in self
+            .bands
+            .iter()
+            .zip(&self.offsets)
+            .zip(&mut self.state.bands)
+        {
+            state.inclusion.reset();
+            for node in &mut state.zero_bitplanes.nodes {
+                node.low = 0;
+                node.known = 0;
+            }
+            for (i, block) in blocks.iter().enumerate() {
+                state.blocks[i] = BlockHeaderState {
+                    included: false,
+                    lblock: 3,
+                };
+                let n = usize::from(selected[offset + i]).min(block.passes.len());
+                if n != 0 {
+                    body += block.passes[n - 1].cumulative_length;
+                }
+            }
+        }
+        if body == 0 {
+            return 1;
+        }
+        let mut bio = PacketBio::new();
+        bio.count_only = true;
+        write_layer_header(
+            &mut bio,
+            &self.bands,
+            0,
+            &mut self.state,
+            |band, index, block| {
+                let end = usize::from(selected[self.offsets[band] + index]).min(block.passes.len());
+                // The materializer drops prefixes which have no coded bytes.
+                if end == 0 || block.passes[end - 1].cumulative_length == 0 {
+                    (0, 0)
+                } else {
+                    (0, end)
+                }
+            },
+        );
+        bio.finish();
+        body + bio.bytes
+    }
+}
+
+fn write_layer_header(
+    bio: &mut PacketBio,
+    bands: &[Vec<HeaderBlock<'_>>],
+    layer: u16,
+    state: &mut PacketHeaderState,
+    range: impl Fn(usize, usize, &HeaderBlock<'_>) -> (usize, usize),
+) {
     bio.putbit(1);
     for (band_index, blocks) in bands.iter().enumerate() {
         if blocks.is_empty() {
             continue;
         }
         let band_state = &mut state.bands[band_index];
-        let pass_range = |index: usize, block: &HeaderBlock<'_>| {
-            let start = usize::from(starts[band_index][index]).min(block.passes.len());
-            let end = usize::from(ends[band_index][index])
-                .min(block.passes.len())
-                .max(start);
-            (start, end)
-        };
-
         // Every block first included in this layer must be in the inclusion
         // tag tree before any block of the band is coded: a parent node's
         // value is the minimum over its subtree, and the first leaf coded
         // under it commits that value to the stream (B.10.2).
         for (index, block) in blocks.iter().enumerate() {
-            let (start, end) = pass_range(index, block);
+            let (start, end) = range(band_index, index, block);
             if !band_state.blocks[index].included && end > start {
                 band_state.inclusion.set_value(index, i32::from(layer));
             }
         }
 
         for (index, block) in blocks.iter().enumerate() {
-            let (start, end) = pass_range(index, block);
+            let (start, end) = range(band_index, index, block);
             let new_passes = end - start;
             let block_state = &mut band_state.blocks[index];
 
@@ -649,34 +776,32 @@ fn build_layer_packet_header(
             } else {
                 band_state
                     .inclusion
-                    .encode(&mut bio, index, i32::from(layer) + 1);
+                    .encode(bio, index, i32::from(layer) + 1);
             }
             if new_passes == 0 {
                 continue;
             }
             if !block_state.included {
                 // B.10.5: zero bit-planes, only with the first inclusion.
-                band_state.zero_bitplanes.encode(&mut bio, index, 999);
+                band_state.zero_bitplanes.encode(bio, index, 999);
                 block_state.included = true;
             }
 
-            put_numpasses(&mut bio, new_passes as u32);
+            put_numpasses(bio, new_passes as u32);
 
             // B.10.7: one Lblock increment for the layer, sized for the
             // largest codeword segment it carries, then one length per segment.
-            let segments = codeblock_segments(&block.passes[start..end]);
-            let increment = length_increment(block_state.lblock, &segments);
-            put_commacode(&mut bio, increment);
+            let segments = &mut state.segments;
+            segments.clear();
+            append_segments(segments, &block.passes[start..end]);
+            let increment = length_increment(block_state.lblock, segments);
+            put_commacode(bio, increment);
             block_state.lblock += increment;
-            for (seg_len, seg_nump) in segments {
+            for &(seg_len, seg_nump) in segments.iter() {
                 bio.write_bits(seg_len, block_state.lblock + floor_log2(seg_nump));
             }
         }
     }
-
-    let header = bio.flush();
-    crate::encode::counters::record_packet_header(header.len());
-    header
 }
 
 /// The tile-0 convenience wrappers that used to sit here
@@ -1198,6 +1323,22 @@ mod tests {
             }
         }
         encoded
+    }
+
+    #[test]
+    fn counting_bio_matches_stuffed_and_terminal_bytes() {
+        for bits in 0..=64 {
+            let mut count = PacketBio::new();
+            count.count_only = true;
+            let mut real = PacketBio::new();
+            for _ in 0..bits {
+                real.putbit(1);
+                count.putbit(1);
+            }
+            count.finish();
+            assert_eq!(count.bytes, real.flush().len());
+            assert_eq!(count.buf.capacity(), 0);
+        }
     }
 
     #[test]

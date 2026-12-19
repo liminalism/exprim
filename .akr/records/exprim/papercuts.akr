@@ -81,6 +81,18 @@ record exprim.papercut.akr-change-begin-related-decision-rejects-non/2 : papercu
     created_at 2026-11-27
 }
 
+record exprim.papercut.akr-prepare-required-a-primary-work-record-for/1 : papercut {
+    title "AKR prepare required a primary work record for a history-only merge…"
+    state verified
+    statement """
+        AKR prepare required a primary work record for a history-only merge because several work records arrived together. Name the encoder iteration work when preparing that merge.
+        """
+    observed_at git:62e49e21fae382f520e03f8d9964109ba9cbe70b
+    about "akr"
+    author "codex"
+    created_at 2026-12-19
+}
+
 record exprim.papercut.akr-propose-uses-a-specific-body-file-flag-not/1 : papercut {
     title "akr propose uses a specific body-file flag (not --file), causing…"
     state verified
@@ -151,6 +163,17 @@ record exprim.papercut.akr-start-takes-the-task-string-positionally/2 : papercut
     supersedes [ @exprim.papercut.akr-start-takes-the-task-string-positionally/1 ]
     author "antigravity"
     created_at 2026-11-24
+}
+
+record exprim.papercut.an-archived-jp2lam-checkout-omits-its/1 : papercut {
+    title "An archived jp2lam checkout omits its gitignored Cargo.lock, so…"
+    state verified
+    statement """
+        An archived jp2lam checkout omits its gitignored Cargo.lock, so --locked Clippy failed until I copied the same workspace lock into the reference checkout.
+        """
+    observed_at git:cb593356151ef0388becc6a7d03dd08999f5f334
+    author "codex"
+    created_at 2026-12-19
 }
 
 record exprim.papercut.assumed-exprim-image-decodedformat-grayalpha8/1 : papercut {
@@ -257,6 +280,17 @@ record exprim.papercut.jp2lam-inspect-jp2-with-limits-returns-jp2lam/1 : papercu
     created_at 2026-11-24
 }
 
+record exprim.papercut.knowledge-context-calls-the-record-identifier/1 : papercut {
+    title "knowledge.context calls the record identifier goal rather than key as…"
+    state verified
+    statement """
+        knowledge.context calls the record identifier goal rather than key as used by knowledge.get.
+        """
+    observed_at git:6736433fa5ca47613fa84b9a7b908eda56a1f32c
+    author "codex"
+    created_at 2026-12-19
+}
+
 record exprim.papercut.powershell-5-1-array-splatting-featargs-before/1 : papercut {
     title "PowerShell 5.1 array splatting (@featArgs) before --example caused…"
     state verified
@@ -312,6 +346,18 @@ record exprim.papercut.running-cargo-clippy-all-targets-in-agent-on/1 : papercut
     observed_at git:5f683be7434a741477808a04cbbafdcb297e95d5
     author "claude"
     created_at 2026-12-01
+}
+
+record exprim.papercut.subq-rejected-a-policy-in-gitignored-project/1 : papercut {
+    title "SubQ rejected a policy in gitignored project scratch as untrusted. The…"
+    state verified
+    statement """
+        SubQ rejected a policy in gitignored project scratch as untrusted. The equivalent explicit command-line allow fence and check are available.
+        """
+    observed_at git:b6475ba971f828e556c07700799490753282d301
+    about "subq"
+    author "codex"
+    created_at 2026-12-19
 }
 
 record exprim.papercut.the-a886975-lossless-control-passed-single-tile/1 : papercut {
@@ -371,6 +417,18 @@ record exprim.papercut.the-existing-compare-openjpeg-example-times-a/1 : papercu
     created_at 2026-12-19
 }
 
+record exprim.papercut.the-installed-colab-cli-was-outside-path-in/1 : papercut {
+    title "The installed Colab CLI was outside PATH in both shell environments.…"
+    state verified
+    statement """
+        The installed Colab CLI was outside PATH in both shell environments. Invoking the miniconda Scripts installation directly finds it and reaches OAuth.
+        """
+    observed_at git:b6475ba971f828e556c07700799490753282d301
+    about "colab-cli"
+    author "codex"
+    created_at 2026-12-19
+}
+
 record exprim.papercut.the-normalized-fine-reference-missed-the-97/1 : papercut {
     title "The normalized fine reference missed the 97% fill regression at 1200…"
     state verified
@@ -404,6 +462,17 @@ record exprim.papercut.the-pair-py-comparison-harness-overwrites-the/1 : papercu
     created_at 2026-12-19
 }
 
+record exprim.papercut.the-scratch-benchmark-driver-shifts-positional/1 : papercut {
+    title "The scratch benchmark driver shifts positional arguments before…"
+    state verified
+    statement """
+        The scratch benchmark driver shifts positional arguments before invoking rustc. Linking an archived baseline needs the saved manifest variable, not the second positional argument.
+        """
+    observed_at git:6736433fa5ca47613fa84b9a7b908eda56a1f32c
+    author "codex"
+    created_at 2026-12-19
+}
+
 record exprim.papercut.the-scratch-evidence-recorder-used-method-for/1 : papercut {
     title "The scratch evidence recorder used method for both its operation name…"
     state verified
@@ -411,6 +480,17 @@ record exprim.papercut.the-scratch-evidence-recorder-used-method-for/1 : papercu
         The scratch evidence recorder used method for both its operation name and the evidence field. Renaming the wrapper parameter to operation avoids a Python keyword collision.
         """
     observed_at git:a88697543eec9824165d3463e5f275edb92ee1ba
+    author "codex"
+    created_at 2026-12-19
+}
+
+record exprim.papercut.the-tiled-corpus-driver-hard-coded-five/1 : papercut {
+    title "The tiled corpus driver hard-coded five decomposition levels, which…"
+    state verified
+    statement """
+        The tiled corpus driver hard-coded five decomposition levels, which left an empty low-pass band at an edge tile. Use automatic levels and verify every shard's output count.
+        """
+    observed_at git:6736433fa5ca47613fa84b9a7b908eda56a1f32c
     author "codex"
     created_at 2026-12-19
 }
@@ -444,30 +524,6 @@ record exprim.papercut.while-retrieving-the-encoder-plan-i-used-key-as/1 : paper
         While retrieving the encoder plan I used key as for knowledge.context. knowledge.get needs ref instead, and fetching both remaining remote branches still did not restore the missing furniture-outline evidence commit.
         """
     observed_at git:52b04bd0eabdaf839554f365b9e5220a1e827b03
-    author "codex"
-    created_at 2026-12-19
-}
-
-record exprim.papercut.subq-rejected-a-policy-in-gitignored-project/1 : papercut {
-    title "SubQ rejected a policy in gitignored project scratch as untrusted. The…"
-    state verified
-    statement """
-        SubQ rejected a policy in gitignored project scratch as untrusted. The equivalent explicit command-line allow fence and check are available.
-        """
-    observed_at git:b6475ba971f828e556c07700799490753282d301
-    about "subq"
-    author "codex"
-    created_at 2026-12-19
-}
-
-record exprim.papercut.the-installed-colab-cli-was-outside-path-in/1 : papercut {
-    title "The installed Colab CLI was outside PATH in both shell environments.…"
-    state verified
-    statement """
-        The installed Colab CLI was outside PATH in both shell environments. Invoking the miniconda Scripts installation directly finds it and reaches OAuth.
-        """
-    observed_at git:b6475ba971f828e556c07700799490753282d301
-    about "colab-cli"
     author "codex"
     created_at 2026-12-19
 }
