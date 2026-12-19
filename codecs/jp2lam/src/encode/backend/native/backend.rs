@@ -452,6 +452,11 @@ impl NativeBackend {
                     component_index as u16,
                     context.plan.code_block_size,
                     context.plan.code_block_style,
+                    // Single-layer lossless takes all passes. Earlier layers
+                    // still need measured distortion to select their prefixes.
+                    context.plan.quality < 100
+                        || context.plan.layers.len() != 1
+                        || !context.plan.is_lossless(),
                     |_, band| t1::band_max_bitplanes(effective_precision, guard_bits, band),
                 )
             }
@@ -462,6 +467,7 @@ impl NativeBackend {
                     component_index as u16,
                     context.plan.code_block_size,
                     context.plan.code_block_style,
+                    true,
                     |resolution, band| {
                         subband_quants
                             .iter()

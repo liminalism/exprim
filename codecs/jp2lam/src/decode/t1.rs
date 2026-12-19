@@ -3586,7 +3586,7 @@ mod stripe_equivalence_tests {
             .into_iter()
             .flat_map(|band| band.blocks)
             .map(|block| {
-                let encoded = encode_codeblock_styled(&block, style);
+                let encoded = encode_codeblock_styled(&block, style, true);
                 (block, encoded)
             })
             .collect()

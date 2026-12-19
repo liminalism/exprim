@@ -252,6 +252,7 @@ where
         component_index,
         code_block_size,
         CodeBlockStyle::default(),
+        true,
         max_bitplanes_for_subband,
     )
 }
@@ -262,6 +263,7 @@ pub(crate) fn encode_component_coefficients_for_tile_with_max_bitplanes<F>(
     component_index: u16,
     code_block_size: CodeBlockSize,
     style: CodeBlockStyle,
+    measure_distortion: bool,
     mut max_bitplanes_for_subband: F,
 ) -> NativeEncodedTier1Layout
 where
@@ -314,7 +316,7 @@ where
                         block.y1 as usize,
                         scratch,
                     );
-                    let encoded = encode_codeblock_styled(&analyzed, style);
+                    let encoded = encode_codeblock_styled(&analyzed, style, measure_distortion);
                     *worker_scratch = analyzed.coefficients;
                     worker_scratch.clear();
                     encoded
@@ -470,7 +472,7 @@ pub(crate) fn encode_placeholder_tier1(layout: &NativeTier1Layout) -> NativeEnco
         .map(|&(band_index, block)| {
             (
                 band_index,
-                encode_codeblock_styled(block, CodeBlockStyle::default()),
+                encode_codeblock_styled(block, CodeBlockStyle::default(), true),
             )
         })
         .collect();
@@ -487,7 +489,7 @@ fn encode_band_styled(band: &NativeTier1Band, style: CodeBlockStyle) -> NativeEn
     let blocks = band
         .blocks
         .par_iter()
-        .map(|block| encode_codeblock_styled(block, style))
+        .map(|block| encode_codeblock_styled(block, style, true))
         .collect();
 
     NativeEncodedTier1Band {
@@ -508,6 +510,7 @@ fn encode_band_styled(band: &NativeTier1Band, style: CodeBlockStyle) -> NativeEn
 pub(crate) fn encode_codeblock_styled(
     block: &NativeTier1CodeBlock,
     style: CodeBlockStyle,
+    measure_distortion: bool,
 ) -> NativeEncodedTier1CodeBlock {
     let sample_count = block.width.saturating_mul(block.height);
     crate::encode::counters::record_codeblock_worker(
@@ -539,7 +542,13 @@ pub(crate) fn encode_codeblock_styled(
     }
 
     if style == CodeBlockStyle::default() {
-        return encode_codeblock_single_term(block);
+        // Specialize once per block so the lossless inner loops have no
+        // distortion arithmetic or per-sample policy branch.
+        return if measure_distortion {
+            encode_codeblock_single_term::<true>(block)
+        } else {
+            encode_codeblock_single_term::<false>(block)
+        };
     }
 
     let causal = style.vertical_causal;
@@ -577,14 +586,15 @@ pub(crate) fn encode_codeblock_styled(
         let significant_before = significant_so_far;
         let (newly_significant, mse_numerator) = match kind {
             NativeTier1PassKind::SignificancePropagation => {
-                sigpass_encode(&mut coder, block, bitplane, &mut flags, mode, causal)
+                sigpass_encode::<true>(&mut coder, block, bitplane, &mut flags, mode, causal)
             }
             NativeTier1PassKind::MagnitudeRefinement => (
                 0,
-                refpass_encode_mut(&mut coder, block, bitplane, &mut flags, mode, causal),
+                refpass_encode_mut::<true>(&mut coder, block, bitplane, &mut flags, mode, causal),
             ),
             NativeTier1PassKind::Cleanup => {
-                let result = cleanup_encode(&mut coder, block, bitplane, &mut flags, causal);
+                let result =
+                    cleanup_encode::<true>(&mut coder, block, bitplane, &mut flags, causal);
                 if style.segmentation_symbols {
                     coder.segmark_encode();
                 }
@@ -716,7 +726,9 @@ fn close_segment(
 /// Default JPEG 2000 Part-1 codeblock coding: a single MQ-terminated segment
 /// per codeblock, with per-pass length snapshots recorded mid-stream (no
 /// per-pass restart). Matches OpenJPEG's default (non-TERMALL) behavior.
-fn encode_codeblock_single_term(block: &NativeTier1CodeBlock) -> NativeEncodedTier1CodeBlock {
+fn encode_codeblock_single_term<const MEASURE: bool>(
+    block: &NativeTier1CodeBlock,
+) -> NativeEncodedTier1CodeBlock {
     // Pre-allocate MQ output buffer based on codeblock size
     let estimated_capacity = (block.width * block.height) / 2 + 64;
     let mut coder = MqCoder::with_capacity(estimated_capacity);
@@ -729,7 +741,7 @@ fn encode_codeblock_single_term(block: &NativeTier1CodeBlock) -> NativeEncodedTi
     let top = block.magnitude_bitplanes - 1;
 
     // Most-significant bitplane: cleanup only, no SP/MR.
-    let (ns, cl_mse) = cleanup_encode(&mut coder, block, top, &mut flags, false);
+    let (ns, cl_mse) = cleanup_encode::<MEASURE>(&mut coder, block, top, &mut flags, false);
     metas.push((
         NativeTier1PassKind::Cleanup,
         top,
@@ -744,7 +756,7 @@ fn encode_codeblock_single_term(block: &NativeTier1CodeBlock) -> NativeEncodedTi
     for bitplane in (0..top).rev() {
         let significant_before_sp = significant_so_far;
 
-        let (sp_ns, sp_mse) = sigpass_encode(
+        let (sp_ns, sp_mse) = sigpass_encode::<MEASURE>(
             &mut coder,
             block,
             bitplane,
@@ -762,7 +774,7 @@ fn encode_codeblock_single_term(block: &NativeTier1CodeBlock) -> NativeEncodedTi
         ));
         significant_so_far += sp_ns;
 
-        let mr_mse = refpass_encode_mut(
+        let mr_mse = refpass_encode_mut::<MEASURE>(
             &mut coder,
             block,
             bitplane,
@@ -779,7 +791,8 @@ fn encode_codeblock_single_term(block: &NativeTier1CodeBlock) -> NativeEncodedTi
             mr_mse,
         ));
 
-        let (cl_ns, cl_mse) = cleanup_encode(&mut coder, block, bitplane, &mut flags, false);
+        let (cl_ns, cl_mse) =
+            cleanup_encode::<MEASURE>(&mut coder, block, bitplane, &mut flags, false);
         metas.push((
             NativeTier1PassKind::Cleanup,
             bitplane,
@@ -872,7 +885,7 @@ fn encode_codeblock_single_term(block: &NativeTier1CodeBlock) -> NativeEncodedTi
 // significant neighbour.  Marks processed samples as visited (PI).
 // ---------------------------------------------------------------------------
 
-fn sigpass_encode(
+fn sigpass_encode<const MEASURE: bool>(
     coder: &mut MqCoder,
     block: &NativeTier1CodeBlock,
     bitplane: u8,
@@ -893,7 +906,7 @@ fn sigpass_encode(
         for x in 0..w {
             for ci in 0..4usize {
                 let y = k + ci;
-                sigpass_step(
+                sigpass_step::<MEASURE>(
                     coder,
                     block,
                     x,
@@ -914,7 +927,7 @@ fn sigpass_encode(
         for x in 0..w {
             for ci in 0..rem {
                 let y = k + ci;
-                sigpass_step(
+                sigpass_step::<MEASURE>(
                     coder,
                     block,
                     x,
@@ -935,7 +948,7 @@ fn sigpass_encode(
 }
 
 #[inline]
-fn sigpass_step(
+fn sigpass_step<const MEASURE: bool>(
     coder: &mut MqCoder,
     block: &NativeTier1CodeBlock,
     x: usize,
@@ -968,7 +981,9 @@ fn sigpass_step(
         encode_sign(coder, mode, flags, x, y, causal, sign_bit);
         flags.mark_significant(x, y, sign_bit);
         *newly_significant += 1;
-        *mse_num += sig_mse_delta(mag, one);
+        if MEASURE {
+            *mse_num += sig_mse_delta(mag, one);
+        }
     }
 }
 
@@ -979,7 +994,7 @@ fn sigpass_step(
 // significant AND NOT visited by the current SP pass).
 // ---------------------------------------------------------------------------
 
-fn refpass_encode_mut(
+fn refpass_encode_mut<const MEASURE: bool>(
     coder: &mut MqCoder,
     block: &NativeTier1CodeBlock,
     bitplane: u8,
@@ -1006,7 +1021,9 @@ fn refpass_encode_mut(
         let plane_bit = ((mag & one) != 0) as u8;
         encode_symbol(coder, mode, ctx, plane_bit);
         flags.mark_refined(x, y);
-        mse_num += mr_mse_delta(mag, one);
+        if MEASURE {
+            mse_num += mr_mse_delta(mag, one);
+        }
     };
 
     for k in (0..full_stripes * 4).step_by(4) {
@@ -1038,7 +1055,7 @@ fn refpass_encode_mut(
 // Clears visited (PI) flags for every sample it visits.
 // ---------------------------------------------------------------------------
 
-fn cleanup_encode(
+fn cleanup_encode<const MEASURE: bool>(
     coder: &mut MqCoder,
     block: &NativeTier1CodeBlock,
     bitplane: u8,
@@ -1056,7 +1073,7 @@ fn cleanup_encode(
 
     for k in (0..full_stripes * 4).step_by(4) {
         for x in 0..w {
-            cleanup_stripe(
+            cleanup_stripe::<MEASURE>(
                 coder,
                 block,
                 x,
@@ -1074,7 +1091,7 @@ fn cleanup_encode(
         let k = full_stripes * 4;
         for x in 0..w {
             // Partial stripes never use AGG (spec §C.3.2); use regular per-sample coding.
-            cleanup_stripe_partial(
+            cleanup_stripe_partial::<MEASURE>(
                 coder,
                 block,
                 x,
@@ -1093,7 +1110,7 @@ fn cleanup_encode(
 }
 
 /// Full 4-row stripe — may use AGG coding when the stripe is clean.
-fn cleanup_stripe(
+fn cleanup_stripe<const MEASURE: bool>(
     coder: &mut MqCoder,
     block: &NativeTier1CodeBlock,
     x: usize,
@@ -1124,31 +1141,31 @@ fn cleanup_stripe(
             coder.encode_with_ctx(T1_CTXNO_UNI, (rl & 1) as u8);
 
             // The sample at `rl` is known significant — encode its sign (partial step).
-            {
-                let y = k + rl;
-                // SAFETY: x < w and y < height, so y*w+x is always in bounds
-                let coeff = unsafe { *block.coefficients.get_unchecked(y * w + x) };
-                let mag = coeff.unsigned_abs();
-                let sign_bit = (coeff < 0) as u8;
-                encode_sign(
-                    coder,
-                    NativeTier1PassCodingMode::Mq,
-                    flags,
-                    x,
-                    y,
-                    causal,
-                    sign_bit,
-                );
-                flags.mark_significant(x, y, sign_bit);
-                *newly_significant += 1;
-                flags.clear_visited(x, y);
+            let y = k + rl;
+            // SAFETY: x < w and y < height, so y*w+x is always in bounds
+            let coeff = unsafe { *block.coefficients.get_unchecked(y * w + x) };
+            let mag = coeff.unsigned_abs();
+            let sign_bit = (coeff < 0) as u8;
+            encode_sign(
+                coder,
+                NativeTier1PassCodingMode::Mq,
+                flags,
+                x,
+                y,
+                causal,
+                sign_bit,
+            );
+            flags.mark_significant(x, y, sign_bit);
+            *newly_significant += 1;
+            flags.clear_visited(x, y);
+            if MEASURE {
                 *mse_num += sig_mse_delta(mag, one);
             }
 
             // Regular ZC coding for samples after the run-length position.
             for ci in (rl + 1)..lim {
                 let y = k + ci;
-                cleanup_sample_regular(
+                cleanup_sample_regular::<MEASURE>(
                     coder,
                     block,
                     x,
@@ -1174,7 +1191,7 @@ fn cleanup_stripe(
         // Regular per-sample coding.
         for ci in 0..lim {
             let y = k + ci;
-            cleanup_sample_regular(
+            cleanup_sample_regular::<MEASURE>(
                 coder,
                 block,
                 x,
@@ -1191,7 +1208,7 @@ fn cleanup_stripe(
 }
 
 /// Partial stripe at the bottom of the codeblock — always uses regular coding.
-fn cleanup_stripe_partial(
+fn cleanup_stripe_partial<const MEASURE: bool>(
     coder: &mut MqCoder,
     block: &NativeTier1CodeBlock,
     x: usize,
@@ -1206,7 +1223,7 @@ fn cleanup_stripe_partial(
     let w = block.width;
     for ci in 0..lim {
         let y = k + ci;
-        cleanup_sample_regular(
+        cleanup_sample_regular::<MEASURE>(
             coder,
             block,
             x,
@@ -1225,7 +1242,7 @@ fn cleanup_stripe_partial(
 /// Skips samples that are already significant OR visited (PI) by the current SP.
 /// Always clears the visited flag.
 #[inline]
-fn cleanup_sample_regular(
+fn cleanup_sample_regular<const MEASURE: bool>(
     coder: &mut MqCoder,
     block: &NativeTier1CodeBlock,
     x: usize,
@@ -1273,7 +1290,9 @@ fn cleanup_sample_regular(
         );
         flags.mark_significant(x, y, sign_bit);
         *newly_significant += 1;
-        *mse_num += sig_mse_delta(mag, one);
+        if MEASURE {
+            *mse_num += sig_mse_delta(mag, one);
+        }
     }
 }
 
@@ -1608,6 +1627,7 @@ mod tests {
             2,
             code_block_size,
             CodeBlockStyle::default(),
+            true,
             |_, band| band_max_bitplanes(8, 2, band),
         );
 
@@ -1878,8 +1898,8 @@ mod tests {
             terminate_each_pass: true,
             ..CodeBlockStyle::default()
         };
-        let single = super::encode_codeblock_styled(block, CodeBlockStyle::default());
-        let reference = super::encode_codeblock_styled(block, termall);
+        let single = super::encode_codeblock_styled(block, CodeBlockStyle::default(), true);
+        let reference = super::encode_codeblock_styled(block, termall, true);
         assert_lengths_consistent(&single, CodeBlockStyle::default());
         assert_lengths_consistent(&reference, termall);
         assert_eq!(single.passes.len(), reference.passes.len());
@@ -1916,6 +1936,19 @@ mod tests {
             .expect("single-segment prefix");
             assert_eq!(actual.coefficients, expected.coefficients, "prefix {count}");
         }
+    }
+
+    #[test]
+    fn omitting_distortion_preserves_all_pass_metadata_except_mse() {
+        let band = deep_ll_band();
+        let block = &band.blocks[0];
+        let mut measured = super::encode_codeblock_styled(block, CodeBlockStyle::default(), true);
+        let unmeasured = super::encode_codeblock_styled(block, CodeBlockStyle::default(), false);
+        assert!(measured.passes.iter().any(|pass| pass.mse_numerator > 0.0));
+        for pass in &mut measured.passes {
+            pass.mse_numerator = 0.0;
+        }
+        assert_eq!(unmeasured, measured);
     }
 
     #[test]
