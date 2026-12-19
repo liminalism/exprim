@@ -350,6 +350,9 @@ impl EncodingPlan {
         let lane = derive_lane(encoding_colorspace, target_rate.is_none() && is_lossless);
         let components = derive_view_component_plans(image);
 
+        let pixels = u64::from(image.width) * u64::from(image.height);
+        let gray = components.len() == 1;
+        let single_tile = tile.width >= image.width && tile.height >= image.height;
         // Preserve the existing allocation below 2 KiB. At tiny budgets
         // a single indivisible pass can exceed the entire fill tolerance.
         let rate_mode = if perceptual.is_some() {
@@ -358,7 +361,9 @@ impl EncodingPlan {
             && matches!(transform, WaveletTransform::Irreversible97)
         {
             RateMode::DocumentTrim
-        } else if matches!(output_rate_target, Some(OutputRateTarget::Bytes(2048..)))
+        } else if let Some(OutputRateTarget::Bytes(bytes @ 2048..)) = output_rate_target
+            // At high rates a tiled gray reference can already be exact.
+            && (single_tile || u128::from(bytes) * 8 <= u128::from(pixels) * if gray { 2 } else { 4 })
             && matches!(
                 options.profile,
                 crate::model::ContentProfile::General | crate::model::ContentProfile::Photo
@@ -367,8 +372,6 @@ impl EncodingPlan {
                 options.coding.layers,
                 crate::model::QualityLayers::One | crate::model::QualityLayers::Count(1)
             )
-            && tile.width >= image.width
-            && tile.height >= image.height
             && !has_alpha
             && matches!(
                 (effective_colorspace, components.len()),
@@ -399,13 +402,12 @@ impl EncodingPlan {
         let quant_scale = match (rate_mode, output_rate_target) {
             (RateMode::PerceptualTarget, _) => derive::quality_step_scaler(75),
             (RateMode::ExplicitTarget, Some(OutputRateTarget::Bytes(bytes))) => {
-                let pixels = u64::from(image.width) * u64::from(image.height);
-                explicit_quant_scale(bytes, pixels, components.len() == 1)
+                explicit_quant_scale(bytes, pixels, gray)
             }
             _ => 1.0,
         };
 
-        let component_quants = build_component_quants(
+        let mut component_quants = build_component_quants(
             image,
             &component_transforms,
             use_mct,
@@ -414,6 +416,32 @@ impl EncodingPlan {
             quality,
             quant_scale,
         );
+        // The lowest chroma detail plane was discarded throughout the
+        // five-level ICT sweep. Signal a coarser step through QCC only for
+        // those detail bands. A fine retry replaces all component steps.
+        // Each five-level QCC costs 6 header bytes and 16 two-byte steps.
+        // Limit the pair to 1/512 of the budget to protect small images.
+        const MIN_QCC_BUDGET: u64 = 2 * (6 + 16 * 2) * 512;
+        if rate_mode == RateMode::ExplicitTarget
+            && matches!(
+                output_rate_target,
+                Some(OutputRateTarget::Bytes(MIN_QCC_BUDGET..))
+            )
+            && single_tile
+            && use_mct
+            && decomposition_levels == 5
+            && matches!(quant_scale, 0.25 | 0.5)
+        {
+            for chroma in &mut component_quants[1..] {
+                for step in chroma
+                    .subband_quants
+                    .iter_mut()
+                    .filter(|q| q.resolution == decomposition_levels)
+                {
+                    derive::apply_global_quant_scale(std::slice::from_mut(step), 2.0);
+                }
+            }
+        }
         let quantization_style = component_quants[0].style;
         let subband_quants = component_quants[0].subband_quants.clone();
         let base_subband_quants = component_quants[0].base_subband_quants.clone();
@@ -632,6 +660,8 @@ fn explicit_quant_scale(bytes: u64, pixels: u64, gray: bool) -> f64 {
         if gray { 0.25 } else { 0.5 }
     } else if bits <= 4 * pixels {
         0.25
+    } else if bits <= pixels * if gray { 6 } else { 8 } {
+        0.125
     } else {
         FINE_TARGET_SCALE
     }
@@ -1103,7 +1133,11 @@ mod tests {
             (8192, 0.5, 0.25),
             (8193, 0.25, 0.25),
             (32768, 0.25, 0.25),
-            (32769, FINE_TARGET_SCALE, FINE_TARGET_SCALE),
+            (32769, 0.125, 0.125),
+            (49152, 0.125, 0.125),
+            (49153, 0.125, FINE_TARGET_SCALE),
+            (65536, 0.125, FINE_TARGET_SCALE),
+            (65537, FINE_TARGET_SCALE, FINE_TARGET_SCALE),
         ] {
             assert_eq!(explicit_quant_scale(bytes, pixels, false), rgb);
             assert_eq!(explicit_quant_scale(bytes, pixels, true), gray);

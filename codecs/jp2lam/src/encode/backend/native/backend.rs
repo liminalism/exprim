@@ -3126,16 +3126,59 @@ mod tests {
         let mut layered = options.clone();
         layered.coding.layers = crate::model::QualityLayers::Count(2);
         check(&gray, &layered);
-        check(
-            &gray,
-            &EncodeOptions {
-                tile_policy: TilePolicy::Fixed {
-                    width: 64,
-                    height: 64,
-                },
-                ..options
+        let mut tiled = EncodeOptions {
+            tile_policy: TilePolicy::Fixed {
+                width: 64,
+                height: 64,
             },
+            ..options
+        };
+        assert_eq!(
+            EncodeContext::new(&gray, &tiled).unwrap().plan.rate_mode,
+            crate::plan::RateMode::ExplicitTarget
         );
+        tiled.rate_control = Some(RateControl::TargetBytes(4097));
+        check(&gray, &tiled);
+    }
+
+    #[test]
+    fn only_finest_ict_chroma_uses_coarser_steps() {
+        let image = Image::from_rgb_bytes(512, 512, &vec![128; 512 * 512 * 3]).unwrap();
+        let mut options = EncodeOptions {
+            rate_control: Some(crate::model::RateControl::TargetBytes(38_911)),
+            coding: crate::model::CodingOptions {
+                decomposition_levels: Some(5),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let small = EncodeContext::new(&image, &options).unwrap().plan;
+        assert_eq!(
+            small.component_subband_quants(0),
+            small.component_subband_quants(1)
+        );
+        options.rate_control = Some(crate::model::RateControl::TargetBytes(38_912));
+        let mut plan = EncodeContext::new(&image, &options).unwrap().plan;
+        let mut uniform = plan.clone();
+        uniform.rescale_quantizers(0.25);
+        for (i, component) in plan.component_quants.iter().enumerate() {
+            for (q, reference) in component
+                .subband_quants
+                .iter()
+                .zip(uniform.component_subband_quants(i))
+            {
+                assert_eq!(q.mantissa, reference.mantissa);
+                assert_eq!(
+                    q.exponent + u8::from(i != 0 && q.resolution == 5),
+                    reference.exponent
+                );
+            }
+        }
+        plan.rescale_quantizers(crate::plan::FINE_TARGET_SCALE);
+        uniform.rescale_quantizers(crate::plan::FINE_TARGET_SCALE);
+        for (actual, expected) in plan.component_quants.iter().zip(&uniform.component_quants) {
+            assert_eq!(actual.subband_quants, expected.subband_quants);
+        }
     }
 
     fn rgb_context(
