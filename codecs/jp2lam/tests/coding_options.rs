@@ -572,7 +572,7 @@ fn imagemagick_tool() -> Option<&'static str> {
 }
 
 /// PSNR of the picture OpenJPEG reconstructs from the first `k` layers, for
-/// every `k`, via ImageMagick's `jp2:layer-number` define.
+/// every `k`. ImageMagick versions differ in the name of the layer limit.
 fn layer_psnrs_with_openjpeg(encoded: &[u8], source: &Image) -> Option<Vec<f64>> {
     let tool = imagemagick_tool()?;
     let layers = inspect_jp2(encoded).ok()?.codestream.cod.layers;
@@ -591,6 +591,8 @@ fn layer_psnrs_with_openjpeg(encoded: &[u8], source: &Image) -> Option<Vec<f64>>
         let status = Command::new(tool)
             .arg("-define")
             .arg(format!("jp2:layer-number={k}"))
+            .arg("-define")
+            .arg(format!("jp2:quality-layers={k}"))
             .arg(&input)
             .args(["-depth", "8"])
             .arg(format!("{format}:{}", output.display()))
