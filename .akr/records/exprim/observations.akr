@@ -239,6 +239,38 @@ record exprim.jp2.buffer-pool-20261127/3 : observation {
     author "dk"
 }
 
+record exprim.jp2.kodak-encoder-hotspots/1 : observation {
+    title "Excess precision multiplies Tier-1 work at 1 bpp and per-block costs dominate lossless"
+    state verified
+    scope [ path "codecs/jp2lam/**" ]
+    statement """
+        24 Kodak images at 1 bpp use quality 99 internally, 1/32 base quantization step. About five extra magnitude planes per block drive 2.27 times as many passes as OpenJPEG. At matching pass counts jp2lam Tier-1 still costs about twice as much. Single-worker significance propagation, cleanup and refinement account for 42.9%, 20.7%, 13.5% of lossless CPU samples and 35.1%, 16.3%, 29.7% of lossy. MQ coding is nested. Pass planning consumes another 8.4% and 7.4%. Lossless reversible input preparation reloads three channels for each output. The 20.2 exact-rate probes cost about 15 ms at either worker count. OpenJPEG leads at stock settings by median 1.06 dB PSNR and 6.48 SSIMULACRA2 points.
+        """
+    observed_at git:52b04bd0eabdaf839554f365b9e5220a1e827b03
+    method instrumented
+    watches [ "codecs/jp2lam/src/**", "codecs/jp2lam/Cargo.toml" ]
+    supported_by [ @exprim.evidence.kodak-encoder-spans, @exprim.evidence.kodak-encoder-steps ]
+    author "Joe King"
+}
+
+record exprim.jp2.openjpeg-throughput-observation-20261219/1 : observation {
+    title "jp2lam 0.4.2 trails OpenJPEG at encoding and leads at packed decoding"
+    state verified
+    scope [ path "codecs/jp2lam/**" ]
+    statement """
+        For single-tile 8-bit JP2 on AMD EPYC 9V74, jp2lam 0.4.2 took 2.05–3.20 times OpenJPEG 2.5.4 lossless encode time and 4.11–6.30 times its target-rate encode time in corpus aggregates. At the nominal 1 bpp target, Kodak sizes were within 0.2% and OpenJPEG led by a median paired 1.06 dB PSNR. Both decoders reconstructed every lossless fixture exactly. A warm jp2lam decoder session writing packed 8-bit pixels used 72–82% of OpenJPEG wall time with one worker and 39–69% with four workers across matched codestreams. The timing includes OpenJPEG decoder setup and packing. The source corpus consists of 24 Kodak photos, nine grayscale scikit-image images, and three rasterized repository PDF fixtures.
+        """
+    observed_at git:52b04bd0eabdaf839554f365b9e5220a1e827b03
+    method instrumented
+    watches [ "codecs/jp2lam/src/**", "codecs/jp2lam/Cargo.toml" ]
+    confidence high
+    supported_by [
+        @exprim.evidence.jp2-openjpeg-decode-20261219,
+        @exprim.evidence.jp2-openjpeg-encode-20261219
+    ]
+    author "Joe King"
+}
+
 record exprim.memory.peak-after-20261120/1 : observation {
     title "Peak memory after the 2026-11-20 fixes, same fixtures and method as the audit"
     state superseded

@@ -49,6 +49,149 @@ record exprim.evidence.jbig2-python-tests-20261206/1 : evidence {
     author "dk"
 }
 
+record exprim.evidence.jp2-openjpeg-decode-20261219/1 : evidence {
+    title "jp2lam and OpenJPEG identical-stream decode timing capture"
+    state verified
+    result pass
+    method observation
+    observed_at git:52b04bd0eabdaf839554f365b9e5220a1e827b03
+    summary """
+        Both codecs decoded the matched streams from both producers to packed 8-bit pixels. All lossless samples reconstructed exactly. jp2lam won all 288 matched decode comparisons. Ratios of summed medians were 0.72–0.82x with one worker and 0.39–0.69x with four workers. OpenJPEG 2.5.4 recreated its codec per image and packed planar samples inside the timed call; jp2lam 0.4.2 reused a Jp2Decoder session.
+        Capture ".agent/scratch/jp2lam-openjpeg-benchmark/results/decode-capture.csv": 436464 bytes; sha256:d2fd7a4da4260beafa2485c11fb4b9248ce09c320ff692000c7450485186e28e (identity only; raw capture is not a retained artifact).
+        """
+    author "Joe King"
+}
+
+record exprim.evidence.jp2-openjpeg-encode-20261219/1 : evidence {
+    title "jp2lam and OpenJPEG in-memory encode timing capture"
+    state verified
+    result pass
+    method observation
+    observed_at git:52b04bd0eabdaf839554f365b9e5220a1e827b03
+    summary """
+        On Linux AMD EPYC 9V74, jp2lam 0.4.2 lost all 144 matched encode comparisons against OpenJPEG 2.5.4 on 24 Kodak RGB photos, nine grayscale images, and three rasterized PDF pages with one and four workers. Ratios of summed per-image medians were 2.05–3.20x for lossless and 4.11–6.30x for the 1 bpp target. Kodak aggregate output was 1.0000 versus 0.9982 bpp, with OpenJPEG ahead by 1.06 dB median paired PSNR. Two simple page fixtures undershot the nominal bitrate by materially different amounts.
+        Capture ".agent/scratch/jp2lam-openjpeg-benchmark/results/encode-capture.csv": 220559 bytes; sha256:2606e430e52cc516c2c1e19f94db5d7b3a2e962d6bd4fd8399ff2bab51562f5f (identity only; raw capture is not a retained artifact).
+        """
+    author "Joe King"
+}
+
+record exprim.evidence.jp2lam-input-and-lifts/1 : evidence {
+    title "Kodak transforms, misaligned block grids and matched encoder timing"
+    state verified
+    result pass
+    method observation
+    observed_at git:61e6db6a804c81885625a2b0f52bee174988c5c7
+    summary """
+        Kodak RGB8, one layer, nine paired repeats per image, mean of image medians in ms for 61e6db6/OpenJPEG 2.5.4 were 1w lossless 121.507/82.765, 1w lossy 304.827/57.386, 4w lossless 43.247/26.911, 4w lossy 120.124/22.792. All 48 repaired single-tile hashes matched at both thread counts, with 35.445 dB and 61.840 mean SSIMULACRA2 at 1 bpp. Before the grid fix, d4fc67c matched the hashes with and without default features and with all features. One-worker lossless input and 5/3 each took 1.37% of CPU samples, lossy 9/7 took 0.89% and exact-rate selection 5.24%. On 768 by 512 synthetic planes vertical 5/3 fell from 1.47 to 0.16 ms and 9/7 from 1.95 to 0.21 ms. On 1537 by 1025 single-tile RGB with one worker peak RSS fell from 34220 to 16020 KiB lossless and from 43840 to 25424 KiB lossy. With 257 by 193 tiles a886975 returned wrong lossless pixels starting at x=257. After Annex B.7 clipping, OpenJPEG recovered every pixel. The corrected tiled files matched with one and four workers and a 64 MiB limit in both modes. The padded RGB, range, lift and tiled tests ran in suites with 528 default passes, 516 without defaults and five ignored each. No flat control-flow findings. Some test jobs overlapped the paired one-worker comparison.
+        Capture "docs/benchmarks/jp2lam-encoder-iteration-2.zip": 226881 bytes; sha256:b0a9275f2c825225124cb61c3967bd66dd95233bd9e9d275fd68baf876d32d63 (identity only; raw capture is not a retained artifact).
+        """
+    author "Joe King"
+}
+
+record exprim.evidence.jp2lam-iteration-one-kodak/1 : evidence {
+    title "Kodak release measurements with corrected pass lengths and both Tier-1 optimizations"
+    state verified
+    result pass
+    method observation
+    observed_at git:a88697543eec9824165d3463e5f275edb92ee1ba
+    summary """
+        24 photos, 9 repeats, mean per-image medians in ms for a886975/OpenJPEG 2.5.4 were 1w lossless 129.415/76.713, 1w lossy 311.091/53.41, 4w lossless 62.923/28.653, 4w lossy 129.595/22.183. All repaired hashes matched at both budgets. The two feature smoke builds matched as well. At 1 bpp mean PSNR was 35.445 dB and SSIMULACRA2 61.840. Peak RSS on a 2550 by 3300 gray page ranged from 75352 to 75812 KiB for a886975. Tests passed 523 default and 511 without defaults, five ignored each. Flat-control-flow gate had zero findings.
+        Capture "docs/benchmarks/jp2lam-encoder-iteration-1.zip": 358287 bytes; sha256:354c7c354c828630513126e6fc02dd6f193f74dcf18f348b236225e498bf2097 (identity only; raw capture is not a retained artifact).
+        """
+    author "Joe King"
+}
+
+record exprim.evidence.jp2lam-mq-prefix/1 : evidence {
+    title "Sparse and mixed block prefixes before and after the MQ repair"
+    state verified
+    result pass
+    method observation
+    observed_at git:62a49a8ce4f44c07fc5deffad376a9bca3870ccd
+    summary """
+        Stock assigned zero bytes to a nonempty first cleanup and reconstructed the mixed first pass incorrectly. At 62a49a8 both 22-pass fixtures matched coefficients from separately terminated segments at every prefix and the final cumulative byte counts equalled the payload sizes.
+        Capture ".agent/scratch/encoder-iteration/prefix.log": 4356 bytes; sha256:591599658fac5678f22c681ce26d9305bd9b8d8288352cd69b28b96cc28fbb28 (identity only; raw capture is not a retained artifact).
+        """
+    author "Joe King"
+}
+
+record exprim.evidence.jp2lam-planner-and-distortion/1 : evidence {
+    title "Paired Tier-1 planner removal and separate lossless specialization runs"
+    state verified
+    result pass
+    method observation
+    observed_at git:a88697543eec9824165d3463e5f275edb92ee1ba
+    summary """
+        Compared to 62a49a8, b71cea8 removed the significance planner from both CPU profiles. With alternating order and nine trials per Kodak input, sums of one-worker medians fell 11.72% lossless and 7.56% lossy. A separate paired single-layer lossless experiment with the default MQ specialization reduced the mean of medians from 155.61 to 132.83 ms. All 24 improved. Every tested stream matched repaired SHA-256 values. Concurrent validation jobs make the paired changes more useful than the absolute times.
+        Capture "docs/benchmarks/jp2lam-encoder-iteration-1/repeats.csv": 129512 bytes; sha256:afa64d201e6205193c2ace82b4cb826b41bc73656faff5df2bc050cbac77d3b0 (identity only; raw capture is not a retained artifact).
+        """
+    author "Joe King"
+}
+
+record exprim.evidence.jp2lam-quantizer-sweep/1 : evidence {
+    title "Explicit-rate quantizer sweep and Kodak timing against OpenJPEG 2.5.4"
+    state verified
+    result pass
+    method observation
+    observed_at git:79cdbbf59933321bb71ee27c66dff934a814d70a
+    summary """
+        On 24 Kodak RGB8 photos, 1 bpp JP2 mean per-image medians in ms for d7275d6, b9ac0e5 and OpenJPEG 2.5.4 were 163.39, 77.43, 55.43 with one worker and 55.00, 30.22, 22.96 with four (nine interleaved rounds). Mean PSNR in dB and SSIMULACRA2 were 35.445/61.840, 35.980/65.985 and 35.978/65.934 respectively. One-worker jp2lam/OpenJPEG ms at 0.25, 0.5, 1, 2, 4 bpp were 56.75/54.46, 53.38/53.95, 77.43/55.43, 98.03/53.48, 99.73/54.78 (three rounds outside 1 bpp). The sweep used 24 Kodak photos, four additional color photos, nine gray samples including text and page scans, and three raster page crops. 1600 fixed encodes and 200 adaptive encodes fit their caps and decoded with OpenJPEG. The corrected 1/32 reference and six multipliers were measured separately. At 1 bpp on Kodak, multiplier 1 lost 0.141 median and 1.067 worst SSIMULACRA2 compared with the corrected reference. The selected RGB multipliers 1, 1, 0.5, 0.25, 0.25 and gray multipliers 0.5, 0.5, 0.25, 0.25, 0.25 with 9 page retries gave worst median loss by rate and corpus 0.086, worst individual loss 0.757 and worst PSNR loss 0.063 dB. At 0.5 bpp the worst SSIMULACRA2 difference against OpenJPEG was -1.689 on Kodak 19. Below 2048 bytes the original allocator retained small-stream fill. All 48 Kodak files matched across worker counts, and all 24 lossless files matched d7275d6. The default and minimal suites passed 537 and 525 tests with five ignored each, including a separately run default-feature boundary test. Control-flow findings were zero.
+        Capture "docs/benchmarks/jp2lam-encoder-iteration-4.zip": 82726 bytes; sha256:ce3ef50a269f94e8f228673ef244f2dd8826cb9580984d03a557a6d15139d4ee (identity only; raw capture is not a retained artifact).
+        """
+    author "Joe King"
+}
+
+record exprim.evidence.jp2lam-rate-and-stripes/1 : evidence {
+    title "Matched Kodak trials after PCRD reuse, stripe coding and component work queues"
+    state verified
+    result pass
+    method observation
+    observed_at git:d7275d68f0060a3c95e62abb6c98eb7440b9315e
+    summary """
+        Nine isolated interleaved rounds for 24 photos. Mean per-image medians in ms at 61e6db6 / d7275d6 / OpenJPEG 2.5.4 were 111.29 / 73.04 / 77.33 lossless and 299.13 / 162.99 / 54.83 at 1 bpp with one worker. Four workers measured 43.66 / 23.02 / 26.83 and 121.77 / 56.81 / 22.54. All 48 SHA-256 values matched across worker budgets and feature smoke builds, retaining 35.445 dB and 61.840 mean SSIMULACRA2. Equal-stream sampled Tier-1 time ratios against 61e6db6 were approximately 0.65 lossless and 0.56 lossy. Exact-rate selection including packets fell from about 15.7 to 3.3 ms. Large RGB 1w lossless peak was 16148 KiB vs 16020. All 9600 synthetic selections and 12 explicit-cap cases with layers and forced spill matched. Default and no-default tests passed 532 and 520 with five ignored each, including styled paths, partial stripes, MQ termination and reference coder comparisons. The flat control-flow gate reported zero findings.
+        Capture "docs/benchmarks/jp2lam-encoder-iteration-3.zip": 176423 bytes; sha256:ddccaf41f8e766444315ed3d65cd17b008b0ea6d30a815797f28b40086a068e6 (identity only; raw capture is not a retained artifact).
+        """
+    author "Joe King"
+}
+
+record exprim.evidence.jp2lam-repaired-kodak/1 : evidence {
+    title "Kodak rate and fidelity at corrected MQ pass boundaries"
+    state verified
+    result pass
+    method observation
+    observed_at git:62a49a8ce4f44c07fc5deffad376a9bca3870ccd
+    summary """
+        All 24 lossless JP2 hashes were unchanged from 52b04bd. OpenJPEG 2.5.4 decoded all 48 repaired outputs and reconstructed the lossless inputs exactly. At 1 bpp all 24 photos improved on both metrics, with mean PSNR 34.6475 to 35.4449 dB and mean SSIMULACRA2 58.5498 to 61.8403. Repaired JP2 sizes were 49147 to 49152 bytes. The earlier quantization probe predates this correction.
+        Capture "docs/benchmarks/jp2lam-encoder-iteration-1/quality.csv": 9345 bytes; sha256:ce1adcf7b241a8917013c07e0feda9f0f964c42c950c6224e67744c2f5f08f14 (identity only; raw capture is not a retained artifact).
+        """
+    author "Joe King"
+}
+
+record exprim.evidence.kodak-encoder-spans/1 : evidence {
+    title "Kodak JPEG 2000 encoding stage spans and CPU stacks"
+    state verified
+    result pass
+    method observation
+    observed_at git:52b04bd0eabdaf839554f365b9e5220a1e827b03
+    summary """
+        Across all 24 Kodak RGB photos at 1 bpp, jp2lam 0.4.2 versus OpenJPEG 2.5.4 took 339.2 vs 56.0 ms at one worker and 141.5 vs 22.3 ms at four. Tier-1 made up 89.4% and 75.6% of the gaps. Lossless took 168.9 vs 75.2 ms and 74.8 vs 29.2 ms. Tier-1 accounted for 81.2% and 67.1% of those gaps. Input, color and setup contributed 11.15 and 9.39 ms, forward 5/3 contributed 6.47 and 5.73 ms. CPU timer sampling produced 10542 stacks across four one-worker FlameGraphs.
+        Capture ".agent/scratch/kodak-encoder-profile/profiles/stages.csv": 1397 bytes; sha256:9632e5f229dc9b064be9c78ee488ec7f8499979c0283ebe53f5a40dfcab7142c (identity only; raw capture is not a retained artifact).
+        """
+    author "Joe King"
+}
+
+record exprim.evidence.kodak-encoder-steps/1 : evidence {
+    title "Kodak fixed-rate quantization step sweep across six multipliers"
+    state verified
+    result pass
+    method observation
+    observed_at git:52b04bd0eabdaf839554f365b9e5220a1e827b03
+    summary """
+        jp2lam at 1 bpp encoded 8286 passes per image versus 3653 for OpenJPEG, with 1107601 vs 288030 bytes before truncation. In an isolated instrumented copy varying only step scaling from 1/32 to 1/2 reduced 1T time from 343.8 to 173.3 ms and 4T time from 138.3 to 86.9 ms. Median paired SSIMULACRA2 fell 0.0999 points, worst loss 0.458. All six scales yielded JP2s within 3 bytes of the 49152-byte cap. The base step produced 3651 passes in 125.2 ms at 1T with median SSIMULACRA2 loss 0.244. The handoff covers six stages and the per-image quality and timing gates.
+        Capture ".agent/scratch/kodak-encoder-profile/profiles/quality.csv": 23103 bytes; sha256:266f0c056b061b814585a7687425f05c827b0ff5a60ce1c7dc0a3dc61a7db13e (identity only; raw capture is not a retained artifact).
+        """
+    author "Joe King"
+}
+
 record exprim.evidence.mcp-ocr-turned-tilted-scans-20261201/1 : evidence {
     title "MCP pdf_text OCR of a book page scanned turned and tilted, before and after straightening"
     state verified
