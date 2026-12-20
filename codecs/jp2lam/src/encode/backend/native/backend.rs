@@ -3419,9 +3419,8 @@ fn complete_output_len_for_codestream(
 /// boxes) still fits `target_bytes`, clamped to a representable `Psot`.
 ///
 /// The fixed part is SOC, the main header, one SOT/SOD tile-part, and EOC.
-/// JP2 box lengths can grow at 32-bit thresholds, so the container side is
-/// solved by a monotone search over the same length helper the writer uses
-/// rather than by a closed-form subtraction. `Psot` is a 32-bit unsigned
+/// JP2 accounts for the possible extended jp2c header before subtracting
+/// the fixed codestream overhead. `Psot` is a 32-bit unsigned
 /// length covering SOT, SOD and the payload, so the cap is additionally
 /// clamped to `u32::MAX - 14` before any Tier-1 work starts.
 fn wavefront_payload_cap(
@@ -3460,24 +3459,17 @@ fn wavefront_payload_cap_for_tiles(
         .saturating_sub(fixed as u64)
         .min(max_psot_payload as u64);
 
-    let mut low = 0u64;
-    let mut high = target_bytes.min(max_payload);
-    let mut best: Option<u64> = None;
-    while low <= high {
-        let mid = low + (high - low) / 2;
-        let codestream_len = usize::try_from(fixed as u64 + mid)
-            .map_err(|_| Jp2LamError::EncodeFailed("codestream length overflow".into()))?;
-        let fits = complete_output_len_for_codestream(context, codestream_len)? <= target_bytes;
-        if fits {
-            best = Some(mid);
-            low = mid + 1;
-        } else if mid == 0 {
-            break;
-        } else {
-            high = mid - 1;
-        }
-    }
-    best.map(|payload| usize::try_from(payload).unwrap_or(usize::MAX))
+    let stream = match context.plan.output_format {
+        OutputFormat::J2k => Some(target_bytes),
+        OutputFormat::Jp2 => crate::jp2::codestream_capacity(
+            &context.image,
+            &context.plan.extended_color_encoding,
+            context.plan.channel_roles.as_deref(),
+            target_bytes,
+        )?,
+    };
+    stream.and_then(|bytes| bytes.checked_sub(fixed as u64))
+        .map(|payload| payload.min(max_payload) as usize)
         .ok_or_else(|| {
             Jp2LamError::InvalidInput(format!(
                 "target output size {target_bytes} bytes is smaller than mandatory codestream/container overhead"
@@ -5187,6 +5179,22 @@ mod tests {
             super::complete_output_len_for_codestream(&context, fixed + cap + 1).expect("length")
                 > target
         );
+    }
+
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn wavefront_payload_cap_is_tight_across_the_extended_box_boundary() {
+        let context = explicit_rgb_context(256, 256, OutputFormat::Jp2, ResourceLimits::default());
+        let emit = super::native_emit_plan(&context.plan);
+        let main = super::build_main_header_segments(&emit).unwrap();
+        let fixed = 2 + main.iter().map(Vec::len).sum::<usize>() + 14 + 2;
+        let size = |len| super::complete_output_len_for_codestream(&context, len).unwrap();
+        let last_short = size(u32::MAX as usize - 8);
+        for target in last_short - 16..=last_short + 16 {
+            let cap = super::wavefront_payload_cap(&context, &main, target).unwrap();
+            assert!(size(fixed + cap) <= target);
+            assert!(size(fixed + cap + 1) > target);
+        }
     }
 
     #[test]

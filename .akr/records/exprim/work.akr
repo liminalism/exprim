@@ -538,7 +538,9 @@ record exprim.jp2.single-pass-rdo/1 : work {
         "Shallow transforms expose a larger issue. At one decomposition the direct path loses 0.63 dB on average at 0.25 bpp despite meeting its size target.",
         "A smooth chroma plane needed 18 MQ bytes while marginal entropy predicted 599. Clip adjacent coefficient gradients per bitplane to expose cheap low-frequency detail earlier.",
         "Place spatial rate discounts in existing histogram padding. Early LL scheduling changes no packet prices and allocates no extra per-block buffer.",
-        "Across 600 Kodak samples at zero through four decompositions, the worst average deficit against the prior encoder improved from 1.09 dB to near parity."
+        "Across 600 Kodak samples at zero through four decompositions, the worst average deficit against the prior encoder improved from 1.09 dB to near parity.",
+        "The remaining budget loop computed only container lengths. A jp2c header has two sizes. Subtract directly and verify optimal capacity across the eight-byte XLBox transition.",
+        "Rejected pulling the midpoint distance out of the measured inner loop. All 4,032 paired encodes matched, but four-worker 4 bpp time rose 5%."
     ]
     acceptance {
         check checkpoint {

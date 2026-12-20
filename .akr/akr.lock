@@ -5,7 +5,7 @@ build {
     tool "akr 0.8.5"
     grammar "0.1"
     vocabulary "0.3"
-    source_graph "sha256:bd862ca2da200ad755a36a0f16b95b315cc6e21ddd4cf213d9610603e6418bb3"
+    source_graph "sha256:0c4e3992937e3facf8468b20af3fe8c8bc9741df5a59be32a467d7eb9bfe1fbc"
 }
 
 source ".akr/project.akr" {
@@ -44,7 +44,7 @@ source ".akr/records/exprim/questions.akr" {
 }
 
 source ".akr/records/exprim/work.akr" {
-    hash "sha256:1fbc97f96d3e3bca269273dd1ae324df13e94f2763f17f96508dec43a29969c5"
+    hash "sha256:2ac26b35a3b066e8d695d9ef38710545a275d3318ec4a414948a130c1db0a694"
     records 45
 }
 
@@ -57,7 +57,7 @@ resolution @exprim.jbig2.ffi-facade/1 {
 resolution @exprim.jp2.document-slope-frontier/1 {
     slot derived_from
     to @exprim.jp2.single-pass-rdo/1
-    hash "sha256:445df39201072da3a0a4548a006047a71679f10259412c726320ae4d430b9ce7"
+    hash "sha256:970a098e6b57703663f5cb38b9b04a510c4f077c403908a23d5a33a4425a6f03"
 }
 
 resolution @exprim.jp2.encoder-parity-iterations/1 {
@@ -123,13 +123,13 @@ resolution @exprim.jp2.plane-pool/2 {
 resolution @exprim.jp2.progressive-rate-frontier/1 {
     slot derived_from
     to @exprim.jp2.single-pass-rdo/1
-    hash "sha256:445df39201072da3a0a4548a006047a71679f10259412c726320ae4d430b9ce7"
+    hash "sha256:970a098e6b57703663f5cb38b9b04a510c4f077c403908a23d5a33a4425a6f03"
 }
 
 resolution @exprim.jp2.quality-slope-encoder/1 {
     slot derived_from
     to @exprim.jp2.single-pass-rdo/1
-    hash "sha256:445df39201072da3a0a4548a006047a71679f10259412c726320ae4d430b9ce7"
+    hash "sha256:970a098e6b57703663f5cb38b9b04a510c4f077c403908a23d5a33a4425a6f03"
 }
 
 resolution @exprim.jp2.quality-slope-encoder/1 {
@@ -165,13 +165,13 @@ resolution @exprim.jp2.single-pass-rdo/1 {
 resolution @exprim.jp2.tiled-rate-frontier/1 {
     slot derived_from
     to @exprim.jp2.single-pass-rdo/1
-    hash "sha256:445df39201072da3a0a4548a006047a71679f10259412c726320ae4d430b9ce7"
+    hash "sha256:970a098e6b57703663f5cb38b9b04a510c4f077c403908a23d5a33a4425a6f03"
 }
 
 resolution @exprim.jp2.wavefront-dispatch/1 {
     slot derived_from
     to @exprim.jp2.single-pass-rdo/1
-    hash "sha256:445df39201072da3a0a4548a006047a71679f10259412c726320ae4d430b9ce7"
+    hash "sha256:970a098e6b57703663f5cb38b9b04a510c4f077c403908a23d5a33a4425a6f03"
 }
 
 resolution @exprim.memory.chunked-lowering/1 {

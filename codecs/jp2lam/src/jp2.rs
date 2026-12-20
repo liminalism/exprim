@@ -93,6 +93,26 @@ pub(crate) fn jp2_header_len_extended(
         + codestream_header.len())
 }
 
+/// Largest codestream that fits a complete JP2 file. Only the jp2c box
+/// changes size with its payload. There are eight file sizes just above
+/// the largest short box where extending its header buys no extra payload.
+pub(crate) fn codestream_capacity(
+    image: &ImageView<'_>,
+    color_encoding: &ExtendedColorEncoding,
+    channel_roles: Option<&[ChannelRole]>,
+    file_bytes: u64,
+) -> Result<Option<u64>> {
+    let overhead = jp2_header_len_extended(image, color_encoding, channel_roles, 0)? as u64;
+    let short_max = u64::from(u32::MAX) - 8;
+    Ok(file_bytes.checked_sub(overhead).map(|available| {
+        if available <= short_max {
+            available
+        } else {
+            (available - 8).max(short_max)
+        }
+    }))
+}
+
 fn uses_jpx_container(color_encoding: &ExtendedColorEncoding) -> bool {
     match color_encoding {
         ExtendedColorEncoding::Gray
