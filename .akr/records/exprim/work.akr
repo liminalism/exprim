@@ -1572,7 +1572,10 @@ record exprim.release.pre-050-verification/1 : work {
         "The allocator declined a separate High-RAM CPU VM. An existing High-RAM CPU VM has eight visible vCPUs and roughly 51 GiB of RAM.",
         "The codec passed default, minimal and all-feature suites, strict rustdoc and package compilation. Existing strict Clippy diagnostics still block the zero-warning codec release gate.",
         "Cargo resolves unpublished dependencies when building a package lockfile even with no verification. Omit lockfiles only for archive checks whose upstream versions are unpublished.",
-        "Before publishing, rerun the decoder benchmark and the outstanding workspace and JBIG2 release checks. Then verify downstream registry packages after upstream crates are indexed."
+        "Before publishing, rerun the decoder benchmark and the outstanding workspace and JBIG2 release checks. Then verify downstream registry packages after upstream crates are indexed.",
+        "The direct encoder spends more memory on large images. If a later pass targets memory, profile live coefficients and cursors first, using declared memory limits as control.",
+        "Retest four-worker performance on small grayscale images at 4 bpp before widening the default route. Three of the twelve small holdouts lagged OpenJPEG there.",
+        "For a packaging dry run, the unpublished codec affects leaf, facade and FFI package resolution. Use archive-only verification until registry versions resolve."
     ]
     acceptance {
         check exprim-unified-and-chaos {
@@ -1608,6 +1611,7 @@ record exprim.release.pre-050-verification/1 : work {
                 """
             method command
             command "powershell -ExecutionPolicy Bypass -File scripts/publish-0.5.0.ps1 -DryRun"
+            passed_at git:ebe406a24881bb1783ee38a318e51e67d07eda4f
         }
     }
 }

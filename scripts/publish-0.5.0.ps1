@@ -392,12 +392,14 @@ foreach ($item in $plan) {
                                         (Test-CrateVersionPublished -CrateName 'exprim-color' -Version '0.5.0') -and
                                         (Test-CrateVersionPublished -CrateName 'jp2lam' -Version '0.5.0')
         } elseif ($item.Name -eq 'exprim') {
-            $canVerifyAgainstRegistry = (Test-CrateVersionPublished -CrateName 'exprim-core' -Version '0.5.0') -and
+            $canVerifyAgainstRegistry = (Test-CrateVersionPublished -CrateName 'jp2lam' -Version '0.5.0') -and
+                                        (Test-CrateVersionPublished -CrateName 'exprim-core' -Version '0.5.0') -and
                                         (Test-CrateVersionPublished -CrateName 'exprim-color' -Version '0.5.0') -and
                                         (Test-CrateVersionPublished -CrateName 'exprim-ink' -Version '0.5.0') -and
                                         (Test-CrateVersionPublished -CrateName 'exprim-prepress' -Version '0.5.0')
         } elseif ($item.Name -eq 'exprim-ffi') {
-            $canVerifyAgainstRegistry = (Test-CrateVersionPublished -CrateName 'exprim' -Version '0.5.0')
+            $canVerifyAgainstRegistry = (Test-CrateVersionPublished -CrateName 'jp2lam' -Version '0.5.0') -and
+                                        (Test-CrateVersionPublished -CrateName 'exprim' -Version '0.5.0')
         }
 
         $dryArgs = @('package', '--manifest-path', $cargoToml, '-p', $item.PackageArg)
