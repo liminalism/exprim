@@ -25,7 +25,6 @@ pub static OUTPUT_BUFFER_BYTES_PEAK: AtomicU64 = AtomicU64::new(0);
 #[cfg(feature = "counters")]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct WavefrontStats {
-    pub requests: u64,
     pub total_blocks: u64,
     pub active_blocks: u64,
     pub selected_blocks: u64,
@@ -63,7 +62,6 @@ fn add(counter: &AtomicU64, value: u64) {
 
 #[cfg(feature = "counters")]
 pub(crate) fn record_wavefront(stats: WavefrontStats) {
-    add(&WAVEFRONT_REQUESTS, stats.requests);
     add(&WAVEFRONT_TOTAL_BLOCKS, stats.total_blocks);
     add(&WAVEFRONT_ACTIVE_BLOCKS, stats.active_blocks);
     add(&WAVEFRONT_SELECTED_BLOCKS, stats.selected_blocks);
@@ -80,6 +78,11 @@ pub(crate) fn record_wavefront(stats: WavefrontStats) {
     add(&WAVEFRONT_FLUSHES, stats.flushes);
     add(&WAVEFRONT_PACKET_FINALIZATIONS, stats.packet_finalizations);
     add(&WAVEFRONT_STORE_BLOCKS, stats.store_blocks);
+}
+
+#[cfg(feature = "counters")]
+pub(crate) fn record_wavefront_request() {
+    add(&WAVEFRONT_REQUESTS, 1);
 }
 
 #[cfg(feature = "counters")]

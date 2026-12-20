@@ -549,7 +549,12 @@ record exprim.jp2.wavefront-dispatch/1 : work {
         """
     trace [
         "Real counters found seven gray 4 bpp tiles skipped the frontier. The original planner also excludes every target below 2048 bytes, even on one tile.",
-        "The user stopped delegated implementation. Continue directly, preserving the successful tiled milestone and testing small-file feasibility and frontiers independently."
+        "The user stopped delegated implementation. Continue directly, preserving the successful tiled milestone and testing small-file feasibility and frontiers independently.",
+        "Unify dispatch around requested bytes. For defaults, normalize the fine plan before geometry regardless of which quantizer policy the stored path would have chosen.",
+        "Tested 216 small Kodak outputs through the 2 KiB boundary. Every cap held and MQ rollback stayed within one plane. Mean PSNR rose below that boundary.",
+        "Tiled gray gained 1.6 dB across twelve 4 bpp holdouts. At 6 bpp a formerly exact page lost pixels. Retain stored control above 4 bpp.",
+        "Fixed-slope allocation needs no cross-tile heap. Reuse one tile at a time and charge bounded and layered requests against one shared block store.",
+        "All 324 extra tiled preset encodes kept every generated pass. Three-level quality 75 averaged 27% larger than the old preset, so check depth-specific calibration."
     ]
     acceptance {
         check small {

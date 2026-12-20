@@ -34,7 +34,7 @@ pub(super) fn allocate(
 ) -> Result<()> {
     allocate::allocate(cursors, weights, packets, cap)?;
     #[cfg(feature = "counters")]
-    record_stats(cursors);
+    record_stats(cursors, false);
     Ok(())
 }
 
@@ -83,7 +83,7 @@ pub(super) fn allocate_quality(
         ));
     }
     #[cfg(feature = "counters")]
-    record_stats(cursors);
+    record_stats(cursors, false);
     Ok(())
 }
 
@@ -296,13 +296,12 @@ fn commit_last(cursor: &mut BlockCursor<'_>) {
 }
 
 #[cfg(feature = "counters")]
-fn record_stats(cursors: &[BlockCursor<'_>]) {
+pub(super) fn record_stats(cursors: &[BlockCursor<'_>], stored: bool) {
     use crate::encode::counters::WavefrontStats;
 
     let mut stats = WavefrontStats {
-        requests: 1,
         total_blocks: cursors.len() as u64,
-        store_blocks: 0,
+        store_blocks: if stored { cursors.len() as u64 } else { 0 },
         ..WavefrontStats::default()
     };
     let mut empty_blocks = 0u64;

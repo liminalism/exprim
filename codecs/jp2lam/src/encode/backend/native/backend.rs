@@ -31,6 +31,15 @@ use crate::tiling::{
 
 pub(crate) struct NativeBackend;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FrontierPath {
+    Exact,
+    Multi,
+    Quality,
+    QualityBounded,
+    Stored,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct NativeComponentCoefficients {
     pub x0: usize,
@@ -1049,17 +1058,19 @@ impl NativeBackend {
         }
         use crate::plan::{FINE_TARGET_SCALE, RateMode};
         let plan = &context.plan;
-        if self.wavefront_eligible(context) {
-            return self.prepare_wavefront_codestream(context);
+        let path = self.frontier_path(context);
+        #[cfg(feature = "counters")]
+        if path != FrontierPath::Stored {
+            crate::encode::counters::record_wavefront_request();
         }
-        if self.wavefront_multi_tile_eligible(context) {
-            return self.prepare_wavefront_multitile_codestream(context);
-        }
-        if self.quality_wavefront_eligible(context) {
-            return self.prepare_quality_wavefront_codestream(context);
-        }
-        if self.quality_bounded_wavefront_eligible(context) {
-            return self.prepare_quality_bounded_codestream(context);
+        match path {
+            FrontierPath::Exact => return self.prepare_wavefront_codestream(context),
+            FrontierPath::Multi => return self.prepare_wavefront_multitile_codestream(context),
+            FrontierPath::Quality => return self.prepare_quality_wavefront_codestream(context),
+            FrontierPath::QualityBounded => {
+                return self.prepare_quality_bounded_codestream(context);
+            }
+            FrontierPath::Stored => {}
         }
         if let (RateMode::ExplicitTarget, Some(OutputRateTarget::Bytes(target))) =
             (plan.rate_mode, plan.output_rate_target)
@@ -1086,97 +1097,64 @@ impl NativeBackend {
         Ok((parts, native_emit_plan(&context.plan)))
     }
 
-    /// Whether this encode can use the one-pass wavefront allocator.
-    ///
-    /// Eligible: one tile, one layer, an explicit byte target, irreversible
-    /// scalar-expounded coding of conventional unsigned 8-bit gray or RGB with
-    /// ICT, default code-block style, and no declared working-memory bound.
-    /// Every other mode keeps the existing stored/pipelined path.
-    fn wavefront_eligible(&self, context: &EncodeContext<'_>) -> bool {
+    /// Choose the path once. The planner's quantization policy also covers
+    /// stored encodes. In particular, a byte cap below 2 KiB can carry the
+    /// QualityLambda policy, but still needs exact rate control.
+    fn frontier_path(&self, context: &EncodeContext<'_>) -> FrontierPath {
+        use crate::plan::RateMode;
         let plan = &context.plan;
-        plan.perceptual.is_none()
-            && !plan.is_lossless()
-            && matches!(plan.rate_mode, crate::plan::RateMode::ExplicitTarget)
-            && matches!(plan.output_rate_target, Some(OutputRateTarget::Bytes(_)))
-            && matches!(plan.layer_plan, LayerPlan::Single)
-            && plan.code_block_style == CodeBlockStyle::default()
-            && plan.resource_limits.max_working_memory.is_none()
-            && wavefront_geometry_eligible(plan)
-    }
+        if plan.perceptual.is_some()
+            || plan.is_lossless()
+            || !matches!(
+                plan.rate_mode,
+                RateMode::ExplicitTarget | RateMode::QualityLambda
+            )
+            || plan.code_block_style != CodeBlockStyle::default()
+            || !wavefront_structure_eligible(plan)
+        {
+            return FrontierPath::Stored;
+        }
 
-    /// Whether a multi-tile explicit-byte-target encode can use one global
-    /// wavefront.
-    ///
-    /// Reuses the exact-rate structural controls (single layer, default style,
-    /// no declared working-memory bound, 8-bit irreversible scalar-expounded
-    /// geometry) but requires more than one tile, at least three decomposition
-    /// levels, and a conservative aggregate working-set estimate within the
-    /// documented ceiling. Shallower tiled grids keep the stored fallback.
-    /// Falling back here happens before any cursor is seeded.
-    fn wavefront_multi_tile_eligible(&self, context: &EncodeContext<'_>) -> bool {
-        let plan = &context.plan;
-        plan.perceptual.is_none()
-            && !plan.is_lossless()
-            && matches!(plan.rate_mode, crate::plan::RateMode::ExplicitTarget)
-            && matches!(plan.output_rate_target, Some(OutputRateTarget::Bytes(_)))
-            && matches!(plan.layer_plan, LayerPlan::Single)
-            && plan.code_block_style == CodeBlockStyle::default()
-            && plan.resource_limits.max_working_memory.is_none()
-            && tile_grid(plan).num_tiles() > 1
-            // The LL calibration was measured at three or more levels.
-            && plan.decomposition_levels >= 3
-            && wavefront_structure_eligible(plan)
-            && multi_tile_working_set_fits(context)
-    }
-
-    /// Whether this is a true fixed-slope ApproxQuality request.
-    ///
-    /// Requires `QualityLambda` with no byte target at all, so rate-limited
-    /// requests that merely fell back to lambda selection keep the old path.
-    fn quality_wavefront_eligible(&self, context: &EncodeContext<'_>) -> bool {
-        let plan = &context.plan;
-        plan.perceptual.is_none()
-            && !plan.is_lossless()
-            && matches!(plan.rate_mode, crate::plan::RateMode::QualityLambda)
-            && plan.output_rate_target.is_none()
-            && matches!(plan.layer_plan, LayerPlan::Single)
-            && plan.code_block_style == CodeBlockStyle::default()
-            && plan.resource_limits.max_working_memory.is_none()
-            && wavefront_geometry_eligible(plan)
-    }
-
-    /// Whether a fixed-slope ApproxQuality request must use the bounded
-    /// component visitor.
-    ///
-    /// That is any eligible multi-layer request, and any single-layer request
-    /// with a declared working-memory budget.
-    fn quality_bounded_wavefront_eligible(&self, context: &EncodeContext<'_>) -> bool {
-        let plan = &context.plan;
-        (plan.layer_plan.count() > 1 || plan.resource_limits.max_working_memory.is_some())
-            && plan.perceptual.is_none()
-            && !plan.is_lossless()
-            && matches!(plan.rate_mode, crate::plan::RateMode::QualityLambda)
-            && plan.output_rate_target.is_none()
-            && plan.code_block_style == CodeBlockStyle::default()
-            && wavefront_geometry_eligible(plan)
-    }
-
-    /// Test-only route label for gate assertions.
-    #[cfg(test)]
-    pub(crate) fn wavefront_route(&self, context: &EncodeContext<'_>) -> &'static str {
-        if self.wavefront_eligible(context) {
-            "exact"
-        } else if self.wavefront_multi_tile_eligible(context) {
-            "multi"
-        } else if self.quality_wavefront_eligible(context) {
-            "quality"
-        } else if self.quality_bounded_wavefront_eligible(context) {
-            "quality-bounded"
-        } else {
-            "legacy"
+        let tiles = tile_grid(plan).num_tiles();
+        if tiles == 0 || tiles > u32::from(u16::MAX) + 1 {
+            return FrontierPath::Stored;
+        }
+        let bounded = plan.resource_limits.max_working_memory.is_some()
+            || !matches!(plan.layer_plan, LayerPlan::Single);
+        match plan.output_rate_target {
+            None if plan.rate_mode == RateMode::QualityLambda => {
+                if bounded {
+                    FrontierPath::QualityBounded
+                } else {
+                    FrontierPath::Quality
+                }
+            }
+            Some(OutputRateTarget::Bytes(_)) if !bounded && tiles == 1 => FrontierPath::Exact,
+            Some(OutputRateTarget::Bytes(bytes)) if !bounded && plan.decomposition_levels >= 3 => {
+                // The joint tile budget is calibrated through 4 bpp.
+                // Higher gray targets can already give pixel-exact output
+                // on the stored path. Check geometry before seeding any tile.
+                let pixels = u64::from(plan.width) * u64::from(plan.height);
+                if bytes <= pixels / 2 && multi_tile_working_set_fits(context) {
+                    FrontierPath::Multi
+                } else {
+                    FrontierPath::Stored
+                }
+            }
+            _ => FrontierPath::Stored,
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn wavefront_route(&self, context: &EncodeContext<'_>) -> &'static str {
+        match self.frontier_path(context) {
+            FrontierPath::Exact => "exact",
+            FrontierPath::Multi => "multi",
+            FrontierPath::Quality => "quality",
+            FrontierPath::QualityBounded => "quality-bounded",
+            FrontierPath::Stored => "legacy",
+        }
+    }
     /// Encode the one eligible tile with the frontier allocator.
     ///
     /// The plan is cloned and rescaled to the finest shared quantizer so every
@@ -1401,11 +1379,30 @@ impl NativeBackend {
         let _p = crate::encode::profile_enter("native::quality_wavefront");
         let emit_plan = native_emit_plan(&context.plan);
         let main_header_segments = build_main_header_segments(&emit_plan)?;
-        let grid = tile_grid(&context.plan);
-        let tile = grid.tile_rect_at(0).ok_or_else(|| {
-            Jp2LamError::EncodeFailed("quality wavefront requires exactly one tile".into())
-        })?;
+        let tile_parts = tile_grid(&context.plan)
+            .tile_rects()
+            .into_iter()
+            .map(|tile| self.prepare_quality_tile(context, tile))
+            .collect::<Result<Vec<_>>>()?;
+        #[cfg(feature = "counters")]
+        crate::encode::counters::record_wavefront_packet_finalization();
+        Ok((
+            CodestreamParts {
+                main_header_segments,
+                tile_parts,
+            },
+            emit_plan,
+        ))
+    }
 
+    /// A fixed slope needs no exchange of bytes across tiles. Only one
+    /// tile's cursors are live, and every tile uses the image's pixel count
+    /// for the quality-to-slope mapping, just like the component visitor.
+    fn prepare_quality_tile(
+        &self,
+        context: &EncodeContext<'_>,
+        tile: TileRect,
+    ) -> Result<TilePart> {
         let geometry = wavefront_band_geometry(context, tile)?;
         let component_blocks: Vec<usize> = geometry
             .iter()
@@ -1427,16 +1424,8 @@ impl NativeBackend {
             &component_blocks,
         )?;
 
-        let bodies = finish_wavefront_cursors(cursors);
-        let payload = packets.finish(bodies)?;
-        #[cfg(feature = "counters")]
-        crate::encode::counters::record_wavefront_packet_finalization();
-
-        let parts = CodestreamParts {
-            main_header_segments,
-            tile_parts: vec![wavefront_tile_part(tile.tile_index, payload)?],
-        };
-        Ok((parts, emit_plan))
+        let payload = packets.finish(finish_wavefront_cursors(cursors))?;
+        wavefront_tile_part(tile.tile_index, payload)
     }
 
     /// Encode a fixed-slope ApproxQuality request through the bounded
@@ -1454,115 +1443,26 @@ impl NativeBackend {
         let emit_plan = native_emit_plan(&context.plan);
         let main_header_segments = build_main_header_segments(&emit_plan)?;
         let grid = tile_grid(&context.plan);
-        let tile = grid.tile_rect_at(0).ok_or_else(|| {
-            Jp2LamError::EncodeFailed("bounded quality wavefront requires exactly one tile".into())
-        })?;
-        let geometry = wavefront_band_geometry(context, tile)?;
         let pixel_count = u64::from(context.plan.width) * u64::from(context.plan.height);
         let mut store = EncodedBlockStore::from_resource_limits(&context.plan.resource_limits);
-        let mut layouts = Vec::with_capacity(context.plan.components.len());
-
-        // One component plane is live at a time; the MCT input triple is shared
-        // exactly as in the existing bounded visitor.
-        if native_use_mct(&context.plan) {
-            let inputs =
-                IctTileInputs::load(context, tile.x0, tile.y0, tile.width(), tile.height())?;
-            for (component_index, bands) in geometry.iter().enumerate().take(3) {
-                let data = inputs.output_component(component_index)?;
-                let plane = self.prepare_component_coefficients_97_from_input(
-                    context,
-                    component_index,
-                    tile.x0,
-                    tile.y0,
-                    tile.width(),
-                    tile.height(),
-                    data,
-                )?;
-                let layout = self.encode_quality_component_bounded(
-                    context,
-                    tile,
-                    &plane,
-                    bands,
-                    pixel_count,
-                )?;
-                layouts.push(store_tier1_layout(
-                    &mut store,
-                    component_index as u16,
-                    layout,
-                )?);
-            }
-            for (component_index, component) in context.plan.components.iter().enumerate().skip(3) {
-                let tc = tile_component_rect(&tile, component_index as u16, component);
-                if tc.width() == 0 || tc.height() == 0 {
-                    return Err(Jp2LamError::EncodeFailed(format!(
-                        "tile {} component {component_index} has empty tile-component extent",
-                        tile.tile_index
-                    )));
-                }
-                let plane = self.prepare_component_coefficients_97_rect(
-                    context,
-                    component_index,
-                    tc.x0,
-                    tc.y0,
-                    tc.width(),
-                    tc.height(),
-                )?;
-                let layout = self.encode_quality_component_bounded(
-                    context,
-                    tile,
-                    &plane,
-                    &geometry[component_index],
-                    pixel_count,
-                )?;
-                layouts.push(store_tier1_layout(
-                    &mut store,
-                    component_index as u16,
-                    layout,
-                )?);
-            }
-        } else {
-            for (component_index, component) in context.plan.components.iter().enumerate() {
-                let tc = tile_component_rect(&tile, component_index as u16, component);
-                if tc.width() == 0 || tc.height() == 0 {
-                    return Err(Jp2LamError::EncodeFailed(format!(
-                        "tile {} component {component_index} has empty tile-component extent",
-                        tile.tile_index
-                    )));
-                }
-                let plane = self.prepare_component_coefficients_97_rect(
-                    context,
-                    component_index,
-                    tc.x0,
-                    tc.y0,
-                    tc.width(),
-                    tc.height(),
-                )?;
-                let layout = self.encode_quality_component_bounded(
-                    context,
-                    tile,
-                    &plane,
-                    &geometry[component_index],
-                    pixel_count,
-                )?;
-                layouts.push(store_tier1_layout(
-                    &mut store,
-                    component_index as u16,
-                    layout,
-                )?);
-            }
+        let mut stored_tiles = Vec::new();
+        let mut selections = Vec::new();
+        // Share one storage limit across all tiles. Release each transform
+        // plane as soon as its retained blocks have been added to the store.
+        for tile in grid.tile_rects() {
+            let layouts = self.store_quality_tile(context, tile, pixel_count, &mut store)?;
+            selections.push(
+                layouts
+                    .iter()
+                    .map(stored_all_pass_selection)
+                    .collect::<Result<Vec<_>>>()?,
+            );
+            stored_tiles.push((tile, layouts));
         }
-
-        let shared_store = store.into_shared();
-        let final_selections = layouts
-            .iter()
-            .map(stored_all_pass_selection)
-            .collect::<Result<Vec<_>>>()?;
-        let tile_parts = build_stored_tile_parts(
-            &[(tile, layouts)],
-            vec![final_selections],
-            shared_store,
-            context,
-        )?;
+        let tile_parts =
+            build_stored_tile_parts(&stored_tiles, selections, store.into_shared(), context)?;
+        #[cfg(feature = "counters")]
+        crate::encode::counters::record_wavefront_packet_finalization();
         Ok((
             CodestreamParts {
                 main_header_segments,
@@ -1570,6 +1470,48 @@ impl NativeBackend {
             },
             emit_plan,
         ))
+    }
+
+    /// Both supported geometries have full-resolution, unsigned components.
+    /// The three ICT inputs are shared by the color component transforms.
+    fn store_quality_tile(
+        &self,
+        context: &EncodeContext<'_>,
+        tile: TileRect,
+        pixel_count: u64,
+        store: &mut EncodedBlockStore,
+    ) -> Result<Vec<StoredTier1Layout>> {
+        let geometry = wavefront_band_geometry(context, tile)?;
+        let inputs = native_use_mct(&context.plan)
+            .then(|| IctTileInputs::load(context, tile.x0, tile.y0, tile.width(), tile.height()))
+            .transpose()?;
+        let mut layouts = Vec::with_capacity(geometry.len());
+        for (component, bands) in geometry.iter().enumerate() {
+            let plane = if let Some(inputs) = &inputs {
+                self.prepare_component_coefficients_97_from_input(
+                    context,
+                    component,
+                    tile.x0,
+                    tile.y0,
+                    tile.width(),
+                    tile.height(),
+                    inputs.output_component(component)?,
+                )?
+            } else {
+                self.prepare_component_coefficients_97_rect(
+                    context,
+                    component,
+                    tile.x0,
+                    tile.y0,
+                    tile.width(),
+                    tile.height(),
+                )?
+            };
+            let layout =
+                self.encode_quality_component_bounded(context, tile, &plane, bands, pixel_count)?;
+            layouts.push(store_tier1_layout(store, component as u16, layout)?);
+        }
+        Ok(layouts)
     }
 
     /// Slope-encode one component plane block by block.
@@ -1608,6 +1550,8 @@ impl NativeBackend {
             |&(band_index, rect, max_bitplanes, weight): &(usize, CodeBlockRect, u8, f64)| {
                 let mut cursor = make_wavefront_cursor(plane, rect, max_bitplanes)?;
                 wavefront::drive_quality_block(&mut cursor, weight, tuning, true);
+                #[cfg(feature = "counters")]
+                wavefront::record_stats(std::slice::from_ref(&cursor), true);
                 layered_code_block(cursor, &bands[band_index], rect, tile.tile_index)
             };
         let encoded: Vec<t1::NativeEncodedTier1CodeBlock> = if wavefront_block_parallel(context)
@@ -3671,11 +3615,6 @@ fn wavefront_structure_eligible(plan: &EncodingPlan) -> bool {
     }
 }
 
-/// Structural gate for the single-tile wavefront paths.
-fn wavefront_geometry_eligible(plan: &EncodingPlan) -> bool {
-    tile_grid(plan).tile_rects().len() == 1 && wavefront_structure_eligible(plan)
-}
-
 /// Restore the finest shared quantizer for the wavefront path.
 ///
 /// `ExplicitTarget`'s derived scale bottoms out at `FINE_TARGET_SCALE`
@@ -3685,6 +3624,9 @@ fn wavefront_geometry_eligible(plan: &EncodingPlan) -> bool {
 /// coarsened.
 fn wavefront_fine_plan(plan: &EncodingPlan) -> EncodingPlan {
     let mut fine = plan.clone();
+    if matches!(fine.output_rate_target, Some(OutputRateTarget::Bytes(_))) {
+        fine.rate_mode = crate::plan::RateMode::ExplicitTarget;
+    }
     fine.rescale_quantizers(fine.quant_scale.min(crate::plan::FINE_TARGET_SCALE));
     fine
 }
@@ -5107,7 +5049,10 @@ mod tests {
             context.plan.rate_mode,
             crate::plan::RateMode::ExplicitTarget
         );
-        assert!(NativeBackend.wavefront_eligible(&context));
+        assert_eq!(
+            NativeBackend.frontier_path(&context),
+            super::FrontierPath::Exact
+        );
     }
 
     #[test]
@@ -5117,23 +5062,35 @@ mod tests {
             ..ResourceLimits::default()
         };
         let context = explicit_rgb_context(256, 256, OutputFormat::J2k, limits);
-        assert!(!NativeBackend.wavefront_eligible(&context));
+        assert_eq!(
+            NativeBackend.frontier_path(&context),
+            super::FrontierPath::Stored
+        );
     }
 
     #[test]
     fn wavefront_route_leaves_lossless_styled_and_layered_paths_unchanged() {
         let lossless = rgb_context(64, 64, 100, ResourceLimits::default());
-        assert!(!NativeBackend.wavefront_eligible(&lossless));
+        assert_eq!(
+            NativeBackend.frontier_path(&lossless),
+            super::FrontierPath::Stored
+        );
 
         let mut styled =
             explicit_rgb_context(256, 256, OutputFormat::J2k, ResourceLimits::default());
         styled.plan.code_block_style.bypass = true;
-        assert!(!NativeBackend.wavefront_eligible(&styled));
+        assert_eq!(
+            NativeBackend.frontier_path(&styled),
+            super::FrontierPath::Stored
+        );
 
         let mut layered =
             explicit_rgb_context(256, 256, OutputFormat::J2k, ResourceLimits::default());
         layered.plan.layer_plan = crate::plan::LayerPlan::Geometric(2);
-        assert!(!NativeBackend.wavefront_eligible(&layered));
+        assert_eq!(
+            NativeBackend.frontier_path(&layered),
+            super::FrontierPath::Stored
+        );
     }
 
     #[test]

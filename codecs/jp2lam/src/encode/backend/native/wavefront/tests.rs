@@ -220,6 +220,73 @@ fn multitile_wavefront_route_gates() {
 }
 
 #[test]
+fn tiny_hard_caps_keep_exact_rate_routing_through_the_planner_boundary() {
+    for image in [quality_image(), gray_image(64)] {
+        for format in [OutputFormat::J2k, OutputFormat::Jp2] {
+            for cap in [384, 511, 1024, 2047, 2048] {
+                let mut options = tiled_options(64, cap);
+                options.format = format;
+                let context = EncodeContext::new(&image, &options).unwrap();
+                assert_eq!(NativeBackend.wavefront_route(&context), "exact");
+                let file = crate::encode::encode(&image, &options).unwrap();
+                assert!(file.len() as u64 <= cap);
+                crate::decode::decode_jp2(&file).unwrap();
+                options.resource_limits.max_threads = Some(1);
+                assert_eq!(file, crate::encode::encode(&image, &options).unwrap());
+            }
+        }
+    }
+}
+
+#[test]
+fn tiled_gray_caps_use_the_joint_frontier_through_four_bpp() {
+    let image = gray_image(64);
+    for cap in [512, 1024, 1536, 2048, 2049] {
+        let options = tiled_options(32, cap);
+        let context = EncodeContext::new(&image, &options).unwrap();
+        let route = if cap <= 2048 { "multi" } else { "legacy" };
+        assert_eq!(NativeBackend.wavefront_route(&context), route);
+        let file = crate::encode::encode(&image, &options).unwrap();
+        assert!(file.len() as u64 <= cap);
+        crate::decode::decode_jp2(&file).unwrap();
+    }
+}
+
+#[test]
+fn tiled_quality_retains_the_same_pixels_across_layers_and_memory_limits() {
+    for image in [gray_image(64), quality_image()] {
+        let mut options = tiled_options(23, 2048);
+        options.rate_control = None;
+        options.quality = 77;
+        for order in [ProgressionOrder::Lrcp, ProgressionOrder::Cprl] {
+            let mut encode = |layers, limit, route| {
+                options.coding.layers = layers;
+                options.coding.progression_order = order;
+                options.resource_limits.max_working_memory = limit;
+                let context = EncodeContext::new(&image, &options).unwrap();
+                assert_eq!(NativeBackend.wavefront_route(&context), route);
+                crate::encode::encode(&image, &options).unwrap()
+            };
+            let single = encode(QualityLayers::One, None, "quality");
+            let bounded = encode(QualityLayers::One, Some(65536), "quality-bounded");
+            let layered = encode(QualityLayers::Count(3), None, "quality-bounded");
+            let reference = crate::decode::decode_jp2(&single).unwrap();
+            for bytes in [bounded, layered] {
+                let image = crate::decode::decode_jp2(&bytes).unwrap();
+                assert_eq!(image.components.len(), reference.components.len());
+                assert!(
+                    image
+                        .components
+                        .iter()
+                        .zip(&reference.components)
+                        .all(|(actual, expected)| actual.data == expected.data)
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn multitile_wavefront_requires_calibrated_depth() {
     let image = quality_image();
     for levels in [0u8, 1, 2] {
