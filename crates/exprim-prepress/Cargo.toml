@@ -36,7 +36,7 @@ oracle-mox = ["exprim-color/oracle-mox"]
 [dependencies]
 exprim-color = { version = "0.5.0", path = "../exprim-color" }
 exprim-core = { version = "0.5.0", path = "../exprim-core" }
-jp2lam = { version = "0.4.2", path = "../../codecs/jp2lam", default-features = false }
+jp2lam = { version = "0.5.0", path = "../../codecs/jp2lam", default-features = false }
 png = { version = "0.18", optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

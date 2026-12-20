@@ -267,7 +267,7 @@ fn report_de00(page: u32, renders: &[(String, RenderedPage)]) -> Result<(), Stri
         for pixel in pixels.chunks_exact_mut(4) {
             pixel.swap(0, 2);
         }
-        let stats = color_core::raster::compare_rgba_bgra(
+        let stats = exprim_color::cie::raster::compare_rgba_bgra(
             &ours,
             &pixels,
             width as usize,

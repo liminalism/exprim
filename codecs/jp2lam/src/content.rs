@@ -79,7 +79,7 @@ impl ContentClass {
 /// Cheap global statistics read from a single luma-histogram pass.
 #[derive(Debug, Clone, Copy)]
 pub struct ContentStats {
-    /// Fraction of pixels brighter than [`BRIGHT_LUMA_MIN`] — the near-white page ground.
+    /// Fraction of pixels with 8-bit luma above 224, indicating near-white paper.
     pub bright_share: f32,
     /// Shannon entropy (bits) of the 256-bin luma histogram; low for flat document pages.
     pub entropy: f32,

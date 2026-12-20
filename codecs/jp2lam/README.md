@@ -27,7 +27,7 @@ The current goal is practical document-image interoperability first: a small Rus
 
 ```toml
 [dependencies]
-jp2lam = "0.3"
+jp2lam = "0.5"
 ```
 
 The production SSIMULACRA2 metric comes from the published
@@ -169,7 +169,9 @@ This is not a universal JPEG 2000 or JPX decoder yet. Arbitrary ICC profiles, mu
 
 ## Quality Guide
 
-Prefer `RateControl` for new code. `Lossless` selects reversible 5/3. `Quality { level, effort }` is the canonical quality scale: `level` is a verified SSIMULACRA2 floor of the same value (quality 80 means score 80 on every image and resolution), and the encoder emits the smallest stream that meets it, spending up to `effort` metric evaluations to find it; `EncodeOptions::photo_quality(80)` is the one-call form. `ApproxQuality(0..=99)` is the legacy open-loop photographic preset: one encode at a rate derived from the number, cheap and unmeasured, whose perceptual quality varies with content and resolution (preset 80 measured SSIMULACRA2 52 at 0.8 MP and 14 at 50 MP). `Perceptual(PerceptualTarget)` is the expert form of `Quality` with a raw fractional score, and its optional `display` profile (`PerceptualTarget::for_display`, `EncodeOptions::display_photo`, CLI `--display eink:WxH` / `--display tablet:WxH`) moves the floor to where the reader sees it: source and candidate are both box-filtered in linear light into the display box (fit inside, aspect preserved, never upscaled) and, for `Eink`, folded to display luminance, so the score means "SSIMULACRA2 at display size". That metric is cheaper and more permissive than the source-resolution one, so a display target spends at most three evaluations - one encode plus two corrections - and still refuses to emit an under-floor stream; 72-75 with `Eink` and `Fast` effort suits small page images. A profile that conditions nothing for the source - a color panel the image already fits, or an e-ink panel for a gray source - is planned as the plain `Quality` target with the effort's own search (`DisplayProfile::conditions`): the display policy at box == source shipped first probes up to 1.5x the bytes of that search. `DisplayProfile::resampling_source()` (CLI `--resample`) goes one step further and encodes the display-sized image instead of the source, so the pixels the reader will never see are never coded: on the 2026-09-05 display corpus (11 photos, 0.8-6 MP, floor 70 into e-ink 600x450) that is 0.44x the bytes, 0.26x the encode time and 0.30x the decode time of the same target at source resolution, with every emitted stream still clearing the floor when re-measured against a linear-light downscale of the original. **It changes the emitted image dimensions** - `DisplayProfile::encoded_size(width, height)` says what they will be - so whatever places the image must read them back; it is off by default, and skipped when the source is less than `DisplayProfile::RESAMPLE_MIN_FACTOR` (1.25x) larger than the box. Two inputs resolve a `Quality` or `Perceptual` target to reversible 5/3, which meets any floor exactly, instead of failing: a floor of 100 (only an identical image scores 100), and a source below the metric's 8x8 minimum, which has no score. Verified quality needs 8-bit unsigned gray or enumerated sRGB; 10-16-bit input takes `ApproxQuality` or an exact-rate target. The exact-rate variants (`TargetBytes`, `TargetBitsPerPixel`, `CompressionRatio`) target the complete J2K codestream or JP2 file and allocate bytes by measured mean-squared error, not by the perceptual metric. The legacy `quality` field retains its compatibility meaning when `rate_control` is absent.
+Prefer `RateControl` for new code. `Lossless` selects reversible 5/3. `Quality { level, effort }` is the canonical quality scale: `level` is a verified SSIMULACRA2 floor of the same value (quality 80 means score 80 on every image and resolution), and the encoder emits the smallest stream that meets it, spending up to `effort` metric evaluations to find it; `EncodeOptions::photo_quality(80)` is the one-call form. `ApproxQuality(0..=99)` selects a fast photographic preset without measuring a decoded score. Its perceptual quality varies with content and resolution.
+
+`Perceptual(PerceptualTarget)` is the expert form of `Quality` with a raw fractional score, and its optional `display` profile (`PerceptualTarget::for_display`, `EncodeOptions::display_photo`, CLI `--display eink:WxH` / `--display tablet:WxH`) moves the floor to where the reader sees it: source and candidate are both box-filtered in linear light into the display box (fit inside, aspect preserved, never upscaled) and, for `Eink`, folded to display luminance, so the score means "SSIMULACRA2 at display size". That metric is cheaper and more permissive than the source-resolution one, so a display target spends at most three evaluations - one encode plus two corrections - and still refuses to emit an under-floor stream; 72-75 with `Eink` and `Fast` effort suits small page images. A profile that conditions nothing for the source - a color panel the image already fits, or an e-ink panel for a gray source - is planned as the plain `Quality` target with the effort's own search (`DisplayProfile::conditions`): the display policy at box == source shipped first probes up to 1.5x the bytes of that search. `DisplayProfile::resampling_source()` (CLI `--resample`) goes one step further and encodes the display-sized image instead of the source, so the pixels the reader will never see are never coded: on the 2026-09-05 display corpus (11 photos, 0.8-6 MP, floor 70 into e-ink 600x450) that is 0.44x the bytes, 0.26x the encode time and 0.30x the decode time of the same target at source resolution, with every emitted stream still clearing the floor when re-measured against a linear-light downscale of the original. **It changes the emitted image dimensions** - `DisplayProfile::encoded_size(width, height)` says what they will be - so whatever places the image must read them back; it is off by default, and skipped when the source is less than `DisplayProfile::RESAMPLE_MIN_FACTOR` (1.25x) larger than the box. Two inputs resolve a `Quality` or `Perceptual` target to reversible 5/3, which meets any floor exactly, instead of failing: a floor of 100 (only an identical image scores 100), and a source below the metric's 8x8 minimum, which has no score. Verified quality needs 8-bit unsigned gray or enumerated sRGB; 10-16-bit input takes `ApproxQuality` or an exact-rate target. The exact-rate variants (`TargetBytes`, `TargetBitsPerPixel`, `CompressionRatio`) target the complete J2K codestream or JP2 file and allocate bytes using estimated and measured rate–distortion gains. The legacy `quality` field retains its compatibility meaning when `rate_control` is absent.
 
 The table below is the legacy `quality` / `ApproxQuality` preset scale, not the verified `Quality` scale:
 
@@ -180,6 +182,61 @@ The table below is the legacy `quality` / `ApproxQuality` preset scale, not the 
 | `60..85` | Practical range for documents, screenshots, illustrations, and mixed images |
 | `90..99` | High-fidelity lossy output                                                  |
 |    `100` | Lossless output                                                             |
+
+### How lossy rate control spends work
+
+The direct encoder handles unsigned 8-bit grayscale and sRGB with the
+irreversible 9/7 transform, default code-block style and, for RGB, the
+irreversible color transform. It uses the same rate-control API as before.
+
+- With `ApproxQuality` or document trimming, a slope estimate selects
+  work before MQ coding. The encoder keeps every pass it starts. These
+  presets can produce different sizes and pixels from earlier versions.
+- With `TargetBytes`, `TargetBitsPerPixel` or `CompressionRatio`, the
+  allocator compares measured distortion gains and exact byte costs. It
+  can hold up to one pending bitplane per block, or at most three coding
+  passes. It terminates each selected codeword once and writes each packet
+  once. The cap includes the requested container. A target too small for
+  mandatory headers produces an error. A feasible target can have space
+  left over.
+- `Quality` and `Perceptual` verify a decoded score. Their search can
+  evaluate several candidates.
+
+A single tile can use direct progressive output for up to eight layers
+when its estimated working set fits. The one-layer multi-tile byte allocator
+covers at least three wavelet levels and targets through 4 bpp, subject to
+a working-set check. Larger requests, other sample formats and custom
+code-block styles can use the stored path. Setting
+`ResourceLimits::max_working_memory` selects bounded storage for byte
+targets. Slope presets can keep their pass decisions while processing
+one component at a time and using bounded storage. The default path trades
+more live coefficient state for fewer coding passes. Use a memory limit
+for large images when the working set matters.
+
+### Lossy encoding benchmark
+
+Kodak's 24 images on a high-memory Google Colab CPU runtime with an AMD
+EPYC 7B12. The table shows the mean of per-image median encoding times
+from packed pixels to in-memory JP2. Both encoders used five wavelet
+levels, 64 × 64 code-blocks and the indicated worker count. Each jp2lam
+file was capped at the smaller of the requested size and the OpenJPEG
+2.5.4 file size. OpenJPEG decoded both files for quality scoring.
+
+| Target | jp2lam 1 worker | OpenJPEG 1 worker | jp2lam 4 workers | OpenJPEG 4 workers | Δ PSNR (dB) | Δ SSIMULACRA2 |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0.25 bpp | 12.19 ms | 67.24 ms | 5.45 ms | 23.13 ms | +0.008 | +1.113 |
+| 0.5 bpp | 14.79 ms | 67.41 ms | 6.53 ms | 23.54 ms | +0.008 | +0.818 |
+| 1 bpp | 18.95 ms | 67.79 ms | 7.92 ms | 23.64 ms | +0.009 | +0.433 |
+| 2 bpp | 27.35 ms | 68.03 ms | 10.61 ms | 24.30 ms | +0.011 | +0.170 |
+| 4 bpp | 42.44 ms | 68.36 ms | 15.28 ms | 24.20 ms | +0.018 | +0.045 |
+
+Quality deltas are mean jp2lam scores minus OpenJPEG scores. Every Kodak
+file met its cap. The largest individual deficits were 0.022 dB PSNR
+and 0.236 SSIMULACRA2 points. The direct allocator retained all 398,545
+generated passes in 324 photographic preset encodes. Hard-capped
+encodes left at most three uncommitted passes per block. On a 7.4 MP
+holdout at 1 bpp with four workers, peak process RSS was 202 MiB, versus
+165 MiB for OpenJPEG and 88 MiB for the previous jp2lam encoder.
 
 ## Supported Input
 
@@ -321,26 +378,30 @@ The encoder pipeline is organized around the standard JPEG 2000 stages:
 3. Apply color transform where needed.
 4. Run reversible 5/3 or irreversible 9/7 DWT.
 5. Quantize lossy coefficients.
-6. Encode code-block bit-planes with Tier-1 coding.
-7. Select truncation points with PCRD.
-8. Build packets and packet headers.
+6. Advance Tier-1 coding passes according to the requested rate control.
+7. Finalize the retained codewords and any intermediate quality layers.
+8. Write packet headers and codeword segments in progression order.
 9. Write codestream markers.
 10. Wrap the codestream in JP2 boxes when requested.
 
-The crate also has an explicit Annex B geometry layer for tiles, tile-components, subbands, precincts, and code-blocks. Fixed and automatic tiling use reference-grid-aware DWT phase, and the production writer streams selected code-block payloads from bounded RAM/spill storage.
+Annex B geometry covers tiles, tile-components, subbands, precincts and
+code-blocks. Fixed and automatic tiling account for the reference grid
+when setting the DWT phase. Direct rate control builds packets from
+retained codewords. The stored allocator can spill code-block payloads
+to disk and select truncation points after Tier-1 coding.
 
 ## Features
 
 Default library build:
 
 ```toml
-jp2lam = "0.3"
+jp2lam = "0.5"
 ```
 
 Optional CLI:
 
 ```toml
-jp2lam = { version = "0.3", features = ["cli"] }
+jp2lam = { version = "0.5", features = ["cli"] }
 ```
 
 Available feature flags:

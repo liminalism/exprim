@@ -75,6 +75,45 @@ record exprim.evidence.jp2-openjpeg-encode-20261219/1 : evidence {
     author "Joe King"
 }
 
+record exprim.evidence.jp2lam-colab-archive/1 : evidence {
+    title "Reproducible Colab benchmark archive"
+    state verified
+    result pass
+    method observation
+    observed_at git:e57c56c93884d3fb340828b3fa06fc70cff82773
+    summary """
+        Contains raw matched-size and nominal results, processor metadata, counters, lossless comparisons, progressive prefix validation, profiled leaf symbols and peak RSS. The interactive report was exercised in Chromium. No source images or benchmark executables are in the archive.
+        Capture "docs/benchmarks/jp2lam-encoder-iteration-6.zip": 2840583 bytes; sha256:5a9fc5794490e3ff5f8019266934e355b1effc067367d7bf61d763f5b6b17eaf (identity only; raw capture is not a retained artifact).
+        """
+    author "dk"
+}
+
+record exprim.evidence.jp2lam-colab-progressive/1 : evidence {
+    title "Colab checks across layered, tiled and preset output"
+    state verified
+    result pass
+    method observation
+    observed_at git:e57c56c93884d3fb340828b3fa06fc70cff82773
+    summary """
+        Checked 984 tiled and small-cap cases, 1074 preset/profile cases and 785 layered cases. OpenJPEG decoded 9210 progressive prefixes without warnings. Another 180 synthetic prefixes verified the geometric split under large underfill. All repeats on those synthetic inputs followed pixel-exact reconstruction. The regression suites passed 682 default, 670 minimal, 578 counter-enabled and 695 all-feature tests. Strict Clippy introduced zero diagnostics relative to the baseline.
+        Capture "docs/benchmarks/jp2lam-encoder-iteration-6/additional/prefixes/results.json": 1383 bytes; sha256:b2e520c3fd8ae6d61b094a2cce236e5b9b31fcdf89de92687891fbb1c935f755 (identity only; raw capture is not a retained artifact).
+        """
+    author "dk"
+}
+
+record exprim.evidence.jp2lam-colab-rdo/1 : evidence {
+    title "Matched lossy encoding and Tier-1 accounting on Colab"
+    state verified
+    result pass
+    method observation
+    observed_at git:e57c56c93884d3fb340828b3fa06fc70cff82773
+    summary """
+        Across Kodak and two holdouts, jp2lam won all 30 mean timing comparisons including the OpenJPEG core interval and all mean quality comparisons at equal or smaller size. Kodak at 1 bpp took 18.95 versus 67.79 ms and 7.92 versus 23.64 ms for one and four workers. All 42 lossless files and decoded pixels matched the baseline. At most three pending passes per block for exact rates. All 398545 passes retained for 324 photographic presets. The large four-worker sample at 1 bpp reached 202 MiB versus 88 MiB before.
+        Capture "docs/benchmarks/jp2lam-encoder-iteration-6/paired.csv": 7267 bytes; sha256:fb36a8ec5557416296eb03a2bfafa2c40401669441a05ae7189f41f37471f34a (identity only; raw capture is not a retained artifact).
+        """
+    author "dk"
+}
+
 record exprim.evidence.jp2lam-five-comparison/1 : evidence {
     title "Iteration 5 Kodak encode, cross-decode and fidelity comparisons"
     state verified
@@ -229,6 +268,19 @@ record exprim.evidence.jp2lam-repaired-kodak/1 : evidence {
         Capture "docs/benchmarks/jp2lam-encoder-iteration-1/quality.csv": 9345 bytes; sha256:ce1adcf7b241a8917013c07e0feda9f0f964c42c950c6224e67744c2f5f08f14 (identity only; raw capture is not a retained artifact).
         """
     author "Joe King"
+}
+
+record exprim.evidence.jp2lam-version-050/1 : evidence {
+    title "jp2lam 0.5.0 version and local compatibility checks"
+    state verified
+    result pass
+    method observation
+    observed_at git:e57c56c93884d3fb340828b3fa06fc70cff82773
+    summary """
+        All ten dependency graphs resolve jp2lam 0.5.0 under locked Cargo. The codec package compiled, the workspace and PDFium differential tool compiled, strict codec rustdoc passed and the unified facade and prepress tests passed. The wider release record tracks the zero-warning Clippy and remaining upstream-index-dependent checks.
+        Capture "docs/benchmarks/jp2lam-encoder-iteration-6/diagnostics/tests.txt": 224 bytes; sha256:8af74fee273267ca0004dc08fa8f084d3fda4440617e122ebae2a5fdc9911d0f (identity only; raw capture is not a retained artifact).
+        """
+    author "dk"
 }
 
 record exprim.evidence.kodak-encoder-spans/1 : evidence {

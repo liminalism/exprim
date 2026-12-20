@@ -72,7 +72,7 @@ exprim-prepress = { version = "0.5.0", path = "crates/exprim-prepress", optional
 exprim = { path = ".", features = ["test-support"] }
 flate2 = { version = "1.1.9", features = ["zlib-rs"] }
 hayro-ccitt = "0.3"
-jp2lam = { version = "0.4.2", path = "codecs/jp2lam", default-features = false }
+jp2lam = { version = "0.5.0", path = "codecs/jp2lam", default-features = false }
 jpeg-encoder = { version = "=0.7.1", features = ["simd"] }
 png = "0.18"
 skrifa = "0.49.0"

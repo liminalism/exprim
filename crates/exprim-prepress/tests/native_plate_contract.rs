@@ -203,17 +203,20 @@ fn crop_origin_user_unit_and_clockwise_rotation_map_each_plate_pixel() -> Result
         )?;
         let page = prepare(&snapshot)?;
         assert_eq!(page.dimensions(), size, "rotation {degrees}");
+        let expected_cyan = |x, y| {
+            if xs.contains(&x) && ys.contains(&y) {
+                u16::MAX
+            } else {
+                0
+            }
+        };
         for y in 0..size[1] {
             let strip = page.render_strip(y, 1, size[0] as usize * 8)?;
             let cyan = strip.plane(0).ok_or("missing cyan")?;
             for x in 0..size[0] {
                 assert_eq!(
                     cyan[x as usize],
-                    if xs.contains(&x) && ys.contains(&y) {
-                        u16::MAX
-                    } else {
-                        0
-                    },
+                    expected_cyan(x, y),
                     "rotation {degrees} at {x},{y}"
                 );
             }

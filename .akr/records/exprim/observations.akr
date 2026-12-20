@@ -239,6 +239,25 @@ record exprim.jp2.buffer-pool-20261127/3 : observation {
     author "dk"
 }
 
+record exprim.jp2.colab-rdo-throughput/1 : observation {
+    title "Matched lossy encoding throughput and quality on Colab"
+    state verified
+    statement """
+        Kodak one-worker means were 12.19, 14.79, 18.95, 27.35 and 42.44 ms at 0.25, 0.5, 1, 2 and 4 bpp, versus 67.24, 67.41, 67.79, 68.03 and 68.36 ms for OpenJPEG 2.5.4. Four-worker means were 5.45, 6.53, 7.92, 10.61 and 15.28 ms versus 23.13, 23.54, 23.64, 24.30 and 24.20 ms. Mean PSNR and SSIMULACRA2 improved at all five rates on all three corpora. Every file met its matched cap. Three small grayscale holdouts were slower at 4 bpp with four workers. Live cursor storage is a material memory cost on large images.
+        """
+    observed_at git:e57c56c93884d3fb340828b3fa06fc70cff82773
+    method instrumented
+    watches [
+        "codecs/jp2lam/src/encode/**",
+        "codecs/jp2lam/src/mq/**",
+        "codecs/jp2lam/src/plan/**",
+        "codecs/jp2lam/src/dwt/**"
+    ]
+    derived_from [ @exprim.jp2.lossy-encoder-parity ]
+    supported_by [ @exprim.evidence.jp2lam-colab-rdo ]
+    author "dk"
+}
+
 record exprim.jp2.kodak-encoder-hotspots/1 : observation {
     title "Excess precision multiplies Tier-1 work at 1 bpp and per-block costs dominate lossless"
     state superseded
@@ -304,6 +323,29 @@ record exprim.jp2.openjpeg-throughput-observation-20261219/2 : observation {
     supersedes [ @exprim.jp2.openjpeg-throughput-observation-20261219/1 ]
     supported_by [ @exprim.evidence.jp2lam-five-comparison/1 ]
     author "Joe King"
+}
+
+record exprim.jp2.rdo-rejected-optimizations/1 : observation {
+    title "Rejected lossy JPEG 2000 rate allocation and Tier-1 experiments"
+    state verified
+    statement """
+        Rate forecasts are useful for choosing what to open, never for proving byte feasibility. Dropping four low planes lost up to 3.166 SSIMULACRA2 points. A first serial heap lost 0.18–0.33 dB. A zero-immediate-gain pass sometimes unlocks valuable work, as on Kodak 18 where three passes blocked an equal-cost 29-pass hull choice.
+
+        Do not raise the parallel prefix to 90% or repeat low-threshold group commits. They can cost 0.48 dB or pay for slopes below one while leaving slopes near 79 unused. Tighter scheduling cut rejected scans 35% at a worst loss of 3.6 SSIMULACRA2 points. A late veto based on forecast cost versus 256 or fewer remaining bytes saved at most 0.3% total scan work alone. Broader pruning saved 0.7% but lost 0.568 points on Kodak 20.
+
+        Marginal entropy overestimated a smooth chroma plane by 599 versus 18 actual bytes. Ignoring spatial dependence lost 1.09 dB at shallow depths. Uncalibrated zero-level presets grew 311% and a luma-only adjustment cost 5.68 dB on gray. Removing forecast clamps erased low-contrast detail. Preserve component-aware clipped gradients, especially for tiled and low-resolution work.
+
+        Reusing the document refinement estimate at plane zero invents gain because centered residuals have equal squared errors. Reprice after significance or quality 50 spends 9% extra bytes. Extending the joint high-rate tiled path past 4 bpp changed a previously pixel-exact gray page at 6 bpp.
+
+        A terminal MQ flush can shrink by a byte. Earlier layer cuts require continuation-safe lengths and a stuffing check. Recounting every layer on every candidate doubled elapsed time. Using only a loose header bound changed 24 of 30 scheduling results. Underfilled counted layers need actual body sizes, otherwise the first of four layers can take 79.6% of packet bytes.
+
+        A fused three-plane input transform spent more time initializing and synchronizing planes. Retaining both planar and packed coefficients raised memory. Grouping work by estimated MQ cost, alternate shift or exchange selection, split byte-out and stripe candidate masks had mixed results. Pulling midpoint distances out of the inner loop kept 4,032 files identical but slowed four-worker 4 bpp by 5%. Re-evaluate only against a new CPU profile and full matched-size checks.
+        """
+    observed_at git:e57c56c93884d3fb340828b3fa06fc70cff82773
+    method instrumented
+    watches [ "codecs/jp2lam/src/encode/backend/native/**", "codecs/jp2lam/src/mq/**" ]
+    derived_from [ @exprim.jp2.single-pass-rdo ]
+    author "dk"
 }
 
 record exprim.memory.peak-after-20261120/1 : observation {

@@ -67,7 +67,8 @@ were internal and never published.
 
 - Changed workspace licensing from `MIT` to dual **`MIT OR Apache-2.0`**
   (`LICENSE-MIT`, `LICENSE-APACHE`).
-- Updated `jp2lam` to `0.4.2` and `jbig2enc-rust` to `0.6.4`.
+- Updated `jp2lam` to `0.5.0` for single-pass lossy rate control and
+  `jbig2enc-rust` to `0.6.4`.
 
 ## 0.4.5 — 2026-11-24
 

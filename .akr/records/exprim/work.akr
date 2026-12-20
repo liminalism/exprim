@@ -60,7 +60,7 @@ record exprim.jbig2.ffi-facade/1 : work {
 
 record exprim.jp2.document-slope-frontier/1 : work {
     title "Apply the document trim threshold before MQ"
-    state proposed
+    state completed
     scope [
         path "codecs/jp2lam/src/dwt/pcrd.rs",
         path "codecs/jp2lam/src/encode/backend/native/**",
@@ -83,12 +83,14 @@ record exprim.jp2.document-slope-frontier/1 : work {
                 Check zero rejected passes, deterministic bytes, layers, memory bounds, decoding and hard-cap separation. Keep the document quantizer and measured threshold rationale.
                 """
             method observation
+            verified_by [ @exprim.evidence.jp2lam-colab-progressive ]
         }
         check trim {
             statement """
                 Test document presets with gray and color content against stored trimming and quantify any changes in size, decoded fidelity, endpoint selection and timing.
                 """
             method observation
+            verified_by [ @exprim.evidence.jp2lam-colab-progressive ]
         }
     }
     derived_from [ @exprim.jp2.single-pass-rdo ]
@@ -252,7 +254,7 @@ record exprim.jp2.kodak-encoder-profile/1 : work {
 
 record exprim.jp2.lossy-encoder-parity/1 : work {
     title "Match OpenJPEG lossy encoding throughput and quality at equal size"
-    state proposed
+    state completed
     scope [ path "codecs/jp2lam/**", path "docs/benchmarks/jp2lam-encoder-*" ]
     intent """
         Close the remaining lossy encoding gaps across the Kodak rate ladder and verify on independent images without weakening interoperability, byte caps or fidelity. Leave lossless behavior unchanged.
@@ -276,18 +278,21 @@ record exprim.jp2.lossy-encoder-parity/1 : work {
                 Check each cap and per-image fidelity against iteration five. Compare actual bytes versus PSNR and SSIMULACRA2 against OpenJPEG including independent images. Reach equal or better quality for the size.
                 """
             method observation
+            verified_by [ @exprim.evidence.jp2lam-colab-rdo ]
         }
         check regressions {
             statement """
                 Run default and minimal tests, verify interoperability, worker determinism and lossless output invariance. Record any verification limitations.
                 """
             method observation
+            verified_by [ @exprim.evidence.jp2lam-colab-progressive ]
         }
         check throughput {
             statement """
                 Measure matched release encoding against iteration five and OpenJPEG at 0.25, 0.5, 1, 2 and 4 bpp, including one and four workers. Reach parity or faster.
                 """
             method observation
+            verified_by [ @exprim.evidence.jp2lam-colab-rdo ]
         }
     }
     after [ @exprim.jp2.encoder-parity-iterations ]
@@ -417,7 +422,7 @@ record exprim.jp2.plane-pool/2 : work {
 
 record exprim.jp2.prepare-050/1 : work {
     title "Prepare the jp2lam 0.5.0 minor release for the new lossy allocator"
-    state proposed
+    state completed
     scope [
         path "CHANGELOG.md",
         path "CLAUDE.md",
@@ -433,6 +438,9 @@ record exprim.jp2.prepare-050/1 : work {
         path "crates/exprim-prepress/Cargo.toml",
         path "scripts/publish-0.5.0.ps1",
         path "tools/pdfium-diff/Cargo.lock",
+        path "tools/pdfium-diff/Cargo.toml",
+        path "tools/pdfium-diff/src/main.rs",
+        path "tools/pdfium-diff/src/multi.rs",
         path "tools/pdfium-text-diff/Cargo.lock",
         path "tools/render-bench/exprim/Cargo.lock",
         path "tools/render-probe/probe/Cargo.lock"
@@ -440,27 +448,33 @@ record exprim.jp2.prepare-050/1 : work {
     intent """
         After the high-memory benchmark, bump jp2lam from 0.4.2 to 0.5.0. Align local consumers, publishing checks and documentation. Record rejected experiments, measurement boundaries and outstanding release gates. Keep registry publication and the wider engine release separate.
         """
+    trace [
+        "The user requested a minor bump after measuring on a high-memory Colab CPU. Reconcile every consumer of the pre-1.0 crate, including release registry checks.",
+        "The PDFium comparison tool still depended on a missing color-core checkout. Use the migrated raster statistics API in exprim-color to refresh its jp2lam 0.4.0 lock.",
+        "Preserve unrelated third-party lock selections. The broader release matrix still requires separate lint, decoder, interoperability and publication checks for the new version."
+    ]
     acceptance {
         check report {
             statement """
                 Preserve measurements from an isolated high-memory CPU runtime with reproducible tooling, failed approaches and known limitations.
                 """
             method observation
+            verified_by [ @exprim.evidence.jp2lam-colab-archive ]
         }
         check versions {
             statement """
                 Confirm all jp2lam path constraints, tracked locks and packaging checks identify the new version. Verify the packaged crate, explicit memory limits and downstream compatibility.
                 """
             method observation
+            verified_by [ @exprim.evidence.jp2lam-version-050 ]
         }
     }
     derived_from [ @exprim.jp2.lossy-encoder-parity ]
-    author "dk"
 }
 
 record exprim.jp2.progressive-rate-frontier/1 : work {
     title "Continue exact-rate cursors across progressive quality layers"
-    state proposed
+    state completed
     scope [
         path "codecs/jp2lam/src/encode/backend/native/**",
         path "codecs/jp2lam/src/mq/**",
@@ -486,12 +500,14 @@ record exprim.jp2.progressive-rate-frontier/1 : work {
                 Check OpenJPEG prefix decoding, segment and byte accounting, progression orders and intermediate budgets. Preserve styles, explicit memory limits, lossless and the one-layer route.
                 """
             method observation
+            verified_by [ @exprim.evidence.jp2lam-colab-progressive ]
         }
         check reuse {
             statement """
                 Verify one forward encoding per block, at most one frontier bitplane, a single packet emission and no rate retry. Compare time, output bytes and fidelity to stored layered output.
                 """
             method observation
+            verified_by [ @exprim.evidence.jp2lam-colab-progressive ]
         }
     }
     derived_from [ @exprim.jp2.single-pass-rdo ]
@@ -500,7 +516,7 @@ record exprim.jp2.progressive-rate-frontier/1 : work {
 
 record exprim.jp2.progressive-slope-output/1 : work {
     title "Emit layered slope presets from retained codewords without the block store"
-    state proposed
+    state completed
     scope [ path "codecs/jp2lam/src/encode/backend/native/**" ]
     intent """
         For ordinary single-tile unbounded lossy quality presets, split the committed codeword into progressive contributions without storing it a second time or building trial tile-parts. Preserve bounded and multi-tile behavior.
@@ -517,12 +533,14 @@ record exprim.jp2.progressive-slope-output/1 : work {
                 Compare progressive outputs to the stored quality selector for count and ratio layers, ordinary and document profiles, and all progression orders. Verify decoding and worker determinism.
                 """
             method observation
+            verified_by [ @exprim.evidence.jp2lam-colab-progressive ]
         }
         check work {
             statement """
                 Confirm each included codeword is terminated just once, no MQ passes are discarded, the unbounded path avoids the block store and finalizes packets once. Retain memory-limited behavior.
                 """
             method observation
+            verified_by [ @exprim.evidence.jp2lam-colab-progressive ]
         }
     }
     derived_from [ @exprim.jp2.single-pass-rdo ]
@@ -572,7 +590,7 @@ record exprim.jp2.quality-slope-encoder/1 : work {
 
 record exprim.jp2.single-pass-rdo/1 : work {
     title "Drive single-layer lossy encoding from a live rate-distortion frontier"
-    state proposed
+    state completed
     scope [ path "codecs/jp2lam/src/**", path "codecs/jp2lam/tests/**" ]
     intent """
         Minimize discarded Tier-1 work under a hard byte cap. For default-style single-tile explicit lossy targets, price exact terminations and packet headers, advance blocks on demand and write each packet once without spill or retry. Preserve bounded, styled, layered and reversible behavior.
@@ -632,6 +650,7 @@ record exprim.jp2.single-pass-rdo/1 : work {
                 Compare single- and four-worker Kodak rates, caps, quality and holdouts with OpenJPEG and the merged baseline. Report residuals, and pass regression suites.
                 """
             method observation
+            verified_by [ @exprim.evidence.jp2lam-colab-rdo ]
         }
         check cursor {
             statement """
@@ -645,6 +664,7 @@ record exprim.jp2.single-pass-rdo/1 : work {
                 Measure generated, retained and rejected passes, work, flushes, store and retry behavior, memory, worker equivalence and preserved fallback semantics. Enforce at most one frontier bitplane per block for hard budgets.
                 """
             method observation
+            verified_by [ @exprim.evidence.jp2lam-colab-rdo ]
         }
         check header {
             statement """
@@ -660,7 +680,7 @@ record exprim.jp2.single-pass-rdo/1 : work {
 
 record exprim.jp2.tiled-rate-frontier/1 : work {
     title "Share one exact lossy rate budget across multiple tiles"
-    state proposed
+    state completed
     scope [ path "codecs/jp2lam/src/encode/backend/native/**" ]
     intent """
         Extend the single-layer wavefront to calibrated tiled images. Preserve one global byte cap and cross-tile rate allocation. Keep memory-limited and oversized cursor sets on bounded storage.
@@ -677,12 +697,14 @@ record exprim.jp2.tiled-rate-frontier/1 : work {
                 Compare capped quality and time with the stored encoder and OpenJPEG, including odd tile edges and smooth low-frequency regions.
                 """
             method observation
+            verified_by [ @exprim.evidence.jp2lam-colab-progressive ]
         }
         check topology {
             statement """
                 Verify exact tile-part prices, all progression orders, overflow and resource guards, byte caps, single emission and repeatability across worker counts.
                 """
             method observation
+            verified_by [ @exprim.evidence.jp2lam-colab-progressive ]
         }
     }
     derived_from [ @exprim.jp2.single-pass-rdo ]
@@ -691,7 +713,7 @@ record exprim.jp2.tiled-rate-frontier/1 : work {
 
 record exprim.jp2.wavefront-dispatch/1 : work {
     title "Close gaps in small-cap and tiled lossy frontier dispatch"
-    state proposed
+    state completed
     scope [
         path "codecs/jp2lam/src/encode/backend/native/**",
         path "codecs/jp2lam/src/encode/plan/**",
@@ -718,12 +740,14 @@ record exprim.jp2.wavefront-dispatch/1 : work {
                 Demonstrate tiny-file feasibility, exact file caps, independent decodes and at most one rejected bitplane per block on the eligible single-tile path. Preserve edge-mode routing.
                 """
             method observation
+            verified_by [ @exprim.evidence.jp2lam-colab-progressive ]
         }
         check tiled {
             statement """
                 Measure tiled high-rate and quality preset behavior. Verify zero discarded passes for supported slope-driven cases and document evidence for any routing limits.
                 """
             method observation
+            verified_by [ @exprim.evidence.jp2lam-colab-progressive ]
         }
     }
     derived_from [ @exprim.jp2.single-pass-rdo ]
@@ -1525,7 +1549,7 @@ record exprim.print.retain-semantic-colour/3 : work {
 }
 
 record exprim.release.pre-050-verification/1 : work {
-    title "Pre-commit verification and benchmark matrix for exprim 0.5.0, jp2lam 0.4.2, and jbig2enc-rust 0.6.4"
+    title "Pre-commit verification and benchmark matrix for exprim 0.5.0, jp2lam 0.5.0, and jbig2enc-rust 0.6.4"
     state proposed
     scope [
         path "Cargo.toml",
@@ -1545,7 +1569,10 @@ record exprim.release.pre-050-verification/1 : work {
         "Pre-commit hygiene items uncovered during dry checks: clean 16 dead_code warnings in jp2lam, resolve 40 control-flow hits in root from the prepress unification commit, and update stale ../color-print-project paths in unpublished agent and pdfium-diff manifests.",
         "Required benchmark runs before commit: jp2lam decode_benchmark (t=1, t=4, and strip ROI) to refresh @exprim.jp2.buffer-pool-20261127, jbig2 quality_benchmark.py + symbol_speed + measure_encode_memory.py, and exprim render-probe + pdfium-diff + pdfium-text-diff sweeps.",
         "The existing photo-corpus harness uses ImageMagick for reconstruction and does not time both libraries on identical compressed inputs, so a paired codec comparison is needed.",
-        "The allocator declined a separate High-RAM CPU VM. An existing High-RAM CPU VM has eight visible vCPUs and roughly 51 GiB of RAM."
+        "The allocator declined a separate High-RAM CPU VM. An existing High-RAM CPU VM has eight visible vCPUs and roughly 51 GiB of RAM.",
+        "The codec passed default, minimal and all-feature suites, strict rustdoc and package compilation. Existing strict Clippy diagnostics still block the zero-warning codec release gate.",
+        "Cargo resolves unpublished dependencies when building a package lockfile even with no verification. Omit lockfiles only for archive checks whose upstream versions are unpublished.",
+        "Before publishing, rerun the decoder benchmark and the outstanding workspace and JBIG2 release checks. Then verify downstream registry packages after upstream crates are indexed."
     ]
     acceptance {
         check exprim-unified-and-chaos {
@@ -1570,7 +1597,7 @@ record exprim.release.pre-050-verification/1 : work {
         }
         check jp2lam-full-suite {
             statement """
-                jp2lam 0.4.2 passes its full test and zero-warning clippy matrix under both default features and --no-default-features, and decode_benchmark confirms non-regressive throughput and bit-exact hashes.
+                jp2lam 0.5.0 passes its full test and zero-warning clippy matrix under both default features and --no-default-features, and decode_benchmark confirms non-regressive throughput and bit-exact hashes.
                 """
             method command
             command "cargo test --manifest-path codecs/jp2lam/Cargo.toml --all-targets && cargo test --manifest-path codecs/jp2lam/Cargo.toml --no-default-features --tests && cargo clippy --manifest-path codecs/jp2lam/Cargo.toml --all-targets --all-features -- -D warnings"
@@ -1583,7 +1610,6 @@ record exprim.release.pre-050-verification/1 : work {
             command "powershell -ExecutionPolicy Bypass -File scripts/publish-0.5.0.ps1 -DryRun"
         }
     }
-    author "Antigravity"
 }
 
 record exprim.renderer.g1-exact-speedups/1 : work {

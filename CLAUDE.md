@@ -55,7 +55,7 @@ guards depend on it.
 Published crates are dual-licensed `MIT OR Apache-2.0`. Check each crate with
 `cargo package -p <crate> --list --allow-dirty` before release. Publish in
 dependency order:
-1. `codecs/jp2lam` (`0.4.2`) and `codecs/jbig2enc-rust` (`0.6.4`)
+1. `codecs/jp2lam` (`0.5.0`) and `codecs/jbig2enc-rust` (`0.6.4`)
 2. `exprim-core`, `exprim-color`
 3. `exprim-ink`, `exprim-prepress`
 4. `exprim`

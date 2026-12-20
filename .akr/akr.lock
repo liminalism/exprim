@@ -5,7 +5,7 @@ build {
     tool "akr 0.8.5"
     grammar "0.1"
     vocabulary "0.3"
-    source_graph "sha256:527ecd470a216af1bda7f83ec6419b6642be101dd4354e7729bdb137169f8550"
+    source_graph "sha256:4df8fed6b8aa81e697607b17435c6c82a11c521716f96fa36e0e983bbff6e096"
 }
 
 source ".akr/project.akr" {
@@ -19,13 +19,13 @@ source ".akr/records/exprim/decisions.akr" {
 }
 
 source ".akr/records/exprim/evidence.akr" {
-    hash "sha256:5f50b5fc9036edfd8c3d0c08365a6de37ee9f17d4ce79b8b24f2b6bb3fd58627"
-    records 28
+    hash "sha256:1cc6e694ea0f0ce573d8db6bf5fb3b6e923df4b094fcc11508b0842a7f44b3d0"
+    records 32
 }
 
 source ".akr/records/exprim/observations.akr" {
-    hash "sha256:259fc1ac267177a830928d6d1c41fdf6d81cd45e6cc75de50f9b1d709920bae2"
-    records 31
+    hash "sha256:f8a47ca78d8f6bd999dffdfd5b10854539ffa78c03fff77d1f8e444bea54dcb5"
+    records 33
 }
 
 source ".akr/records/exprim/papercuts.akr" {
@@ -44,7 +44,7 @@ source ".akr/records/exprim/questions.akr" {
 }
 
 source ".akr/records/exprim/work.akr" {
-    hash "sha256:de4355bf98b7a0890ddf64f336451222b01a3569e12649ee59f71b04781f530e"
+    hash "sha256:464f3df77d34d39fae38cce2ceaf3baa3a6c0c2d8d9c6ae0f0fe1340c4f695fe"
     records 47
 }
 
@@ -54,10 +54,28 @@ resolution @exprim.jbig2.ffi-facade/1 {
     hash "sha256:57480f880fc4575969463a6bac0c344051d953cfb9cd0704a88d186a14228aa9"
 }
 
+resolution @exprim.jp2.colab-rdo-throughput/1 {
+    slot derived_from
+    to @exprim.jp2.lossy-encoder-parity/1
+    hash "sha256:6e80caca2d418c0d0793bd2c1a8395b7c7f4f311a192fe62e46cdbee70ed7a2f"
+}
+
+resolution @exprim.jp2.colab-rdo-throughput/1 {
+    slot supported_by
+    to @exprim.evidence.jp2lam-colab-rdo/1
+    hash "sha256:b57eeb75af24616534938c6e08029268affc143792c27dcff379b31aa4399156"
+}
+
 resolution @exprim.jp2.document-slope-frontier/1 {
     slot derived_from
     to @exprim.jp2.single-pass-rdo/1
-    hash "sha256:970a098e6b57703663f5cb38b9b04a510c4f077c403908a23d5a33a4425a6f03"
+    hash "sha256:39b8085709d10530ab8f67c3bb94676b7a581115015828ac9db5ca884724d7b8"
+}
+
+resolution @exprim.jp2.document-slope-frontier/1 {
+    slot verified_by
+    to @exprim.evidence.jp2lam-colab-progressive/1
+    hash "sha256:46271ad06db23a64d4ea004427f2235d6b4aae8eacc2f9b05a3a43de43194dc0"
 }
 
 resolution @exprim.jp2.encoder-parity-iterations/1 {
@@ -82,6 +100,18 @@ resolution @exprim.jp2.lossy-encoder-parity/1 {
     slot after
     to @exprim.jp2.encoder-parity-iterations/1
     hash "sha256:36bcddfd1b9cef89cd8680af76dc1b7b638e20951ec52989d4941f7280edfd3f"
+}
+
+resolution @exprim.jp2.lossy-encoder-parity/1 {
+    slot verified_by
+    to @exprim.evidence.jp2lam-colab-progressive/1
+    hash "sha256:46271ad06db23a64d4ea004427f2235d6b4aae8eacc2f9b05a3a43de43194dc0"
+}
+
+resolution @exprim.jp2.lossy-encoder-parity/1 {
+    slot verified_by
+    to @exprim.evidence.jp2lam-colab-rdo/1
+    hash "sha256:b57eeb75af24616534938c6e08029268affc143792c27dcff379b31aa4399156"
 }
 
 resolution @exprim.jp2.openjpeg-throughput-observation-20261219/1 {
@@ -123,25 +153,49 @@ resolution @exprim.jp2.plane-pool/2 {
 resolution @exprim.jp2.prepare-050/1 {
     slot derived_from
     to @exprim.jp2.lossy-encoder-parity/1
-    hash "sha256:8befd0ebd6318cff11cb12347771190e84dbf147dddf817b181cbce6b6a2207e"
+    hash "sha256:6e80caca2d418c0d0793bd2c1a8395b7c7f4f311a192fe62e46cdbee70ed7a2f"
+}
+
+resolution @exprim.jp2.prepare-050/1 {
+    slot verified_by
+    to @exprim.evidence.jp2lam-colab-archive/1
+    hash "sha256:fe5bef9a145d005cf5740a61024d2e29310a0f08a48f5eaeabb8d653b54b3bef"
+}
+
+resolution @exprim.jp2.prepare-050/1 {
+    slot verified_by
+    to @exprim.evidence.jp2lam-version-050/1
+    hash "sha256:76235159a7946c88366dc145c099510ac025e5507645ffc7507941b9d7ec37e2"
 }
 
 resolution @exprim.jp2.progressive-rate-frontier/1 {
     slot derived_from
     to @exprim.jp2.single-pass-rdo/1
-    hash "sha256:970a098e6b57703663f5cb38b9b04a510c4f077c403908a23d5a33a4425a6f03"
+    hash "sha256:39b8085709d10530ab8f67c3bb94676b7a581115015828ac9db5ca884724d7b8"
+}
+
+resolution @exprim.jp2.progressive-rate-frontier/1 {
+    slot verified_by
+    to @exprim.evidence.jp2lam-colab-progressive/1
+    hash "sha256:46271ad06db23a64d4ea004427f2235d6b4aae8eacc2f9b05a3a43de43194dc0"
 }
 
 resolution @exprim.jp2.progressive-slope-output/1 {
     slot derived_from
     to @exprim.jp2.single-pass-rdo/1
-    hash "sha256:970a098e6b57703663f5cb38b9b04a510c4f077c403908a23d5a33a4425a6f03"
+    hash "sha256:39b8085709d10530ab8f67c3bb94676b7a581115015828ac9db5ca884724d7b8"
+}
+
+resolution @exprim.jp2.progressive-slope-output/1 {
+    slot verified_by
+    to @exprim.evidence.jp2lam-colab-progressive/1
+    hash "sha256:46271ad06db23a64d4ea004427f2235d6b4aae8eacc2f9b05a3a43de43194dc0"
 }
 
 resolution @exprim.jp2.quality-slope-encoder/1 {
     slot derived_from
     to @exprim.jp2.single-pass-rdo/1
-    hash "sha256:970a098e6b57703663f5cb38b9b04a510c4f077c403908a23d5a33a4425a6f03"
+    hash "sha256:39b8085709d10530ab8f67c3bb94676b7a581115015828ac9db5ca884724d7b8"
 }
 
 resolution @exprim.jp2.quality-slope-encoder/1 {
@@ -156,6 +210,12 @@ resolution @exprim.jp2.quality-slope-encoder/1 {
     hash "sha256:5addb0a11d583d8a2d9d6d2f1c0ab8e2197a56db0e4301095a3432894e98aa88"
 }
 
+resolution @exprim.jp2.rdo-rejected-optimizations/1 {
+    slot derived_from
+    to @exprim.jp2.single-pass-rdo/1
+    hash "sha256:39b8085709d10530ab8f67c3bb94676b7a581115015828ac9db5ca884724d7b8"
+}
+
 resolution @exprim.jp2.session-buffer-pool/1 {
     slot supported_by
     to @exprim.jp2.buffer-pool-20261127/3
@@ -165,7 +225,13 @@ resolution @exprim.jp2.session-buffer-pool/1 {
 resolution @exprim.jp2.single-pass-rdo/1 {
     slot derived_from
     to @exprim.jp2.lossy-encoder-parity/1
-    hash "sha256:8befd0ebd6318cff11cb12347771190e84dbf147dddf817b181cbce6b6a2207e"
+    hash "sha256:6e80caca2d418c0d0793bd2c1a8395b7c7f4f311a192fe62e46cdbee70ed7a2f"
+}
+
+resolution @exprim.jp2.single-pass-rdo/1 {
+    slot verified_by
+    to @exprim.evidence.jp2lam-colab-rdo/1
+    hash "sha256:b57eeb75af24616534938c6e08029268affc143792c27dcff379b31aa4399156"
 }
 
 resolution @exprim.jp2.single-pass-rdo/1 {
@@ -177,13 +243,25 @@ resolution @exprim.jp2.single-pass-rdo/1 {
 resolution @exprim.jp2.tiled-rate-frontier/1 {
     slot derived_from
     to @exprim.jp2.single-pass-rdo/1
-    hash "sha256:970a098e6b57703663f5cb38b9b04a510c4f077c403908a23d5a33a4425a6f03"
+    hash "sha256:39b8085709d10530ab8f67c3bb94676b7a581115015828ac9db5ca884724d7b8"
+}
+
+resolution @exprim.jp2.tiled-rate-frontier/1 {
+    slot verified_by
+    to @exprim.evidence.jp2lam-colab-progressive/1
+    hash "sha256:46271ad06db23a64d4ea004427f2235d6b4aae8eacc2f9b05a3a43de43194dc0"
 }
 
 resolution @exprim.jp2.wavefront-dispatch/1 {
     slot derived_from
     to @exprim.jp2.single-pass-rdo/1
-    hash "sha256:970a098e6b57703663f5cb38b9b04a510c4f077c403908a23d5a33a4425a6f03"
+    hash "sha256:39b8085709d10530ab8f67c3bb94676b7a581115015828ac9db5ca884724d7b8"
+}
+
+resolution @exprim.jp2.wavefront-dispatch/1 {
+    slot verified_by
+    to @exprim.evidence.jp2lam-colab-progressive/1
+    hash "sha256:46271ad06db23a64d4ea004427f2235d6b4aae8eacc2f9b05a3a43de43194dc0"
 }
 
 resolution @exprim.memory.chunked-lowering/1 {
@@ -452,6 +530,21 @@ seal @exprim.evidence.jp2-openjpeg-encode-20261219/1 {
     hash "sha256:ed6bb15f29985404d59a0d77c108fe99435d517415578f5be915e933987e36f1"
 }
 
+seal @exprim.evidence.jp2lam-colab-archive/1 {
+    state verified
+    hash "sha256:fe5bef9a145d005cf5740a61024d2e29310a0f08a48f5eaeabb8d653b54b3bef"
+}
+
+seal @exprim.evidence.jp2lam-colab-progressive/1 {
+    state verified
+    hash "sha256:46271ad06db23a64d4ea004427f2235d6b4aae8eacc2f9b05a3a43de43194dc0"
+}
+
+seal @exprim.evidence.jp2lam-colab-rdo/1 {
+    state verified
+    hash "sha256:b57eeb75af24616534938c6e08029268affc143792c27dcff379b31aa4399156"
+}
+
 seal @exprim.evidence.jp2lam-five-comparison/1 {
     state verified
     hash "sha256:04d9d50d27c04ce25ae283fb07ca3d0aee2033ccd5fbc4d6b9b05024eb13463f"
@@ -510,6 +603,11 @@ seal @exprim.evidence.jp2lam-rate-and-stripes/1 {
 seal @exprim.evidence.jp2lam-repaired-kodak/1 {
     state verified
     hash "sha256:ae7d36d7767c3ef73ef079ea64da8eb6c7e4eb5b4fab84f8338f028ce18aaca8"
+}
+
+seal @exprim.evidence.jp2lam-version-050/1 {
+    state verified
+    hash "sha256:76235159a7946c88366dc145c099510ac025e5507645ffc7507941b9d7ec37e2"
 }
 
 seal @exprim.evidence.kodak-encoder-spans/1 {
@@ -577,6 +675,16 @@ seal @exprim.jp2.buffer-pool-20261127/3 {
     hash "sha256:db9151514b9fd4fcbf32235995d220ada971622617828b3a7c91b49e57966e1a"
 }
 
+seal @exprim.jp2.colab-rdo-throughput/1 {
+    state verified
+    hash "sha256:dcdfc9991073559258cedfe26bb8602b75285a8ad8e6bacd9730c6ba0b66f3a7"
+}
+
+seal @exprim.jp2.document-slope-frontier/1 {
+    state completed
+    hash "sha256:4e024bc1d0e22abe635806a01126ba516cc32007bc44204c19a3f7ecc6a4db63"
+}
+
 seal @exprim.jp2.encoder-input-and-lifts/1 {
     state completed
     hash "sha256:372b7a5f15f03865d6f4c5c51470f5401d43a89570d79ff724140808ca820510"
@@ -605,6 +713,11 @@ seal @exprim.jp2.kodak-encoder-hotspots/2 {
 seal @exprim.jp2.kodak-encoder-profile/1 {
     state completed
     hash "sha256:8787da06b9b5e851269708284c59973620e4dd19b3b931e3d300792264b0b1c1"
+}
+
+seal @exprim.jp2.lossy-encoder-parity/1 {
+    state completed
+    hash "sha256:6e80caca2d418c0d0793bd2c1a8395b7c7f4f311a192fe62e46cdbee70ed7a2f"
 }
 
 seal @exprim.jp2.mq-pass-prefix/1 {
@@ -637,9 +750,44 @@ seal @exprim.jp2.plane-pool/2 {
     hash "sha256:1c49ba824954bfbc25d2676a682fad90ccb3ba55e5381a80abe956e78aac5ff6"
 }
 
+seal @exprim.jp2.prepare-050/1 {
+    state completed
+    hash "sha256:bc42062a855fb8c686808ab32b694e4fcfc96550e4ec11c0c1eb1f1e23850635"
+}
+
+seal @exprim.jp2.progressive-rate-frontier/1 {
+    state completed
+    hash "sha256:4ed733cbf83c91188aba73f326013af1f702d0dc6e363f87f4db738f8beac775"
+}
+
+seal @exprim.jp2.progressive-slope-output/1 {
+    state completed
+    hash "sha256:e246824a90c845a75a6f723862eecc0dec99e7aef78df12b5c992b872a8c4ec0"
+}
+
 seal @exprim.jp2.quality-slope-encoder/1 {
     state completed
     hash "sha256:c076d7600f589fefddb6c9db05e5afcf94fbe521d0b18ba6bc684af23648cce8"
+}
+
+seal @exprim.jp2.rdo-rejected-optimizations/1 {
+    state verified
+    hash "sha256:2e3b03a7704d42f7a294c07fbadf27eaf2cfbadfad0698a0956f4993bf2546a2"
+}
+
+seal @exprim.jp2.single-pass-rdo/1 {
+    state completed
+    hash "sha256:39b8085709d10530ab8f67c3bb94676b7a581115015828ac9db5ca884724d7b8"
+}
+
+seal @exprim.jp2.tiled-rate-frontier/1 {
+    state completed
+    hash "sha256:a9eb224ec8d7a2c21ebe7b7f1490954c67dd85b96bc112fd988650b7f79a3960"
+}
+
+seal @exprim.jp2.wavefront-dispatch/1 {
+    state completed
+    hash "sha256:174c8456e1ae2326df8bb9379fdaecc2e9737b9411f5534772ab4d2022296982"
 }
 
 seal @exprim.mcp.document-cache/1 {

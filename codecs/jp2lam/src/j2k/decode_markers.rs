@@ -14,17 +14,14 @@ pub struct CodestreamHeader {
     pub siz: SizSegment,
     pub cod: CodSegment,
     pub qcd: QcdSegment,
-    /// Per-component quantization overrides from main-header QCC markers
-    /// (Annex A.6.5): `(component_index, quant)`. Empty when every component
-    /// uses the default QCD. Selected via [`Self::quant_for`].
+    /// Main-header QCC overrides (Annex A.6.5) as `(component_index, quant)`
+    /// pairs. Empty when every component uses the default QCD.
     pub qcc: Vec<(usize, QcdSegment)>,
-    /// Per-component wavelet-transform overrides from main-header COC markers
-    /// (Annex A.6.2): `(component_index, transform)`. A COC may in principle
-    /// override the whole coding style, but the decoder only accepts one that
-    /// changes the transform (the common CMYK "lossless K" pattern — colour
-    /// components 9/7, the K channel 5/3); any other override is rejected at
-    /// parse time. Empty when every component uses the default COD. Selected via
-    /// [`Self::transform_for`].
+    /// Main-header COC overrides (Annex A.6.2) as
+    /// `(component_index, transform)` pairs. The decoder accepts transform
+    /// changes such as 9/7 for the color components and 5/3 for lossless K
+    /// in CMYK. It rejects other coding-style overrides at parse time.
+    /// Empty when every component uses the default COD.
     pub coc: Vec<(usize, WaveletTransform)>,
     pub comment_count: usize,
 }
@@ -1150,9 +1147,7 @@ pub(crate) fn parse_tlm_segment(segment: &[u8]) -> Option<(u8, Vec<TlmEntry>)> {
 }
 
 #[allow(dead_code)]
-pub(crate) fn parse_plt_segments<'a>(
-    segments: impl IntoIterator<Item = &'a [u8]>,
-) -> Vec<u32> {
+pub(crate) fn parse_plt_segments<'a>(segments: impl IntoIterator<Item = &'a [u8]>) -> Vec<u32> {
     let mut parts = Vec::new();
     for segment in segments {
         if marker(segment).ok() == Some(MARKER_PLT)

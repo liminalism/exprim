@@ -2123,7 +2123,7 @@ fn write_profile_row(
                 reference.width,
                 reference.height,
             );
-            let perceptual = color_core::raster::compare_rgba_bgra(
+            let perceptual = exprim_color::cie::raster::compare_rgba_bgra(
                 &host.pixels, &reference.bgra, reference.width as usize, reference.height as usize, 2.0,
             );
             if let Ok(stats) = perceptual {

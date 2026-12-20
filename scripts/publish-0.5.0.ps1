@@ -5,15 +5,15 @@
 .DESCRIPTION
     Topological publication sequence for exprim 0.5.0:
       Tier 1 (standalone codecs):
-        1. jp2lam          0.4.2   (codecs/jp2lam/Cargo.toml)
+        1. jp2lam          0.5.0   (codecs/jp2lam/Cargo.toml)
         2. jbig2enc-rust   0.6.4   (codecs/jbig2enc-rust/Cargo.toml)
         3. jbig2enc-ffi    0.1.0   (codecs/jbig2enc-rust/ffi/Cargo.toml; skipped when -SkipJbig2Ffi is set)
       Tier 2 (leaf engine & colorimetry crates):
         4. exprim-color    0.5.0   (crates/exprim-color/Cargo.toml)
-        5. exprim-core     0.5.0   (crates/exprim-core/Cargo.toml; depends on jp2lam 0.4.2 & jbig2enc-rust 0.6.4)
+        5. exprim-core     0.5.0   (crates/exprim-core/Cargo.toml; depends on jp2lam 0.5.0 & jbig2enc-rust 0.6.4)
       Tier 3 (ink & prepress crates):
         6. exprim-ink      0.5.0   (crates/exprim-ink/Cargo.toml; depends on exprim-color 0.5.0)
-        7. exprim-prepress 0.5.0   (crates/exprim-prepress/Cargo.toml; depends on exprim-core 0.5.0, exprim-color 0.5.0, jp2lam 0.4.2)
+        7. exprim-prepress 0.5.0   (crates/exprim-prepress/Cargo.toml; depends on exprim-core 0.5.0, exprim-color 0.5.0, jp2lam 0.5.0)
       Tier 4 (public facade):
         8. exprim          0.5.0   (Cargo.toml; depends on exprim-{core,color,ink,prepress} 0.5.0)
       Tier 5 (optional C11 ABI crate):
@@ -201,7 +201,7 @@ $plan = @(
     [PSCustomObject]@{
         Tier            = 1
         Name            = 'jp2lam'
-        ExpectedVersion = '0.4.2'
+        ExpectedVersion = '0.5.0'
         Manifest        = 'codecs/jp2lam/Cargo.toml'
         PackageArg      = 'jp2lam'
         HasLocalDeps    = $false
@@ -376,11 +376,12 @@ foreach ($item in $plan) {
 
     if ($DryRun) {
         # Leaf crates with all dependencies already on crates.io get a full compile-verified dry-run.
-        # Downstream crates whose sibling version (0.4.2 / 0.6.4 / 0.5.0) is not on crates.io yet fall
-        # back to `cargo package --no-verify` unless the upstream versions are already indexed.
+        # Downstream crates whose sibling version is not on crates.io yet fall
+        # back to an archive-only check. Cargo resolves registry dependencies
+        # for lockfile generation even when verification is disabled.
         $canVerifyAgainstRegistry = (-not $item.HasLocalDeps)
         if ($item.Name -eq 'exprim-core') {
-            $canVerifyAgainstRegistry = (Test-CrateVersionPublished -CrateName 'jp2lam' -Version '0.4.2') -and
+            $canVerifyAgainstRegistry = (Test-CrateVersionPublished -CrateName 'jp2lam' -Version '0.5.0') -and
                                         (Test-CrateVersionPublished -CrateName 'jbig2enc-rust' -Version '0.6.4')
         } elseif ($item.Name -eq 'jbig2enc-ffi') {
             $canVerifyAgainstRegistry = (Test-CrateVersionPublished -CrateName 'jbig2enc-rust' -Version '0.6.4')
@@ -389,7 +390,7 @@ foreach ($item in $plan) {
         } elseif ($item.Name -eq 'exprim-prepress') {
             $canVerifyAgainstRegistry = (Test-CrateVersionPublished -CrateName 'exprim-core' -Version '0.5.0') -and
                                         (Test-CrateVersionPublished -CrateName 'exprim-color' -Version '0.5.0') -and
-                                        (Test-CrateVersionPublished -CrateName 'jp2lam' -Version '0.4.2')
+                                        (Test-CrateVersionPublished -CrateName 'jp2lam' -Version '0.5.0')
         } elseif ($item.Name -eq 'exprim') {
             $canVerifyAgainstRegistry = (Test-CrateVersionPublished -CrateName 'exprim-core' -Version '0.5.0') -and
                                         (Test-CrateVersionPublished -CrateName 'exprim-color' -Version '0.5.0') -and
@@ -401,12 +402,12 @@ foreach ($item in $plan) {
 
         $dryArgs = @('package', '--manifest-path', $cargoToml, '-p', $item.PackageArg)
         if (-not $canVerifyAgainstRegistry) {
-            $dryArgs += '--no-verify'
+            $dryArgs += @('--no-verify', '--exclude-lockfile')
         }
         if ($AllowDirty) {
             $dryArgs += '--allow-dirty'
         }
-        $modeNote = if ($canVerifyAgainstRegistry) { 'full registry compile-verify' } else { 'archive assembly (--no-verify; upstream version not yet on crates.io)' }
+        $modeNote = if ($canVerifyAgainstRegistry) { 'full registry compile-verify' } else { 'archive assembly with unpublished dependencies' }
         Invoke-Checked "Dry-run package $($item.Name)@$($item.ExpectedVersion) [$modeNote]" {
             cargo @dryArgs
         }

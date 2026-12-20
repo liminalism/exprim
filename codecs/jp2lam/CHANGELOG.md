@@ -1,5 +1,32 @@
 # Changelog
 
+## 0.5.0 — 2026-12-20
+
+### Single-pass lossy encoding
+
+- Encode ordinary unsigned 8-bit gray and sRGB images on demand. Byte,
+  total-bpp and compression-ratio targets price terminated MQ codewords and
+  packet headers against the complete J2K or JP2 limit. Each active block
+  can have at most one uncommitted bitplane.
+- Choose photographic and document preset passes before arithmetic coding.
+  Every generated pass on these paths contributes to the final file. Preset
+  sizes and decoded pixels can change, especially at shallow decompositions.
+  Use an explicit byte target when size is a hard constraint.
+- Write packets once on the default single-tile path. Progressive output can
+  continue the same cursors for up to eight layers. Counted layers follow
+  the selected body size even when an image finishes far below its cap.
+  Eligible multi-tile images share a file budget across tiles.
+- Keep the stored allocator for explicit memory limits on byte targets,
+  non-default coding styles and layouts outside the direct path. Verified
+  perceptual targets still decode and score candidates. Lossless encoding
+  retains its existing behavior.
+
+### Diagnostics
+
+The optional `counters` feature reports generated and retained passes,
+sample scans, MQ terminations, packet emission and block storage. Timing
+builds can leave the feature disabled.
+
 ## 0.4.2 — 2026-12-15
 
 SemVer-compatible `0.4.x` release adding non-standard color space and
