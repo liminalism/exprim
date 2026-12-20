@@ -112,18 +112,75 @@ pub(crate) struct FrontierPackets {
     packet_dirty: Vec<bool>,
     batch_old_choices: Vec<BlockChoice>,
     batch_old_prices: Vec<(usize, usize)>,
+    /// Packet range of every appended tile, in tile-index order.
+    tile_packets: Vec<std::ops::Range<usize>>,
 }
 
 impl FrontierPackets {
     pub(crate) fn new(components: Vec<Vec<FrontierBand>>, order: ProgressionOrder) -> Self {
+        let mut packets = Self::empty();
+        packets.append_tile(components, order);
+        packets
+    }
+
+    /// One global frontier over every tile, appended in the given (tile-index)
+    /// order.
+    ///
+    /// Each tile keeps its own packet sequence in progression order while
+    /// block ids are offset into one flat space, so `try_set` and `try_batch`
+    /// address the whole image exactly as they address a single tile.
+    pub(crate) fn new_multitile(
+        tiles: Vec<Vec<Vec<FrontierBand>>>,
+        order: ProgressionOrder,
+    ) -> Self {
+        let mut packets = Self::empty();
+        for components in tiles {
+            packets.append_tile(components, order);
+        }
+        packets
+    }
+
+    fn empty() -> Self {
+        Self {
+            choices: Vec::new(),
+            block_packet: Vec::new(),
+            block_zero: Vec::new(),
+            packets: Vec::new(),
+            packet_nodes: Vec::new(),
+            packet_included: Vec::new(),
+            total: 0,
+            body_total: 0,
+            active_tag_bits: 0,
+            active_packets: 0,
+            zero_included: 0,
+            length_bits: 0,
+            dirty: Vec::new(),
+            dirty_count: 0,
+            packet_dirty: Vec::new(),
+            batch_old_choices: Vec::new(),
+            batch_old_prices: Vec::new(),
+            tile_packets: Vec::new(),
+        }
+    }
+
+    /// Append one tile's layout after every earlier tile.
+    ///
+    /// Block ids are shifted by the current block count and this tile's
+    /// packets are appended after the previous tile's. The packet range is
+    /// recorded so [`Self::finish_tiles`] can cut the emitted sequence back
+    /// into one tile-part per tile.
+    pub(crate) fn append_tile(
+        &mut self,
+        components: Vec<Vec<FrontierBand>>,
+        order: ProgressionOrder,
+    ) {
         struct BandMeta {
             resolution: u8,
             blocks: Vec<(usize, u8)>,
             ids: Vec<usize>,
         }
 
-        let mut choices = Vec::new();
-        let mut block_zero = Vec::new();
+        let packet_start = self.packets.len();
         let mut meta: Vec<BandMeta> = Vec::new();
         let mut component_bands: Vec<Vec<usize>> = Vec::with_capacity(components.len());
         for bands in components {
@@ -131,9 +188,9 @@ impl FrontierPackets {
             for band in bands {
                 let mut ids = Vec::with_capacity(band.blocks.len());
                 for &(_, zero) in &band.blocks {
-                    ids.push(choices.len());
-                    choices.push(BlockChoice::default());
-                    block_zero.push(zero);
+                    ids.push(self.choices.len());
+                    self.choices.push(BlockChoice::default());
+                    self.block_zero.push(zero);
                 }
                 indices.push(meta.len());
                 meta.push(BandMeta {
@@ -145,10 +202,11 @@ impl FrontierPackets {
             component_bands.push(indices);
         }
 
+        // Every appended block belongs to a packet of this tile; the mapping
+        // is filled below as packets are built.
+        self.block_packet.resize(self.choices.len(), 0);
+
         let max_resolution = meta.iter().map(|band| band.resolution).max().unwrap_or(0);
-        let mut block_packet = vec![0usize; choices.len()];
-        let mut packets = Vec::new();
-        let mut packet_nodes = Vec::new();
 
         // One packet per (component, resolution) that has at least one band,
         // in progression order (Annex B.12). Groups are consumed as visited so
@@ -178,7 +236,7 @@ impl FrontierPackets {
                 continue;
             };
             let (_, band_indices) = groups.remove(position);
-            let packet_index = packets.len();
+            let packet_index = self.packets.len();
             let mut packet_bands = Vec::with_capacity(band_indices.len());
             let mut packet_tag_nodes = 0usize;
             for band_index in band_indices {
@@ -201,7 +259,7 @@ impl FrontierPackets {
                     zero_bitplanes.set_value(index, i32::from(zero));
                 }
                 for &id in &band.ids {
-                    block_packet[id] = packet_index;
+                    self.block_packet[id] = packet_index;
                 }
                 packet_bands.push(FrontierPacketBand {
                     ids: std::mem::take(&mut band.ids),
@@ -209,34 +267,21 @@ impl FrontierPackets {
                     zero_bitplanes,
                 });
             }
-            packet_nodes.push(packet_tag_nodes);
-            packets.push(FrontierPacket {
+            self.packet_nodes.push(packet_tag_nodes);
+            self.packets.push(FrontierPacket {
                 bands: packet_bands,
                 price: 1,
             });
         }
 
-        let total = packets.len();
-        let packet_dirty = vec![false; total];
-        Self {
-            choices,
-            block_packet,
-            block_zero,
-            packets,
-            packet_nodes,
-            packet_included: vec![0; total],
-            total,
-            body_total: 0,
-            active_tag_bits: 0,
-            active_packets: 0,
-            zero_included: 0,
-            length_bits: 0,
-            dirty: vec![false; total],
-            dirty_count: 0,
-            packet_dirty,
-            batch_old_choices: Vec::new(),
-            batch_old_prices: Vec::new(),
-        }
+        // New packets start empty and synchronized; every empty packet costs
+        // exactly one header byte.
+        let new_packets = self.packets.len() - packet_start;
+        self.packet_included.resize(self.packets.len(), 0);
+        self.dirty.resize(self.packets.len(), false);
+        self.packet_dirty.resize(self.packets.len(), false);
+        self.total = self.total.saturating_add(new_packets);
+        self.tile_packets.push(packet_start..self.packets.len());
     }
 
     /// Exact priced payload bytes (every packet header plus every included
@@ -558,7 +603,25 @@ impl FrontierPackets {
     /// `bodies` is indexed by flat block id. Each entry must hold at least
     /// `choices()[id].bytes` bytes for an included block; longer entries (a
     /// whole code-block payload) are truncated to the priced prefix.
-    pub(crate) fn finish(mut self, mut bodies: Vec<Vec<u8>>) -> Result<TilePartPayload> {
+    pub(crate) fn finish(self, bodies: Vec<Vec<u8>>) -> Result<TilePartPayload> {
+        let mut payloads = self.finish_tiles(bodies)?;
+        if payloads.len() != 1 {
+            return Err(Jp2LamError::EncodeFailed(format!(
+                "frontier finish expected one tile, got {}",
+                payloads.len()
+            )));
+        }
+        payloads
+            .pop()
+            .ok_or_else(|| Jp2LamError::EncodeFailed("frontier finish produced no tile".into()))
+    }
+
+    /// Emits one tile-part payload per appended tile, in tile-index order.
+    ///
+    /// Header coding is shared with [`Self::finish`]; only the grouping
+    /// boundary differs. Every packet belongs to exactly one tile range and a
+    /// block body is moved once, at its packet.
+    pub(crate) fn finish_tiles(mut self, mut bodies: Vec<Vec<u8>>) -> Result<Vec<TilePartPayload>> {
         self.synchronize();
         if bodies.len() != self.choices.len() {
             return Err(Jp2LamError::EncodeFailed(format!(
@@ -568,29 +631,23 @@ impl FrontierPackets {
             )));
         }
 
-        let mut builder = PacketSequenceBuilder::new();
+        let mut payloads = Vec::with_capacity(self.tile_packets.len());
         let mut payload = 0usize;
-        for packet in &mut self.packets {
-            let mut bio = PacketBio::new();
-            let body_len = encode_packet(&mut bio, packet, &self.choices).ok_or_else(|| {
-                Jp2LamError::EncodeFailed("frontier packet header cannot be represented".into())
-            })?;
-            let header = bio.flush();
-            validate_header_stuffing(&header)?;
-
-            let (segments, moved) = take_packet_segments(packet, &self.choices, &mut bodies)?;
-            if moved != body_len {
-                return Err(Jp2LamError::EncodeFailed(format!(
-                    "frontier packet body {moved} does not match priced {body_len}"
-                )));
+        let ranges = std::mem::take(&mut self.tile_packets);
+        for range in ranges {
+            let mut builder = PacketSequenceBuilder::new();
+            for index in range {
+                let packet = &mut self.packets[index];
+                let (header, segments, moved) = emit_packet(packet, &self.choices, &mut bodies)?;
+                payload = payload
+                    .checked_add(header.len())
+                    .and_then(|value| value.checked_add(moved))
+                    .ok_or_else(|| {
+                        Jp2LamError::EncodeFailed("frontier payload length overflow".into())
+                    })?;
+                builder = builder.push_header_body_segments(header, segments);
             }
-            payload = payload
-                .checked_add(header.len())
-                .and_then(|value| value.checked_add(moved))
-                .ok_or_else(|| {
-                    Jp2LamError::EncodeFailed("frontier payload length overflow".into())
-                })?;
-            builder = builder.push_header_body_segments(header, segments);
+            payloads.push(builder.finish_payload());
         }
 
         debug_assert_eq!(
@@ -603,8 +660,33 @@ impl FrontierPackets {
                 self.total
             )));
         }
-        Ok(builder.finish_payload())
+        Ok(payloads)
     }
+}
+
+/// Emits one packet's header and moves its priced body segments.
+///
+/// The only place packet headers are written for final output, shared by the
+/// single-tile and per-tile finishes.
+fn emit_packet(
+    packet: &mut FrontierPacket,
+    choices: &[BlockChoice],
+    bodies: &mut [Vec<u8>],
+) -> Result<(Vec<u8>, Vec<Vec<u8>>, usize)> {
+    let mut bio = PacketBio::new();
+    let body_len = encode_packet(&mut bio, packet, choices).ok_or_else(|| {
+        Jp2LamError::EncodeFailed("frontier packet header cannot be represented".into())
+    })?;
+    let header = bio.flush();
+    validate_header_stuffing(&header)?;
+
+    let (segments, moved) = take_packet_segments(packet, choices, bodies)?;
+    if moved != body_len {
+        return Err(Jp2LamError::EncodeFailed(format!(
+            "frontier packet body {moved} does not match priced {body_len}"
+        )));
+    }
+    Ok((header, segments, moved))
 }
 
 /// Takes the priced body prefix of every included block of one packet, in

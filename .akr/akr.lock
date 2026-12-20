@@ -5,7 +5,7 @@ build {
     tool "akr 0.8.5"
     grammar "0.1"
     vocabulary "0.3"
-    source_graph "sha256:b19e6174faf1150f936d0fbc7e709bf7a6a624646c3f32033e1f558e868b2872"
+    source_graph "sha256:38d7032e96808ff21b18eb0898a6cfd40b846b3d774c1b51550316d707af656b"
 }
 
 source ".akr/project.akr" {
@@ -29,8 +29,8 @@ source ".akr/records/exprim/observations.akr" {
 }
 
 source ".akr/records/exprim/papercuts.akr" {
-    hash "sha256:81e5cdeca71d97130004f6aa45aa42a0319e31ffcc481acc58de92b08457406b"
-    records 53
+    hash "sha256:e4f8f121420d82bb7581374724b448fc6c57bcb2073e6f4f6d816a07b8dc4e76"
+    records 54
 }
 
 source ".akr/records/exprim/policies.akr" {
@@ -44,8 +44,8 @@ source ".akr/records/exprim/questions.akr" {
 }
 
 source ".akr/records/exprim/work.akr" {
-    hash "sha256:222e8635e7f5988493d68b74fc83ef682e334aa3950a189d4652c2d65fafaea0"
-    records 41
+    hash "sha256:155c32ca2f882e78eeed6bfaba61ee0a032faab13ee1f2b4d3af7145a96dc302"
+    records 42
 }
 
 resolution @exprim.jbig2.ffi-facade/1 {
@@ -117,7 +117,7 @@ resolution @exprim.jp2.plane-pool/2 {
 resolution @exprim.jp2.quality-slope-encoder/1 {
     slot derived_from
     to @exprim.jp2.single-pass-rdo/1
-    hash "sha256:f868ec22ec771b642ee600feeb5f0c107d2926484f27562a7a6834cbed5429b6"
+    hash "sha256:f9ea29b11e7505a28f7eb12971f390cbe06a79d1adef417dda2e27634811968d"
 }
 
 resolution @exprim.jp2.quality-slope-encoder/1 {
@@ -141,13 +141,19 @@ resolution @exprim.jp2.session-buffer-pool/1 {
 resolution @exprim.jp2.single-pass-rdo/1 {
     slot derived_from
     to @exprim.jp2.lossy-encoder-parity/1
-    hash "sha256:baa92aca39544fd9196c94d711475b371073c971b62aebb79e150ae32d95c2de"
+    hash "sha256:8befd0ebd6318cff11cb12347771190e84dbf147dddf817b181cbce6b6a2207e"
 }
 
 resolution @exprim.jp2.single-pass-rdo/1 {
     slot verified_by
     to @exprim.evidence.jp2lam-frontier-cuts/1
     hash "sha256:03cc642627142d3853787a2fe1538ed177bfe5947e900fe20745595455f0022b"
+}
+
+resolution @exprim.jp2.tiled-rate-frontier/1 {
+    slot derived_from
+    to @exprim.jp2.single-pass-rdo/1
+    hash "sha256:f9ea29b11e7505a28f7eb12971f390cbe06a79d1adef417dda2e27634811968d"
 }
 
 resolution @exprim.memory.chunked-lowering/1 {
@@ -824,6 +830,11 @@ seal @exprim.papercut.akr-start-takes-the-task-string-positionally/1 {
 seal @exprim.papercut.akr-start-takes-the-task-string-positionally/2 {
     state verified
     hash "sha256:48ae3a91f6b5132deb0aa82a1bc6c8612b1bfefdaa01d3f423669c55c21d2750"
+}
+
+seal @exprim.papercut.an-appended-independent-summary-command/1 {
+    state verified
+    hash "sha256:9b816f5eb505b95715b979fc4ddf166ae31261e4443d18d759965ca7de7ba30c"
 }
 
 seal @exprim.papercut.an-archived-jp2lam-checkout-omits-its/1 {

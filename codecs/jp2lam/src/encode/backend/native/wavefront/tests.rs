@@ -6,7 +6,7 @@ use crate::encode::backend::native::t2::{FrontierBand, FrontierPackets};
 use crate::encode::context::EncodeContext;
 use crate::model::{
     CodingOptions, ColorSpace, Component, EncodeOptions, Image, OutputFormat, QualityLayers,
-    RateControl,
+    RateControl, TilePolicy,
 };
 use crate::plan::ProgressionOrder;
 use crate::tiling::CodeBlockRect;
@@ -77,11 +77,55 @@ fn driver_rejects_a_cap_below_empty_packet_headers() {
     assert!(allocate(&mut cursors, &weights, &mut packets, 0).is_err());
 }
 
+#[test]
+fn multitile_driver_reserves_empty_packet_headers() {
+    let plane = plane();
+    let mut cursors = vec![
+        BlockCursor::new(&plane, 4, rect(), 8),
+        BlockCursor::new(&plane, 4, rect(), 8),
+    ];
+    let weights = [1.0, 1.0];
+    let band = |cursor: &BlockCursor<'_>| FrontierBand {
+        resolution: 0,
+        blocks: vec![(0, cursor.zero_bitplanes())],
+    };
+    // Two tiles, one component and one band each: two packets, so the empty
+    // reserve is two header bytes.
+    let tiles = vec![vec![vec![band(&cursors[0])]], vec![vec![band(&cursors[1])]]];
+    let mut packets = FrontierPackets::new_multitile(tiles, ProgressionOrder::Lrcp);
+    let empty = packets.payload_len();
+    assert_eq!(empty, 2, "one empty packet header per packet");
+
+    // Below the mandatory reserve the driver refuses before any MQ work.
+    assert!(allocate(&mut cursors, &weights, &mut packets, empty - 1).is_err());
+    // At exactly the reserve it may run, and the exact cap still holds.
+    assert!(allocate(&mut cursors, &weights, &mut packets, empty).is_ok());
+    assert!(packets.payload_len() <= empty);
+}
+
 fn quality_image() -> Image {
     let data: Vec<u8> = (0..64 * 64 * 3)
         .map(|index| ((index * 37 + index / 13) % 251) as u8)
         .collect();
     Image::from_rgb_bytes(64, 64, &data).expect("rgb image")
+}
+
+fn gray_image(size: u32) -> Image {
+    let samples = (size * size) as usize;
+    Image {
+        width: size,
+        height: size,
+        components: vec![Component {
+            data: (0..samples).map(|index| (index % 251) as i32).collect(),
+            width: size,
+            height: size,
+            precision: 8,
+            signed: false,
+            dx: 1,
+            dy: 1,
+        }],
+        colorspace: ColorSpace::Gray,
+    }
 }
 
 #[test]
@@ -131,6 +175,104 @@ fn quality_wavefront_route_gates() {
         ..Default::default()
     };
     assert_eq!(route(&perceptual), "legacy");
+}
+
+/// Explicit byte target on a fixed tile grid at the calibrated depth.
+fn tiled_options(tile: u32, target: u64) -> EncodeOptions {
+    EncodeOptions {
+        rate_control: Some(RateControl::TargetBytes(target)),
+        format: OutputFormat::Jp2,
+        tile_policy: TilePolicy::Fixed {
+            width: tile,
+            height: tile,
+        },
+        coding: CodingOptions {
+            decomposition_levels: Some(3),
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+
+#[test]
+fn multitile_wavefront_route_gates() {
+    let image = quality_image();
+    let route = |options: &EncodeOptions| {
+        let context = EncodeContext::new(&image, options).expect("context");
+        NativeBackend.wavefront_route(&context)
+    };
+
+    assert_eq!(route(&tiled_options(32, 2048)), "multi");
+    // A fixed grid that still fits one tile keeps the original exact path.
+    assert_eq!(route(&tiled_options(64, 2048)), "exact");
+
+    let mut bounded = tiled_options(32, 2048);
+    bounded.resource_limits.max_working_memory = Some(512 * 1024 * 1024);
+    assert_eq!(route(&bounded), "legacy");
+
+    let mut styled = tiled_options(32, 2048);
+    styled.coding.code_block_style.bypass = true;
+    assert_eq!(route(&styled), "legacy");
+
+    let mut layered = tiled_options(32, 2048);
+    layered.coding.layers = QualityLayers::Count(2);
+    assert_eq!(route(&layered), "legacy");
+}
+
+#[test]
+fn multitile_wavefront_requires_calibrated_depth() {
+    let image = quality_image();
+    for levels in [0u8, 1, 2] {
+        let mut options = tiled_options(32, 2048);
+        options.coding.decomposition_levels = Some(levels);
+        let context = EncodeContext::new(&image, &options).expect("context");
+        assert_eq!(
+            NativeBackend.wavefront_route(&context),
+            "legacy",
+            "tiled {levels} levels must keep the stored fallback"
+        );
+    }
+    let context = EncodeContext::new(&image, &tiled_options(32, 2048)).expect("context");
+    assert_eq!(NativeBackend.wavefront_route(&context), "multi");
+}
+
+#[test]
+fn multitile_wavefront_falls_back_when_the_aggregate_is_too_large() {
+    let image = gray_image(1024);
+    // Thousands of tiny tiles multiply the per-cursor and per-tile charges far
+    // past the internal ceiling, so the gate must fall back before seeding.
+    let options = tiled_options(8, 2048);
+    let context = EncodeContext::new(&image, &options).expect("context");
+    assert_eq!(NativeBackend.wavefront_route(&context), "legacy");
+}
+
+#[test]
+fn multitile_wavefront_encodes_and_decodes_deterministically() {
+    let image = quality_image();
+    let options = tiled_options(32, 2048);
+    let encode = |max_threads: Option<usize>| {
+        let mut options = options.clone();
+        options.resource_limits.max_threads = max_threads;
+        let context = EncodeContext::new(&image, &options).expect("context");
+        assert_eq!(NativeBackend.wavefront_route(&context), "multi");
+        let (parts, emit) = NativeBackend
+            .prepare_codestream_parts_and_plan(&context)
+            .expect("multi-tile wavefront encode");
+        assert_eq!(parts.tile_parts.len(), 4, "one tile-part per tile");
+        assert!(
+            parts
+                .tile_parts
+                .iter()
+                .all(|part| part.header.total_parts == 1)
+        );
+        let bytes = parts.encode(&emit).expect("encode parts");
+        assert!(bytes.len() as u64 <= 2048, "byte target holds");
+        bytes
+    };
+    let default = encode(None);
+    let single = encode(Some(1));
+    assert_eq!(default, single, "worker count must not change bytes");
+    crate::decode::decode_jp2(&default).expect("decode multi-tile output");
 }
 
 #[test]

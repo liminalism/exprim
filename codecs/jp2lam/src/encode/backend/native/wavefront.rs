@@ -11,6 +11,7 @@ mod allocate;
 mod slope;
 #[cfg(test)]
 mod tests;
+pub(super) mod tiles;
 
 use super::t1::cursor::BlockCursor;
 use super::t2::{BlockChoice, FrontierPackets};

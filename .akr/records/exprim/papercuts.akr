@@ -201,6 +201,17 @@ record exprim.papercut.akr-start-takes-the-task-string-positionally/2 : papercut
     created_at 2026-11-24
 }
 
+record exprim.papercut.an-appended-independent-summary-command/1 : papercut {
+    title "An appended independent summary command reinitialized the repository…"
+    state verified
+    statement """
+        An appended independent summary command reinitialized the repository root from the results directory. The replay itself passed. Running analysis from a fresh checkout-relative command fixed the path.
+        """
+    observed_at git:a60411348d87f6b76d000da2b82385c8ad8afe5c
+    author "codex"
+    created_at 2026-12-20
+}
+
 record exprim.papercut.an-archived-jp2lam-checkout-omits-its/1 : papercut {
     title "An archived jp2lam checkout omits its gitignored Cargo.lock, so…"
     state verified

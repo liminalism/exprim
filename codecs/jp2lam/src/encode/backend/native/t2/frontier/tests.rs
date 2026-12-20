@@ -413,6 +413,141 @@ fn all_zero_selection_matches_writer() {
 }
 
 // ---------------------------------------------------------------------------
+// Multiple tiles in one frontier
+// ---------------------------------------------------------------------------
+
+/// Two independent tiles with their priced choices and bodies.
+fn two_tiles() -> (
+    Vec<NativeEncodedTier1Layout>,
+    Vec<NativeTier1SelectionLayout>,
+    Vec<NativeEncodedTier1Layout>,
+    Vec<NativeTier1SelectionLayout>,
+) {
+    let first = mixed_layouts();
+    let second = mixed_layouts();
+    let first_selections = first.iter().map(mixed_selection).collect::<Vec<_>>();
+    // A different selection on the second tile makes tile grouping observable:
+    // a swapped packet range would emit the wrong body bytes.
+    let second_selections = second
+        .iter()
+        .map(|layout| {
+            selection(layout, |_, _, block| {
+                select_passes(block, block.passes.len())
+            })
+        })
+        .collect::<Vec<_>>();
+    (first, first_selections, second, second_selections)
+}
+
+#[test]
+fn multitile_appends_layouts_in_tile_order() {
+    let (first, first_selections, second, second_selections) = two_tiles();
+    for order in ALL_ORDERS {
+        let (mut choices, mut bodies) = choices_and_bodies(&first, &first_selections);
+        let offset = choices.len();
+        let (second_choices, second_bodies) = choices_and_bodies(&second, &second_selections);
+        choices.extend(second_choices);
+        bodies.extend(second_bodies);
+
+        let mut frontier = FrontierPackets::new_multitile(
+            vec![frontier_components(&first), frontier_components(&second)],
+            order,
+        );
+        assert_eq!(frontier.choices().len(), choices.len());
+        for (id, &choice) in choices.iter().enumerate() {
+            assert!(frontier.try_set(id, choice, usize::MAX), "set block {id}");
+        }
+
+        let expected_first = real_payload(&first, &first_selections, order);
+        let expected_second = real_payload(&second, &second_selections, order);
+        assert_eq!(
+            frontier.payload_len(),
+            expected_first.byte_len() + expected_second.byte_len(),
+            "combined price for {order:?}"
+        );
+
+        let payloads = frontier.finish_tiles(bodies).expect("finish tiles");
+        assert_eq!(payloads.len(), 2, "one payload per tile");
+        assert_eq!(payload_bytes(&payloads[0]), payload_bytes(&expected_first));
+        assert_eq!(payload_bytes(&payloads[1]), payload_bytes(&expected_second));
+        assert!(offset > 0);
+    }
+}
+
+#[test]
+fn multitile_empty_packet_count_matches_progression_layout() {
+    // Tiny edge-like bands: every resolution keeps a packet even with no
+    // blocks, and each tile keeps its own progression sequence.
+    let tile = || {
+        vec![
+            vec![
+                FrontierBand {
+                    resolution: 0,
+                    blocks: vec![(0, 0)],
+                },
+                FrontierBand {
+                    resolution: 1,
+                    blocks: Vec::new(),
+                },
+                FrontierBand {
+                    resolution: 2,
+                    blocks: vec![(0, 0)],
+                },
+            ],
+            vec![
+                FrontierBand {
+                    resolution: 0,
+                    blocks: Vec::new(),
+                },
+                FrontierBand {
+                    resolution: 1,
+                    blocks: vec![(1, 0)],
+                },
+                FrontierBand {
+                    resolution: 2,
+                    blocks: Vec::new(),
+                },
+            ],
+        ]
+    };
+    for order in ALL_ORDERS {
+        let mut frontier = FrontierPackets::new_multitile(vec![tile(), tile()], order);
+        // Two tiles x two components x three resolutions, one byte each.
+        assert_eq!(frontier.payload_len(), 2 * 2 * 3);
+    }
+}
+
+#[test]
+fn multitile_batch_spans_the_tile_boundary() {
+    let (first, first_selections, second, second_selections) = two_tiles();
+    let (mut choices, _) = choices_and_bodies(&first, &first_selections);
+    let (second_choices, _) = choices_and_bodies(&second, &second_selections);
+    choices.extend(second_choices);
+    let changes = choices
+        .iter()
+        .enumerate()
+        .map(|(id, &choice)| (id, choice))
+        .collect::<Vec<_>>();
+
+    let mut frontier = FrontierPackets::new_multitile(
+        vec![frontier_components(&first), frontier_components(&second)],
+        ProgressionOrder::Lrcp,
+    );
+    let empty = frontier.payload_len();
+    assert!(frontier.try_batch(&changes, usize::MAX));
+    assert!(frontier.payload_len() > empty);
+
+    // An atomic batch that cannot fit leaves every price untouched.
+    let before = frontier.payload_len();
+    let mut tighter = FrontierPackets::new_multitile(
+        vec![frontier_components(&first), frontier_components(&second)],
+        ProgressionOrder::Lrcp,
+    );
+    assert!(!tighter.try_batch(&changes, before - 1));
+    assert_eq!(tighter.payload_len(), empty);
+}
+
+// ---------------------------------------------------------------------------
 // Rollback, batching and validation
 // ---------------------------------------------------------------------------
 

@@ -228,7 +228,10 @@ record exprim.jp2.lossy-encoder-parity/1 : work {
         "Dropping four low planes indiscriminately cost up to 3.166 SSIMULACRA2 points. Three through two bpp and two at four bpp reduced work substantially with negligible Kodak loss.",
         "Shorter MQ prefixes alone raised matched-size mean PSNR above OpenJPEG at all five rates, but Kodak SSIMULACRA2 still trailed at one and four bpp.",
         "A shared fine quantizer plus truncated passes removes two chroma QCCs. The saved 76 header bytes matter most around one bpp; test generalization and fallback before adopting.",
-        "Branchless MQ interval exchange shortened high-rate measured coding while preserving all contexts and bytes. Inlining the common byte-out path or limiting exchange to refinement helped less."
+        "Branchless MQ interval exchange shortened high-rate measured coding while preserving all contexts and bytes. Inlining the common byte-out path or limiting exchange to refinement helped less.",
+        "Use the smaller of the nominal cap and measured OpenJPEG bytes. Report both complete input-to-file timing and the interval inside the OpenJPEG calls.",
+        "Other native builds overlapped the first timing sweep. Retain that run for sensitivity and compare both codecs again under steadier load.",
+        "Four-worker costs concentrate in the small parallel groups of the final frontier. Rebalancing jobs by predicted length gained little on the main corpus."
     ]
     acceptance {
         check fidelity {
@@ -454,7 +457,11 @@ record exprim.jp2.single-pass-rdo/1 : work {
         "At 7.4 megapixels, single-worker peak RSS reached 299 MiB at 4 bpp. Live cursors kept both the borrowed quantized planes and copied stripe columns.",
         "Quantize four rows at a time into packed columns. The shared quantizer preserved 468 outputs and lowered single-run 7.4 MP peak memory from 235 to 154 MiB.",
         "Review found the prefix audit still exercised borrowed coefficient planes. Compare production packed seeds against an independently quantized source before accepting this layout.",
-        "The packed-route audit matched all 198,870 Kodak cuts against fresh planar prefixes, including saturation and strided test cases. Keep the independent oracle."
+        "The packed-route audit matched all 198,870 Kodak cuts against fresh planar prefixes, including saturation and strided test cases. Keep the independent oracle.",
+        "Rejected twenty-one tighter scheduling variants. One cut uncommitted scans 35% but cost up to 3.6 SSIMULACRA2 points on one image.",
+        "Tiled explicit encoding still creates a block store and retries rate selection. Test a shared packet budget across tile boundaries before extending eligibility.",
+        "A tiled .25 bpp landscape lost 4.4 SSIMULACRA2 points when three smooth tiles lost 310 bytes. Increasing the low-pass weight recovered the loss.",
+        "Shallow transforms expose a larger issue. At one decomposition the direct path loses 0.63 dB on average at 0.25 bpp despite meeting its size target."
     ]
     acceptance {
         check checkpoint {
@@ -492,6 +499,37 @@ record exprim.jp2.single-pass-rdo/1 : work {
         }
     }
     derived_from [ @exprim.jp2.lossy-encoder-parity ]
+    author "dk"
+}
+
+record exprim.jp2.tiled-rate-frontier/1 : work {
+    title "Share one exact lossy rate budget across multiple tiles"
+    state proposed
+    scope [ path "codecs/jp2lam/src/encode/backend/native/**" ]
+    intent """
+        Extend the single-layer wavefront to calibrated tiled images. Preserve one global byte cap and cross-tile rate allocation. Keep memory-limited and oversized cursor sets on bounded storage.
+        """
+    trace [
+        "Shared the global slope ordering across tiles. Each tentative commit updates one packet and its tile-part extent, avoiding independent tile budgets and repeated body copies.",
+        "An unweighted flat area lost 4.4 perceptual points at 0.25 bpp. Weighting tiled LL distortion by sqrt(2) recovered that case and improved the mean.",
+        "Check projected block counts from each subband shape before allocating rectangles. Thin grids can have more live cursors than a sample-area estimate suggests.",
+        "All 360 tiled Kodak outputs matched experimental cuts and both worker counts. Seven 4 bpp gray holdouts used the planning fallback. Investigate that gate separately."
+    ]
+    acceptance {
+        check performance {
+            statement """
+                Compare capped quality and time with the stored encoder and OpenJPEG, including odd tile edges and smooth low-frequency regions.
+                """
+            method observation
+        }
+        check topology {
+            statement """
+                Verify exact tile-part prices, all progression orders, overflow and resource guards, byte caps, single emission and repeatability across worker counts.
+                """
+            method observation
+        }
+    }
+    derived_from [ @exprim.jp2.single-pass-rdo ]
     author "dk"
 }
 

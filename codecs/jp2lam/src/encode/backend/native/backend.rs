@@ -1052,6 +1052,9 @@ impl NativeBackend {
         if self.wavefront_eligible(context) {
             return self.prepare_wavefront_codestream(context);
         }
+        if self.wavefront_multi_tile_eligible(context) {
+            return self.prepare_wavefront_multitile_codestream(context);
+        }
         if self.quality_wavefront_eligible(context) {
             return self.prepare_quality_wavefront_codestream(context);
         }
@@ -1101,6 +1104,31 @@ impl NativeBackend {
             && wavefront_geometry_eligible(plan)
     }
 
+    /// Whether a multi-tile explicit-byte-target encode can use one global
+    /// wavefront.
+    ///
+    /// Reuses the exact-rate structural controls (single layer, default style,
+    /// no declared working-memory bound, 8-bit irreversible scalar-expounded
+    /// geometry) but requires more than one tile, at least three decomposition
+    /// levels, and a conservative aggregate working-set estimate within the
+    /// documented ceiling. Shallower tiled grids keep the stored fallback.
+    /// Falling back here happens before any cursor is seeded.
+    fn wavefront_multi_tile_eligible(&self, context: &EncodeContext<'_>) -> bool {
+        let plan = &context.plan;
+        plan.perceptual.is_none()
+            && !plan.is_lossless()
+            && matches!(plan.rate_mode, crate::plan::RateMode::ExplicitTarget)
+            && matches!(plan.output_rate_target, Some(OutputRateTarget::Bytes(_)))
+            && matches!(plan.layer_plan, LayerPlan::Single)
+            && plan.code_block_style == CodeBlockStyle::default()
+            && plan.resource_limits.max_working_memory.is_none()
+            && tile_grid(plan).num_tiles() > 1
+            // The LL calibration was measured at three or more levels.
+            && plan.decomposition_levels >= 3
+            && wavefront_structure_eligible(plan)
+            && multi_tile_working_set_fits(context)
+    }
+
     /// Whether this is a true fixed-slope ApproxQuality request.
     ///
     /// Requires `QualityLambda` with no byte target at all, so rate-limited
@@ -1138,6 +1166,8 @@ impl NativeBackend {
     pub(crate) fn wavefront_route(&self, context: &EncodeContext<'_>) -> &'static str {
         if self.wavefront_eligible(context) {
             "exact"
+        } else if self.wavefront_multi_tile_eligible(context) {
+            "multi"
         } else if self.quality_wavefront_eligible(context) {
             "quality"
         } else if self.quality_bounded_wavefront_eligible(context) {
@@ -1225,6 +1255,124 @@ impl NativeBackend {
         Ok((parts, emit_plan))
     }
 
+    /// Encode every tile with one global exact-rate wavefront.
+    ///
+    /// All tiles are seeded into a single flat cursor set in tile-index order,
+    /// one global cap is allocated across their combined packet frontier, and
+    /// each tile's packet range is emitted as its own tile-part. Nothing is
+    /// retried and no stored Tier-1 layout is built.
+    fn prepare_wavefront_multitile_codestream(
+        &self,
+        context: &EncodeContext<'_>,
+    ) -> Result<(CodestreamParts, EncodingPlan)> {
+        let _p = crate::encode::profile_enter("native::wavefront_multitile");
+        let context = context.with_plan(wavefront_fine_plan(&context.plan));
+        let emit_plan = native_emit_plan(&context.plan);
+        let main_header_segments = build_main_header_segments(&emit_plan)?;
+        let grid = tile_grid(&context.plan);
+        let tiles = grid.tile_rects();
+        if tiles.len() < 2 {
+            return Err(Jp2LamError::EncodeFailed(
+                "multi-tile wavefront requires at least two tiles".into(),
+            ));
+        }
+        let target = match context.plan.output_rate_target {
+            Some(OutputRateTarget::Bytes(target)) => target,
+            _ => {
+                return Err(Jp2LamError::EncodeFailed(
+                    "multi-tile wavefront requires an explicit byte target".into(),
+                ));
+            }
+        };
+
+        // The global cap covers the main header, EOC and one SOT/SOD per tile
+        // before any Tier-1 work starts.
+        let cap =
+            wavefront_payload_cap_for_tiles(&context, &main_header_segments, target, tiles.len())?;
+
+        // Every tile needs at least one packet per component and resolution,
+        // and an empty packet is one header byte. Reject an impossible cap
+        // before seeding any coefficient plane; the exact empty pricing below
+        // still runs afterwards.
+        let minimum_packets = wavefront::tiles::minimum_packet_bytes(
+            tiles.len(),
+            usize::from(context.plan.component_count),
+            context.plan.decomposition_levels,
+        );
+        if minimum_packets.is_none_or(|minimum| cap < minimum) {
+            return Err(Jp2LamError::InvalidInput(format!(
+                "target output size {target} bytes is smaller than mandatory codestream/container overhead"
+            )));
+        }
+
+        // Seed tile by tile in raster order. Each tile's DWT plane is dropped
+        // as soon as its packed seeds exist, so only the retained cursor set
+        // grows with the tile count (guarded by the eligibility gate). The
+        // retained seed total is shared across tiles so the coefficient
+        // counter sees the whole simultaneous set.
+        let mut cursors = Vec::new();
+        let mut weights = Vec::new();
+        let mut layouts = Vec::with_capacity(tiles.len());
+        let mut retained_bytes = 0usize;
+        for tile in &tiles {
+            let geometry =
+                wavefront_band_geometry_scaled(&context, *tile, std::f64::consts::SQRT_2)?;
+            let WavefrontCursorSet {
+                cursors: mut tile_cursors,
+                weights: tile_weights,
+                components,
+            } = seed_wavefront_cursors_retained(
+                self,
+                &context,
+                *tile,
+                &geometry,
+                &mut retained_bytes,
+            )?;
+            cursors.append(&mut tile_cursors);
+            weights.extend(tile_weights);
+            layouts.push(components);
+        }
+
+        let mut packets =
+            t2::FrontierPackets::new_multitile(layouts, context.plan.progression_order);
+        if packets.payload_len() > cap {
+            return Err(Jp2LamError::InvalidInput(format!(
+                "target output size {target} bytes is smaller than mandatory codestream/container overhead"
+            )));
+        }
+        wavefront::allocate(&mut cursors, &weights, &mut packets, cap)?;
+
+        // Every cursor is flushed exactly once at its selected cut, then the
+        // packet ranges are cut back into one payload per tile.
+        let bodies = finish_wavefront_cursors(cursors);
+        let payloads = packets.finish_tiles(bodies)?;
+        if payloads.len() != tiles.len() {
+            return Err(Jp2LamError::EncodeFailed(format!(
+                "multi-tile wavefront emitted {} payloads for {} tiles",
+                payloads.len(),
+                tiles.len()
+            )));
+        }
+        #[cfg(feature = "counters")]
+        crate::encode::counters::record_wavefront_packet_finalization();
+
+        let mut tile_parts = Vec::with_capacity(tiles.len());
+        for (tile, payload) in tiles.iter().zip(payloads) {
+            tile_parts.push(wavefront_tile_part(tile.tile_index, payload)?);
+        }
+        let parts = CodestreamParts {
+            main_header_segments,
+            tile_parts,
+        };
+        let output_len = complete_output_len(&context, &emit_plan, &parts)?;
+        if output_len > target {
+            return Err(Jp2LamError::EncodeFailed(format!(
+                "multi-tile wavefront output {output_len} bytes exceeded target {target}"
+            )));
+        }
+        Ok((parts, emit_plan))
+    }
+
     /// Encode a true fixed-slope ApproxQuality request with the pre-MQ
     /// wavefront allocator.
     ///
@@ -1269,26 +1417,9 @@ impl NativeBackend {
         #[cfg(feature = "counters")]
         crate::encode::counters::record_wavefront_packet_finalization();
 
-        let tile_part_len = 14usize.checked_add(payload.byte_len()).ok_or_else(|| {
-            Jp2LamError::EncodeFailed("quality wavefront tile-part length overflow".into())
-        })?;
-        u32::try_from(tile_part_len).map_err(|_| {
-            Jp2LamError::EncodeFailed(
-                "quality wavefront tile-part length exceeds Psot range".into(),
-            )
-        })?;
-
         let parts = CodestreamParts {
             main_header_segments,
-            tile_parts: vec![TilePart {
-                header: TilePartHeader {
-                    tile_index: tile.tile_index,
-                    part_index: 0,
-                    total_parts: 1,
-                },
-                header_segments: Vec::new(),
-                payload,
-            }],
+            tile_parts: vec![wavefront_tile_part(tile.tile_index, payload)?],
         };
         Ok((parts, emit_plan))
     }
@@ -3326,12 +3457,28 @@ fn wavefront_payload_cap(
     main_header_segments: &[Vec<u8>],
     target_bytes: u64,
 ) -> Result<usize> {
+    wavefront_payload_cap_for_tiles(context, main_header_segments, target_bytes, 1)
+}
+
+/// [`wavefront_payload_cap`] for a codestream with `tile_count` tile-parts.
+///
+/// Every tile-part costs its own SOT(12) + SOD(2), and the per-tile payload is
+/// bounded by the same `Psot` limit because the global cap bounds each part.
+fn wavefront_payload_cap_for_tiles(
+    context: &EncodeContext<'_>,
+    main_header_segments: &[Vec<u8>],
+    target_bytes: u64,
+    tile_count: usize,
+) -> Result<usize> {
     let main_header_len: usize = main_header_segments.iter().map(Vec::len).sum();
-    // SOC(2) + main header + SOT/SOD tile-part(12 + 2) + EOC(2).
+    // SOC(2) + main header + tile_count * SOT/SOD(12 + 2) + EOC(2).
     let fixed = 2usize
         .checked_add(main_header_len)
-        .and_then(|len| len.checked_add(12))
-        .and_then(|len| len.checked_add(2))
+        .and_then(|len| {
+            tile_count
+                .checked_mul(14)
+                .and_then(|parts| len.checked_add(parts))
+        })
         .and_then(|len| len.checked_add(2))
         .ok_or_else(|| Jp2LamError::EncodeFailed("codestream header overflow".into()))?;
     // One tile-part, no tile header segments: Psot = 12 + 2 + payload.
@@ -3366,14 +3513,121 @@ fn wavefront_payload_cap(
         })
 }
 
+/// Conservative aggregate working-set check for one global multi-tile
+/// wavefront.
+///
+/// A cheap checked preflight from tile-component dimensions and the code-block
+/// area runs before any code-block rectangle is materialized. Only while its
+/// lower bound stays under the ceiling is the exact per-tile geometry folded
+/// into [`GeometrySummary`] (packed seed columns, stripe flags, fixed
+/// per-cursor state, per-tile packet state) plus the target byte count as the
+/// bound on MQ output. Transient DWT source planes are one tile at a time,
+/// exactly as in the single-tile path, so they do not scale with the tile
+/// count. Both bounds only grow as tiles are added, so the loop stops as soon
+/// as either cannot come back under the ceiling.
+fn multi_tile_working_set_fits(context: &EncodeContext<'_>) -> bool {
+    use wavefront::tiles::{GeometrySummary, MULTI_TILE_WORKING_SET_CEILING, Preflight};
+
+    let Some(OutputRateTarget::Bytes(target)) = context.plan.output_rate_target else {
+        return false;
+    };
+    let Ok(mq_output) = usize::try_from(target) else {
+        return false;
+    };
+    let grid = tile_grid(&context.plan);
+    // `TileRect::tile_index` is a u16, so a larger grid cannot be emitted.
+    if grid.num_tiles() < 2 || grid.num_tiles() > u32::from(u16::MAX) + 1 {
+        return false;
+    }
+    let mut preflight = Preflight::new(grid.num_tiles() as usize);
+    let mut summary = GeometrySummary::default();
+    let mut tiles = 0usize;
+    for tile_index in 0..grid.num_tiles() {
+        let Some(tile) = grid.tile_rect_at(tile_index) else {
+            return false;
+        };
+        for (component_index, component) in context.plan.components.iter().enumerate() {
+            let tc = tile_component_rect(&tile, component_index as u16, component);
+            if !preflight_subbands(context, &tc, &mut preflight) {
+                return false;
+            }
+        }
+        tiles += 1;
+        // Reject from dimensions alone before materializing rectangles.
+        if !preflight
+            .upper_bound(mq_output)
+            .is_some_and(|bound| bound <= MULTI_TILE_WORKING_SET_CEILING)
+        {
+            return false;
+        }
+        if !fold_tile_geometry(context, tile, &mut summary) {
+            return false;
+        }
+        if !summary
+            .estimate(tiles, mq_output)
+            .is_some_and(|estimate| estimate <= MULTI_TILE_WORKING_SET_CEILING)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// Folds one tile-component's subband limits into the cheap preflight.
+///
+/// `subband_rects` is the same Annex B ladder the exact geometry uses, but it
+/// yields only `1 + 3 * levels` rectangles and no code-block partition.
+fn preflight_subbands(
+    context: &EncodeContext<'_>,
+    tc: &crate::tiling::TileComponentRect,
+    preflight: &mut wavefront::tiles::Preflight,
+) -> bool {
+    let block = context.plan.code_block_size;
+    for subband in subband_rects(tc, context.plan.decomposition_levels) {
+        let Some(width) = subband.x1.checked_sub(subband.x0) else {
+            return false;
+        };
+        let Some(height) = subband.y1.checked_sub(subband.y0) else {
+            return false;
+        };
+        if preflight
+            .add_subband(width, height, block.width, block.height)
+            .is_none()
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// Folds one tile's code-block rectangles into the aggregate summary.
+fn fold_tile_geometry(
+    context: &EncodeContext<'_>,
+    tile: TileRect,
+    summary: &mut wavefront::tiles::GeometrySummary,
+) -> bool {
+    let Ok(geometry) = wavefront_band_geometry(context, tile) else {
+        return false;
+    };
+    geometry
+        .iter()
+        .flatten()
+        .flat_map(|band| band.blocks.iter())
+        .all(|rect| {
+            rect.x1
+                .checked_sub(rect.x0)
+                .zip(rect.y1.checked_sub(rect.y0))
+                .is_some_and(|(width, height)| summary.add_block(width, height).is_some())
+        })
+}
+
 /// Structural gate shared by the exact-rate and quality-lambda wavefront paths.
 ///
 /// Conventional unsigned 8-bit gray or ICT RGB, irreversible scalar-expounded,
-/// one tile, one precinct per subband.
-fn wavefront_geometry_eligible(plan: &EncodingPlan) -> bool {
-    if tile_grid(plan).tile_rects().len() != 1 {
-        return false;
-    }
+/// one precinct per subband. Tiling is checked by the caller so the multi-tile
+/// path can reuse the same structure rules; subsampled components are
+/// rejected here because the packed seed plane is gathered with dx = dy = 1.
+fn wavefront_structure_eligible(plan: &EncodingPlan) -> bool {
     let component_count = usize::from(plan.component_count);
     if !matches!(component_count, 1 | 3) {
         return false;
@@ -3400,6 +3654,11 @@ fn wavefront_geometry_eligible(plan: &EncodingPlan) -> bool {
         }
         _ => false,
     }
+}
+
+/// Structural gate for the single-tile wavefront paths.
+fn wavefront_geometry_eligible(plan: &EncodingPlan) -> bool {
+    tile_grid(plan).tile_rects().len() == 1 && wavefront_structure_eligible(plan)
 }
 
 /// Restore the finest shared quantizer for the wavefront path.
@@ -3490,6 +3749,15 @@ fn wavefront_band_geometry(
     context: &EncodeContext<'_>,
     tile: TileRect,
 ) -> Result<Vec<Vec<WavefrontBandGeometry>>> {
+    wavefront_band_geometry_scaled(context, tile, 1.0)
+}
+
+/// [`wavefront_band_geometry`] with an LL weight scale for the multi-tile path.
+fn wavefront_band_geometry_scaled(
+    context: &EncodeContext<'_>,
+    tile: TileRect,
+    ll_scale: f64,
+) -> Result<Vec<Vec<WavefrontBandGeometry>>> {
     let mut components = Vec::with_capacity(context.plan.components.len());
     for (component_index, component) in context.plan.components.iter().enumerate() {
         let precision = component.precision;
@@ -3548,6 +3816,8 @@ fn wavefront_band_geometry(
             } else {
                 base_weight
             };
+            // Multi-tile calibration; `1.0` is bit-exact.
+            let weight = scale_ll_weight(subband.band, weight, ll_scale);
             bands.push(WavefrontBandGeometry {
                 resolution: subband.resolution,
                 band: subband.band,
@@ -3579,8 +3849,8 @@ fn make_wavefront_cursor<'a>(
     rect: CodeBlockRect,
     max_bitplanes: u8,
 ) -> Result<t1::cursor::BlockCursor<'a>> {
-    let width = (rect.x1 - rect.x0) as usize;
-    let height = (rect.y1 - rect.y0) as usize;
+    let width = rect.x1.saturating_sub(rect.x0) as usize;
+    let height = rect.y1.saturating_sub(rect.y0) as usize;
     let plane_len = plane
         .width
         .checked_mul(plane.height)
@@ -3634,6 +3904,22 @@ fn seed_wavefront_cursors(
     context: &EncodeContext<'_>,
     tile: TileRect,
     geometry: &[Vec<WavefrontBandGeometry>],
+) -> Result<WavefrontCursorSet<'static>> {
+    let mut retained_bytes = 0usize;
+    seed_wavefront_cursors_retained(backend, context, tile, geometry, &mut retained_bytes)
+}
+
+/// [`seed_wavefront_cursors`] sharing retained seed storage across tiles.
+///
+/// `retained_bytes` starts as the packed seed columns still live from earlier
+/// tiles and is advanced by this tile's seeds, so every recorded peak includes
+/// the whole simultaneous cursor set rather than one tile in isolation.
+fn seed_wavefront_cursors_retained(
+    backend: &NativeBackend,
+    context: &EncodeContext<'_>,
+    tile: TileRect,
+    geometry: &[Vec<WavefrontBandGeometry>],
+    retained_bytes: &mut usize,
 ) -> Result<WavefrontCursorSet<'static>> {
     let mct = native_use_mct(&context.plan) && context.plan.component_count >= 3;
     let inputs = if mct {
@@ -3713,54 +3999,61 @@ fn seed_wavefront_cursors(
             }
         };
 
-        let plane_bytes = dwt.data.len() * std::mem::size_of::<f32>();
+        let plane_bytes = dwt.data.len().saturating_mul(std::mem::size_of::<f32>());
         drop(dwt);
         Ok((seeded, plane_bytes))
     };
 
     let mut seeded_components: Vec<Vec<t1::cursor::BlockCursor<'static>>> =
         Vec::with_capacity(geometry.len());
-    let mut retained_bytes = 0usize;
     if wavefront_parallel(context) && head > 0 {
         use rayon::prelude::*;
         // Indexed parallel collection keeps component order deterministic.
         let seeded: Vec<(Vec<t1::cursor::BlockCursor<'static>>, usize)> =
             (0..head).into_par_iter().map(work).collect::<Result<_>>()?;
-        let planes: usize = seeded.iter().map(|(_, plane)| plane).sum();
-        let seeds: usize = (0..head)
-            .map(|component_index| packed_seed_bytes(&geometry[component_index]))
-            .sum();
+        let planes = seeded
+            .iter()
+            .fold(0usize, |sum, (_, plane)| sum.saturating_add(*plane));
+        let seeds = (0..head).fold(0usize, |sum, component_index| {
+            sum.saturating_add(packed_seed_bytes(&geometry[component_index]))
+        });
         // Conservative upper bound on coefficient storage while the head runs:
-        // every head plane and every head seed set could be live at once. The
-        // counter covers coefficient storage only (packed seed columns and
-        // floating planes); it excludes stripe flag grids, other cursor
-        // metadata, allocator overhead and the colour transform's inputs, and
-        // it is not process RSS.
-        crate::encode::counters::record_dwt_coefficients(planes + seeds);
-        retained_bytes += seeds;
+        // every still-live seed from earlier tiles, every head plane and every
+        // head seed set could be live at once. The counter covers coefficient
+        // storage only (packed seed columns and floating planes); it excludes
+        // stripe flag grids, other cursor metadata, allocator overhead and the
+        // colour transform's inputs, and it is not process RSS.
+        crate::encode::counters::record_dwt_coefficients(
+            retained_bytes.saturating_add(planes).saturating_add(seeds),
+        );
+        *retained_bytes = retained_bytes.saturating_add(seeds);
         seeded_components.extend(seeded.into_iter().map(|(blocks, _)| blocks));
     } else {
         // One worker, or no colour transform: the original serial order.
         for (component_index, bands) in geometry.iter().enumerate().take(head) {
             let (blocks, plane_bytes) = work(component_index)?;
-            retained_bytes += packed_seed_bytes(bands);
+            *retained_bytes = retained_bytes.saturating_add(packed_seed_bytes(bands));
             // Exact coefficient storage for one job at a time: retained seeds
             // plus its plane.
-            crate::encode::counters::record_dwt_coefficients(retained_bytes + plane_bytes);
+            crate::encode::counters::record_dwt_coefficients(
+                retained_bytes.saturating_add(plane_bytes),
+            );
             seeded_components.push(blocks);
         }
     }
     for (component_index, bands) in geometry.iter().enumerate().skip(head) {
         let (blocks, plane_bytes) = work(component_index)?;
-        retained_bytes += packed_seed_bytes(bands);
-        crate::encode::counters::record_dwt_coefficients(retained_bytes + plane_bytes);
+        *retained_bytes = retained_bytes.saturating_add(packed_seed_bytes(bands));
+        crate::encode::counters::record_dwt_coefficients(
+            retained_bytes.saturating_add(plane_bytes),
+        );
         seeded_components.push(blocks);
     }
 
     let set = assemble_wavefront_cursors(geometry, seeded_components)?;
     // Every floating plane is gone; only the packed seed columns (coefficient
     // storage) are retained.
-    crate::encode::counters::record_dwt_coefficients(retained_bytes);
+    crate::encode::counters::record_dwt_coefficients(*retained_bytes);
     Ok(set)
 }
 
@@ -3857,10 +4150,13 @@ fn wavefront_seed_jobs(
     for band in bands {
         let step = subband_quant_step(precision, band.resolution, band.band, subband_quants)?;
         for &rect in &band.blocks {
-            let width = (rect.x1 - rect.x0) as usize;
-            let height = (rect.y1 - rect.y0) as usize;
-            if width == 0
-                || height == 0
+            // Inverted rectangles saturate to zero and are rejected below.
+            let width = rect.x1.saturating_sub(rect.x0);
+            let height = rect.y1.saturating_sub(rect.y0);
+            let width_usize = width as usize;
+            let height_usize = height as usize;
+            if width_usize == 0
+                || height_usize == 0
                 || rect.x1 as usize > dwt.width
                 || rect.y1 as usize > dwt.height
                 || dwt.data.len() != plane_len
@@ -3904,12 +4200,34 @@ fn packed_seed_bytes(bands: &[WavefrontBandGeometry]) -> usize {
     bands
         .iter()
         .flat_map(|band| band.blocks.iter())
-        .map(|rect| {
-            let width = (rect.x1 - rect.x0) as usize;
-            let height = (rect.y1 - rect.y0) as usize;
-            width * height.div_ceil(4) * std::mem::size_of::<[u32; 4]>()
+        .fold(0usize, |sum, rect| {
+            let width = rect.x1.saturating_sub(rect.x0) as usize;
+            let height = rect.y1.saturating_sub(rect.y0) as usize;
+            sum.saturating_add(
+                width
+                    .saturating_mul(height.div_ceil(4))
+                    .saturating_mul(std::mem::size_of::<[u32; 4]>()),
+            )
         })
-        .sum()
+}
+
+/// Apply the multi-tile LL weight calibration to one band weight.
+///
+/// Scope: multi-tile exact-rate only. It is applied to the final weight, after
+/// the empirical finest-detail and chroma factors have been folded in, so the
+/// multiplication order matches the calibrated measurement. One global lambda
+/// serves every tile, so a smooth coarse tile can lose most of its rate to
+/// highly textured neighbours; boosting the LL band by `sqrt(2)` was measured
+/// to counteract that. `1.0` leaves every weight bit-identical, so single-tile
+/// paths are unchanged. No other subband is scaled.
+fn scale_ll_weight(band: crate::plan::BandOrientation, weight: f64, ll_scale: f64) -> f64 {
+    if band != crate::plan::BandOrientation::Ll || ll_scale == 1.0 {
+        return weight;
+    }
+    // The calibration was measured with f32 LL weights, so round the product
+    // through f32 to reproduce those measured decisions. Non-LL weights and the
+    // unit scale never enter this branch.
+    f64::from((weight as f32) * (ll_scale as f32))
 }
 
 /// Terminate every cursor once, counting only bodies that actually emit bytes.
@@ -3924,6 +4242,25 @@ fn finish_wavefront_cursors(cursors: Vec<t1::cursor::BlockCursor<'_>>) -> Vec<Ve
         bodies.push(body);
     }
     bodies
+}
+
+/// One SOT/SOD tile-part with a checked `Psot` length.
+fn wavefront_tile_part(tile_index: u16, payload: crate::t2::TilePartPayload) -> Result<TilePart> {
+    let tile_part_len = 14usize
+        .checked_add(payload.byte_len())
+        .ok_or_else(|| Jp2LamError::EncodeFailed("wavefront tile-part length overflow".into()))?;
+    u32::try_from(tile_part_len).map_err(|_| {
+        Jp2LamError::EncodeFailed("wavefront tile-part length exceeds Psot range".into())
+    })?;
+    Ok(TilePart {
+        header: TilePartHeader {
+            tile_index,
+            part_index: 0,
+            total_parts: 1,
+        },
+        header_segments: Vec::new(),
+        payload,
+    })
 }
 
 /// Convert one driven cursor into a stored Tier-1 code block.
@@ -4823,6 +5160,63 @@ mod tests {
             super::complete_output_len_for_codestream(&context, fixed + cap + 1).expect("length")
                 > target
         );
+    }
+
+    #[test]
+    fn wavefront_multitile_ll_weight_is_scaled_exactly_once() {
+        use crate::plan::BandOrientation;
+
+        let sqrt2 = std::f64::consts::SQRT_2;
+        assert_eq!(
+            super::scale_ll_weight(BandOrientation::Ll, 1.0, sqrt2),
+            f64::from(std::f32::consts::SQRT_2)
+        );
+        assert_eq!(super::scale_ll_weight(BandOrientation::Hl, 1.0, sqrt2), 1.0);
+        assert_eq!(super::scale_ll_weight(BandOrientation::Hh, 1.0, sqrt2), 1.0);
+        // A unit scale is bit-exact for every band.
+        for band in [
+            BandOrientation::Ll,
+            BandOrientation::Hl,
+            BandOrientation::Lh,
+            BandOrientation::Hh,
+        ] {
+            assert_eq!(super::scale_ll_weight(band, 0.95, 1.0), 0.95);
+        }
+    }
+
+    #[test]
+    fn wavefront_payload_cap_charges_every_tile_part() {
+        let context = explicit_rgb_context(256, 256, OutputFormat::Jp2, ResourceLimits::default());
+        let target = match context.plan.output_rate_target {
+            Some(crate::plan::OutputRateTarget::Bytes(target)) => target,
+            other => panic!("expected byte target, got {other:?}"),
+        };
+        let emit = super::native_emit_plan(&context.plan);
+        let main_header = super::build_main_header_segments(&emit).expect("main header");
+        let header = main_header.iter().map(Vec::len).sum::<usize>();
+
+        let one =
+            super::wavefront_payload_cap_for_tiles(&context, &main_header, target, 1).expect("cap");
+        let many =
+            super::wavefront_payload_cap_for_tiles(&context, &main_header, target, 7).expect("cap");
+        assert!(many <= one, "more tile-parts must not raise the cap");
+
+        // The chosen cap is tight for the seven-part codestream and safe.
+        let fixed = 2 + header + 7 * 14 + 2;
+        assert!(
+            super::complete_output_len_for_codestream(&context, fixed + many).expect("length")
+                <= target
+        );
+        assert!(
+            super::complete_output_len_for_codestream(&context, fixed + many + 1).expect("length")
+                > target
+        );
+
+        // A budget below the mandatory per-tile overhead is rejected, never
+        // retried with fewer tile-parts.
+        let error = super::wavefront_payload_cap_for_tiles(&context, &[], 0, 7)
+            .expect_err("target too small");
+        assert!(matches!(error, crate::error::Jp2LamError::InvalidInput(_)));
     }
 
     #[test]
