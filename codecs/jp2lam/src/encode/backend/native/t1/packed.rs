@@ -8,6 +8,17 @@ use crate::tier1::stripe::{
     refinement_samples, sign_lut_index_const, significance_candidates,
 };
 
+/// Route a decision through the branchless-exchange MQ variant when the pass
+/// measures distortion; the plain path stays untouched for lossless.
+#[inline(always)]
+fn encode<const M: bool>(mq: &mut MqCoder, ctx: u8, bit: u8) {
+    if M {
+        mq.encode_with_ctx_branchless(ctx, bit);
+    } else {
+        mq.encode_with_ctx(ctx, bit);
+    }
+}
+
 // For bitplanes 0..=19 every squared midpoint error is below 2^40
 // and a legal block has at most 4096 samples. Both the original f64
 // deltas and their sum are exact, including quarter-unit intermediates.
@@ -246,7 +257,7 @@ fn refine_row<const M: bool, const WIDE: bool, const ROW: usize>(
     }
     let local = word >> shift;
     let ctx = magnitude_context(local & T1_SIGMA_NEIGHBOURS != 0, local & T1_MU_0 != 0);
-    mq.encode_with_ctx(ctx, u8::from(col[ROW] & one != 0));
+    encode::<M>(mq, ctx, u8::from(col[ROW] & one != 0));
     if M {
         mse.add::<true>(col[ROW] & 0x7fff_ffff, one);
     }
@@ -283,13 +294,13 @@ impl<const WIDE: bool> Pass<'_, WIDE> {
         let mut run = None;
         if !SP && word == 0 && FULL {
             let any = (col[0] | col[1] | col[2] | col[3]) & self.one != 0;
-            self.mq.encode_with_ctx(T1_CTXNO_AGG, u8::from(any));
+            encode::<M>(self.mq, T1_CTXNO_AGG, u8::from(any));
             if !any {
                 return;
             }
             let first = col.iter().take_while(|v| **v & self.one == 0).count();
-            self.mq.encode_with_ctx(T1_CTXNO_UNI, (first >> 1) as u8);
-            self.mq.encode_with_ctx(T1_CTXNO_UNI, (first & 1) as u8);
+            encode::<M>(self.mq, T1_CTXNO_UNI, (first >> 1) as u8);
+            encode::<M>(self.mq, T1_CTXNO_UNI, (first & 1) as u8);
             run = Some(first);
         }
         self.row::<M, SP, FULL, 0>(s, x, &mut word, col[0], run);
@@ -323,7 +334,7 @@ impl<const WIDE: bool> Pass<'_, WIDE> {
         }
         if run != Some(ROW) {
             let bit = u8::from(sample & self.one != 0);
-            self.mq.encode_with_ctx(self.lut[neighbours as usize], bit);
+            encode::<M>(self.mq, self.lut[neighbours as usize], bit);
             if bit == 0 {
                 return;
             }
@@ -331,8 +342,7 @@ impl<const WIDE: bool> Pass<'_, WIDE> {
         let sign = sample >> 31;
         let index = sign_lut_index_const::<ROW>(*word, s.mid[x], s.mid[x + 2]);
         let entry = LUT_SC_CTX_SPB[index];
-        self.mq
-            .encode_with_ctx(entry >> 1, sign as u8 ^ (entry & 1));
+        encode::<M>(self.mq, entry >> 1, sign as u8 ^ (entry & 1));
         mark_significant_const::<false, ROW>(s.north, s.mid, s.south, x, word, sign);
         self.count += 1;
         if M {

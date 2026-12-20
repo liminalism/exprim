@@ -338,6 +338,22 @@ impl MqCoder {
     // renormalizing decision updates the probability state.
     #[inline(always)]
     pub(crate) fn encode_with_ctx(&mut self, ctx: u8, bit: u8) {
+        self.encode_decision::<false>(ctx, bit);
+    }
+
+    /// Branchless conditional exchange for measured-lossy passes. Produces
+    /// exactly the decisions, context states and bytes of
+    /// [`MqCoder::encode_with_ctx`]: the normalized-MPS fast return is
+    /// unchanged, and only the exchange (which sub-interval the MPS takes) and
+    /// the nmps/nlps state selection use masks instead of branches.
+    /// Renormalisation and BYTEOUT are the same routines.
+    #[inline(always)]
+    pub(crate) fn encode_with_ctx_branchless(&mut self, ctx: u8, bit: u8) {
+        self.encode_decision::<true>(ctx, bit);
+    }
+
+    #[inline(always)]
+    fn encode_decision<const BRANCHLESS: bool>(&mut self, ctx: u8, bit: u8) {
         #[cfg(feature = "counters")]
         crate::encode::counters::MQ_SYMBOLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
@@ -351,14 +367,27 @@ impl MqCoder {
             self.c = self.c.wrapping_add(qe);
             return;
         }
-        // Conditional exchange assigns the larger interval to the MPS.
-        if mps == (self.a >= qe) {
-            self.c = self.c.wrapping_add(qe);
+        if BRANCHLESS {
+            // The MPS takes the larger sub-interval: the upper one keeps
+            // `a - qe` and adds `qe` to `c`, the lower one takes `qe`. A tie
+            // (`a == qe`) goes upper for an MPS, exactly as the compare does.
+            let upper = mps == (self.a >= qe);
+            let mask = (upper as u32).wrapping_neg();
+            self.c = self.c.wrapping_add(qe & mask);
+            self.a = (self.a & mask) | (qe & !mask);
+            // MPS advances through nmps, LPS through nlps (packed low bytes).
+            let shift = 8 * u32::from(!mps);
+            *slot = MQ_PACKED_STATES[((state >> shift) & 0x7f) as usize];
         } else {
-            self.a = qe;
+            // Conditional exchange assigns the larger interval to the MPS.
+            if mps == (self.a >= qe) {
+                self.c = self.c.wrapping_add(qe);
+            } else {
+                self.a = qe;
+            }
+            let next = if mps { state } else { state >> 8 };
+            *slot = MQ_PACKED_STATES[(next & 0x7f) as usize];
         }
-        let next = if mps { state } else { state >> 8 };
-        *slot = MQ_PACKED_STATES[(next & 0x7f) as usize];
         self.renorme();
     }
 
@@ -1268,6 +1297,54 @@ mod tests {
             let (a, b) = run_bits(&bits);
             assert_eq!(a, b, "randomized seed {}", seed_base);
         }
+    }
+
+    /// The branchless exchange is a pure implementation change: for every
+    /// starting MQ state, a long mixed-context stream keeps the registers, the
+    /// packed context states, the write position and the pending bytes equal at
+    /// every decision, and flushes to the same codeword.
+    #[test]
+    fn branchless_exchange_matches_plain_for_every_state() {
+        let ctxs = [
+            T1_CTXNO_ZC,
+            super::T1_CTXNO_SC,
+            super::T1_CTXNO_MAG,
+            T1_CTXNO_AGG,
+            T1_CTXNO_UNI,
+        ];
+        let mut saw_ff = false;
+        let mut saw_carry = false;
+        for state in 0..super::MQ_STATES.len() as u8 {
+            let mut plain = MqCoder::new();
+            let mut branchless = MqCoder::new();
+            // Force one context to every table state as the starting point.
+            plain.set_state(T1_CTXNO_ZC, state & 1, state >> 1);
+            branchless.set_state(T1_CTXNO_ZC, state & 1, state >> 1);
+            let mut seed = 0x9E37_79B9_7F4A_7C15u64 ^ u64::from(state);
+            for step in 0..800 {
+                let r = xorshift(&mut seed);
+                let ctx = ctxs[(r as usize) % ctxs.len()];
+                let bit = ((r >> 32) & 1) as u8;
+                let pos = plain.pos;
+                let pending = plain.out[pos];
+                plain.encode_with_ctx(ctx, bit);
+                branchless.encode_with_ctx_branchless(ctx, bit);
+                saw_carry |= plain.out[pos] != pending;
+                assert_eq!(plain.a, branchless.a, "a, state {state}, step {step}");
+                assert_eq!(plain.c, branchless.c, "c, state {state}, step {step}");
+                assert_eq!(plain.ct, branchless.ct, "ct, state {state}, step {step}");
+                assert_eq!(plain.pos, branchless.pos, "pos, state {state}, step {step}");
+                assert_eq!(
+                    plain.ctxs, branchless.ctxs,
+                    "ctxs, state {state}, step {step}"
+                );
+                assert_eq!(plain.out, branchless.out, "out, state {state}, step {step}");
+                saw_ff |= plain.out.contains(&0xff);
+            }
+            assert_eq!(plain.finish(), branchless.finish(), "flush, state {state}");
+        }
+        assert!(saw_carry, "corpus must exercise a carry");
+        assert!(saw_ff, "corpus must reach a stuffed 0xff byte");
     }
 
     #[test]

@@ -227,7 +227,8 @@ record exprim.jp2.lossy-encoder-parity/1 : work {
         "The conservative three-byte MQ allowance protects against pending bits but spends scarce budget. Use the saved pass interval to prove shorter one-filled prefixes and verify decoded decisions.",
         "Dropping four low planes indiscriminately cost up to 3.166 SSIMULACRA2 points. Three through two bpp and two at four bpp reduced work substantially with negligible Kodak loss.",
         "Shorter MQ prefixes alone raised matched-size mean PSNR above OpenJPEG at all five rates, but Kodak SSIMULACRA2 still trailed at one and four bpp.",
-        "A shared fine quantizer plus truncated passes removes two chroma QCCs. The saved 76 header bytes matter most around one bpp; test generalization and fallback before adopting."
+        "A shared fine quantizer plus truncated passes removes two chroma QCCs. The saved 76 header bytes matter most around one bpp; test generalization and fallback before adopting.",
+        "Branchless MQ interval exchange shortened high-rate measured coding while preserving all contexts and bytes. Inlining the common byte-out path or limiting exchange to refinement helped less."
     ]
     acceptance {
         check fidelity {
@@ -384,7 +385,13 @@ record exprim.jp2.quality-slope-encoder/1 : work {
     trace [
         "Whole-plane forecasts underspent quality 90 by 18% and lost 1.58 dB on Kodak. Reprice the next plane from observed lengths of committed passes.",
         "The old quality mode included subband gain twice in distortion. Normalize once as in exact-rate mode and recalibrate the quality-to-slope scale in the new units.",
-        "DocumentTrim tests for negligible measured error and perceptual quality evaluates decoded output. Neither is a fixed lambda target, so leave their stopping rules intact."
+        "DocumentTrim tests for negligible measured error and perceptual quality evaluates decoded output. Neither is a fixed lambda target, so leave their stopping rules intact.",
+        "A full preset sweep found 26 individual PSNR dips versus 189 for the old path. Average PSNR and SSIMULACRA2 increased at every step.",
+        "Layered output must reconstruct the same picture as one layer. Keep progressive continuation lengths separate from exact terminal lengths and reuse the final slope choices.",
+        "Large quality-mode batches carry increasing block ids. Validate those linearly while retaining duplicate rejection on unsorted rate-driven groups.",
+        "Layered cuts need continuation-safe lengths, including an endpoint check for 0xff. Final lengths alone can pass a full decode while earlier layer boundaries are wrong.",
+        "The full suite found that quality 80 changed when a budget enabled component parallelism. Reuse independent slope decisions in the memory-bounded component visitor.",
+        "Removing the forecast clamp left photographs unchanged but erased low-contrast patterns. Per-component calibration kept or improved their PSNR and removes the cross-component barrier."
     ]
     acceptance {
         check calibration {
