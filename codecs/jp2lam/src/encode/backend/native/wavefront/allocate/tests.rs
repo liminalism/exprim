@@ -371,6 +371,51 @@ fn commit_primary_requires_value_or_free_rate() {
 }
 
 #[test]
+fn gather_group_tightens_rate_guard_near_cap() {
+    let entry = |key: f64, rate: f64, id: usize| HeapEntry {
+        key,
+        rate,
+        action: None,
+        id,
+    };
+    let top = entry(10.0, 100.0, 0);
+
+    let mut planned = BinaryHeap::new();
+    for id in 1..40 {
+        planned.push(entry(9.0, 100.0, id));
+    }
+    let mut group = Vec::new();
+    gather_group(&mut group, &mut planned, top, 10_000, 40);
+    assert!(group.len() >= MIN_PLANNED_BATCH);
+
+    // Exactly at the tight boundary the rate guard applies immediately after
+    // the winner: 100 (winner) + 100 fits 256, a third 100 does not.
+    let mut planned = BinaryHeap::new();
+    for id in 1..40 {
+        planned.push(entry(9.0, 100.0, id));
+    }
+    let mut group = Vec::new();
+    gather_group(&mut group, &mut planned, top, TIGHT_PLANNED_SLACK, 40);
+    assert_eq!(group.len(), 2);
+
+    // One byte above the boundary restores the full minimum batch.
+    let mut planned = BinaryHeap::new();
+    for id in 1..40 {
+        planned.push(entry(9.0, 100.0, id));
+    }
+    let mut group = Vec::new();
+    gather_group(&mut group, &mut planned, top, TIGHT_PLANNED_SLACK + 1, 40);
+    assert_eq!(group.len(), MIN_PLANNED_BATCH);
+
+    // The winner is admitted even with no residual at all.
+    let mut planned = BinaryHeap::new();
+    planned.push(entry(9.0, 100.0, 1));
+    let mut group = Vec::new();
+    gather_group(&mut group, &mut planned, top, 0, 40);
+    assert_eq!(group.len(), 1);
+}
+
+#[test]
 fn many_plans_batch_deterministically_within_cap() {
     let planes: Vec<Vec<i32>> = (0..48).map(|seed| block_plane(seed + 1)).collect();
     let weights = [1.0; 48];

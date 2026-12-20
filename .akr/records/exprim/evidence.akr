@@ -166,6 +166,32 @@ record exprim.evidence.jp2lam-planner-and-distortion/1 : evidence {
     author "Joe King"
 }
 
+record exprim.evidence.jp2lam-quality-pass-accounting/1 : evidence {
+    title "Quality presets retain every generated pass"
+    state verified
+    result pass
+    method observation
+    observed_at git:fe2e2485f30d3fb483d97c0f9730083afe3e6c98
+    summary """
+        Across 36 inputs at qualities 0, 1, 10, 25, 50, 75, 90, 95 and 99, one- and four-worker counters matched for all 324 rows. Generated passes and sample visits equaled retained work. Each selected block flushed once, each tile emitted once, with no store access. OpenJPEG also decoded 1,602 intermediate and final layer outputs without errors or warnings. Each final reconstruction equaled the one-layer reference.
+        Capture "docs/benchmarks/jp2lam-encoder-iteration-6/data/i6aqct-work.csv": 22717 bytes; sha256:97a202e75ab0ed03fda29c6a787ee54db0c95fea0ea6dbea1d99a2638a2f40bb (identity only; raw capture is not a retained artifact).
+        """
+    author "dk"
+}
+
+record exprim.evidence.jp2lam-quality-preset-ladder/1 : evidence {
+    title "Adjacent preset checks on Kodak and independent holdouts"
+    state verified
+    result pass
+    method observation
+    observed_at git:fe2e2485f30d3fb483d97c0f9730083afe3e6c98
+    summary """
+        OpenJPEG decoded every quality from 0 to 99 on 36 images for each encoder. Of 3,564 adjacent pairs, 27 lost PSNR and 42 lost SSIMULACRA2 versus 189 and 279 previously. All quality-step means rose. At quality 90 the Kodak mean gains were 0.423 dB and 4.60 points, with a geometric mean file-size ratio of 1.005. At quality 99 the 36 file digests were unchanged.
+        Capture "docs/benchmarks/jp2lam-encoder-iteration-6/data/i6preset_ladder.csv": 249915 bytes; sha256:98ad9f0fa91dc08409d9305484937b4e0243596ca301cfccfa5ea53ea9966405 (identity only; raw capture is not a retained artifact).
+        """
+    author "dk"
+}
+
 record exprim.evidence.jp2lam-quantizer-sweep/1 : evidence {
     title "Explicit-rate quantizer sweep and Kodak timing against OpenJPEG 2.5.4"
     state verified

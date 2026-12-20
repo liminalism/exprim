@@ -540,10 +540,9 @@ impl<'a> BlockCursor<'a> {
         // accepted endpoint: committing the plane tail carries the earlier
         // MR/CL passes too. Positions are the untruncated MQ write positions.
         // Single-layer commits skip this entirely, including the array copies.
-        if self.capture.is_some() {
+        if let Some(capture) = self.capture.as_mut() {
             let endpoints = self.pending;
             let positions = self.pending_positions;
-            let capture = self.capture.as_mut().expect("checked above");
             let mut captured = self.captured_passes;
             for slot in 0..=index {
                 let point = endpoints[slot];

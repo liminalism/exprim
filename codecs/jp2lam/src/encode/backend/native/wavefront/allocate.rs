@@ -55,6 +55,9 @@ const TAIL_GAIN_BIAS: f64 = 1.50;
 /// below the measured frontier; these values are a balanced operating point,
 /// while the exact packet transaction still enforces the payload cap.
 const MIN_PLANNED_BATCH: usize = 12;
+/// At or below this residual, the speculative rate guard applies from the
+/// first candidate after the winner (`4 * MIN_PLANNED_SLACK`).
+const TIGHT_PLANNED_SLACK: usize = 256;
 /// Target width of the deferred parallel group.
 const DEFER_GROUP: usize = 24;
 /// Slack multiplier on the gathered group's estimated rate.
@@ -433,6 +436,14 @@ fn gather_group(
     }
 
     let floor = top.key * PREOPEN_FRACTION;
+    // Near the cap, opening the full minimum batch wastes MQ work that the
+    // remaining rate cannot pay for.  Apply the rate guard from the first
+    // candidate after the winner instead; the winner is always admitted.
+    let min_batch = if remaining <= TIGHT_PLANNED_SLACK {
+        1
+    } else {
+        MIN_PLANNED_BATCH
+    };
     let mut predicted = top.rate;
     while group.len() < group_limit {
         let Some(next) = planned.peek().copied() else {
@@ -441,7 +452,7 @@ fn gather_group(
         if key_cmp(next.key, floor) == Ordering::Less {
             break;
         }
-        if group.len() >= MIN_PLANNED_BATCH && predicted + next.rate > remaining as f64 {
+        if group.len() >= min_batch && predicted + next.rate > remaining as f64 {
             break;
         }
         predicted += next.rate;

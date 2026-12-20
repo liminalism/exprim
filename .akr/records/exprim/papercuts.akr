@@ -1,6 +1,18 @@
 akr 0.1
 project exprim
 
+record exprim.papercut.a-combined-analysis-and-html-reporting-request/1 : papercut {
+    title "A combined analysis and HTML reporting request repeatedly ended in…"
+    state verified
+    statement """
+        A combined analysis and HTML reporting request repeatedly ended in uncertain_outcome during inference without writing a file, even after recovery with a longer HTTP timeout. Split data reduction from display generation.
+        """
+    observed_at git:fe2e2485f30d3fb483d97c0f9730083afe3e6c98
+    about "subq"
+    author "codex"
+    created_at 2026-12-20
+}
+
 record exprim.papercut.a-log-check-for-the-substring-error-matched/1 : papercut {
     title "A log check for the substring error: matched crate::error::Result in a…"
     state verified

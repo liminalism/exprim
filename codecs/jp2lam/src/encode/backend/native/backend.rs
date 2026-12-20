@@ -1322,7 +1322,7 @@ impl NativeBackend {
         if native_use_mct(&context.plan) {
             let inputs =
                 IctTileInputs::load(context, tile.x0, tile.y0, tile.width(), tile.height())?;
-            for component_index in 0..3 {
+            for (component_index, bands) in geometry.iter().enumerate().take(3) {
                 let data = inputs.output_component(component_index)?;
                 let plane = self.prepare_component_coefficients_97_from_input(
                     context,
@@ -1337,7 +1337,7 @@ impl NativeBackend {
                     context,
                     tile,
                     &plane,
-                    &geometry[component_index],
+                    bands,
                     pixel_count,
                 )?;
                 layouts.push(store_tier1_layout(
