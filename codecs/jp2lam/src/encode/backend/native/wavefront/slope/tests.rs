@@ -13,17 +13,38 @@ fn lambda_multiplier_holds_then_tapers_on_the_high_quality_shoulder() {
 }
 
 #[test]
+fn shallow_cutoffs_preserve_the_quality_ladder_and_weak_chroma() {
+    for depth in 0..=3 {
+        let mut last = [f64::MAX; 2];
+        for quality in 0..=99 {
+            let target = super::SlopeTarget::ApproxQuality {
+                quality,
+                pixels: 4096,
+                depth,
+            };
+            let mut luma = None;
+            let y = target.component_tuning(1e9, &mut luma).lambda;
+            let c = target.component_tuning(10.0, &mut luma).lambda;
+            assert!(y <= last[0] && c <= last[1]);
+            assert!(quality == 0 || c < 10.0);
+            last = [y, c];
+        }
+        assert_eq!(last, [0.0, 0.0]);
+    }
+}
+
+#[test]
 fn calibrated_lambda_keeps_the_existing_quality_curve_shape() {
     // q100 is the mathematical lossless point: zero lambda.
-    assert_eq!(calibrated_lambda(100, 4096, 1.0), 0.0);
+    assert_eq!(calibrated_lambda(100, 4096, 1.0, 5), 0.0);
     // No slope information or an enormous slope leaves the raw curve alone.
     assert_eq!(
-        calibrated_lambda(75, 4096, 0.0),
-        calibrated_lambda(75, 4096, f64::MAX)
+        calibrated_lambda(75, 4096, 0.0, 5),
+        calibrated_lambda(75, 4096, f64::MAX, 5)
     );
     // A weak image scales the whole curve down toward its best slope.
-    let weak = calibrated_lambda(75, 4096, 1.0);
-    let strong = calibrated_lambda(75, 4096, 1.0e12);
+    let weak = calibrated_lambda(75, 4096, 1.0, 5);
+    let strong = calibrated_lambda(75, 4096, 1.0e12, 5);
     assert!(weak < strong);
 }
 

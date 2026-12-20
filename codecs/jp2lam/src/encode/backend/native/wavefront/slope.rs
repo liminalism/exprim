@@ -37,7 +37,7 @@ fn lambda_multiplier(quality: u8) -> f64 {
 /// quality-to-slope mapping to weak components before the first MQ decision.
 #[derive(Clone, Copy)]
 pub(crate) enum SlopeTarget {
-    ApproxQuality { quality: u8, pixels: u64 },
+    ApproxQuality { quality: u8, pixels: u64, depth: u8 },
     Document,
 }
 
@@ -48,8 +48,20 @@ impl SlopeTarget {
             _ => Self::ApproxQuality {
                 quality: plan.quality,
                 pixels: u64::from(plan.width) * u64::from(plan.height),
+                depth: plan.decomposition_levels,
             },
         }
+    }
+
+    pub(crate) fn spatial_lowpass(self) -> bool {
+        matches!(
+            self,
+            Self::ApproxQuality {
+                depth: 0..=3,
+                quality: 1..=98,
+                ..
+            }
+        )
     }
 
     /// No histogram walk is required for the document cutoff, the empty
@@ -59,9 +71,36 @@ impl SlopeTarget {
             Self::ApproxQuality {
                 quality: 1..=98,
                 pixels,
-            } => crate::dwt::pcrd::quality_to_lambda(1, pixels),
+                ..
+            } => {
+                let floor = crate::dwt::pcrd::quality_to_lambda(1, pixels);
+                // In a shallow transform the chroma cutoff can be up to
+                // 1.5 times the luminance cutoff. Past this point neither
+                // that cutoff nor the weak-component guard needs a new max.
+                if self.spatial_lowpass() {
+                    2.0 * floor
+                } else {
+                    floor
+                }
+            }
             _ => 0.0,
         }
+    }
+
+    pub(crate) fn component_tuning(self, max_slope: f64, luma: &mut Option<f64>) -> SlopeTuning {
+        let mut tuning = self.tuning(max_slope);
+        if self.spatial_lowpass() {
+            // A weak chroma plane can otherwise get a very low cutoff and
+            // consume more bytes than luminance. Limit this correction by
+            // its own peak so a near-neutral color plane stays eligible.
+            if let Some(y) = *luma {
+                let minimum = (1.5 * y).min(0.98 * max_slope);
+                tuning.lambda = tuning.lambda.max(minimum);
+            } else {
+                *luma = Some(if max_slope > 0.0 { tuning.lambda } else { 0.0 });
+            }
+        }
+        tuning
     }
 
     pub(crate) fn tuning(self, max_slope: f64) -> SlopeTuning {
@@ -70,8 +109,12 @@ impl SlopeTarget {
                 lambda: crate::dwt::pcrd::DOCUMENT_TRIM_LAMBDA,
                 document: true,
             },
-            Self::ApproxQuality { quality, pixels } => SlopeTuning {
-                lambda: calibrated_lambda(quality, pixels, max_slope),
+            Self::ApproxQuality {
+                quality,
+                pixels,
+                depth,
+            } => SlopeTuning {
+                lambda: calibrated_lambda(quality, pixels, max_slope, depth),
                 document: false,
             },
         }
@@ -100,7 +143,7 @@ impl SlopeTuning {
 
 /// Quality-lambda threshold with the stored-path calibration and the empirical
 /// normalized-slope conversion.
-pub(super) fn calibrated_lambda(quality: u8, pixel_count: u64, max_slope: f64) -> f64 {
+pub(super) fn calibrated_lambda(quality: u8, pixel_count: u64, max_slope: f64, depth: u8) -> f64 {
     use crate::dwt::pcrd::quality_to_lambda;
 
     let raw = quality_to_lambda(quality, pixel_count);
@@ -117,7 +160,16 @@ pub(super) fn calibrated_lambda(quality: u8, pixel_count: u64, max_slope: f64) -
             raw
         }
     };
-    let lambda = calibrated * lambda_multiplier(quality);
+    let factor = if depth <= 3 {
+        // LL occupies 4^-depth of the coefficients. Its relative share of
+        // useful bytes is higher at low quality, where details drop out first.
+        let t = ((f64::from(quality) - 25.0) / 30.0).clamp(0.0, 1.0);
+        let area = 0.25f64.powi(i32::from(depth));
+        0.18 + 0.55 * area.powf(0.5 + t)
+    } else {
+        lambda_multiplier(quality)
+    };
+    let lambda = calibrated * factor;
     if lambda.is_nan() {
         0.0
     } else {

@@ -232,6 +232,18 @@ impl Packed {
     /// neighbors. A gradient contributes its exact magnitude once its bit
     /// length is <= bp. The remaining gradients each contribute one.
     pub(super) fn clipped_gradients(&self) -> [f64; 32] {
+        Self::gradient_ratios(self.width, self.height, |x, y| {
+            signed_coefficient(self.columns[(y / 4) * self.width + x][y % 4])
+        })
+    }
+
+    /// Shared with a borrowed coefficient plane. The memory-limited visitor
+    /// must use the same predictor without packing a whole tile first.
+    pub(super) fn gradient_ratios(
+        width: usize,
+        height: usize,
+        at: impl Fn(usize, usize) -> i32,
+    ) -> [f64; 32] {
         let mut counts = [0u32; 33];
         let mut sums = [0u64; 33];
         // At most 4096 samples per code block and two edges per sample.
@@ -243,15 +255,13 @@ impl Packed {
             sums[bits] += u64::from(delta);
             pairs += 1;
         };
-        let at =
-            |x: usize, y: usize| signed_coefficient(self.columns[(y / 4) * self.width + x][y % 4]);
-        for y in 0..self.height {
-            for x in 1..self.width {
+        for y in 0..height {
+            for x in 1..width {
                 add(at(x - 1, y), at(x, y));
             }
         }
-        for y in 1..self.height {
-            for x in 0..self.width {
+        for y in 1..height {
+            for x in 0..width {
                 add(at(x, y - 1), at(x, y));
             }
         }

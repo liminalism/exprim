@@ -163,6 +163,7 @@ fn quality_tuning(
     cursors: &[BlockCursor<'_>],
     weights: &[f64],
     target: SlopeTarget,
+    luma: &mut Option<f64>,
 ) -> slope::SlopeTuning {
     let floor = target.calibration_floor();
     let mut max_slope = 0.0f64;
@@ -172,7 +173,7 @@ fn quality_tuning(
         }
         max_slope = max_slope.max(slope::max_hull_slope(cursor, weight_of(weights, id)));
     }
-    target.tuning(max_slope)
+    target.component_tuning(max_slope, luma)
 }
 
 fn drive_quality(
@@ -183,15 +184,21 @@ fn drive_quality(
     layered: bool,
 ) {
     let total: usize = component_blocks.iter().sum();
+    let mut luma = None;
     if component_blocks.is_empty() || total != cursors.len() || weights.len() != cursors.len() {
-        let tuning = quality_tuning(cursors, weights, target);
+        let tuning = quality_tuning(cursors, weights, target, &mut luma);
         drive_slice(cursors, weights, tuning, layered);
         return;
     }
     let mut start = 0usize;
     for &count in component_blocks {
         let end = start + count;
-        let tuning = quality_tuning(&cursors[start..end], &weights[start..end], target);
+        let tuning = quality_tuning(
+            &cursors[start..end],
+            &weights[start..end],
+            target,
+            &mut luma,
+        );
         drive_slice(
             &mut cursors[start..end],
             &weights[start..end],

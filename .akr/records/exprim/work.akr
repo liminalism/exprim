@@ -661,7 +661,10 @@ record exprim.jp2.wavefront-dispatch/1 : work {
         "Tested 216 small Kodak outputs through the 2 KiB boundary. Every cap held and MQ rollback stayed within one plane. Mean PSNR rose below that boundary.",
         "Tiled gray gained 1.6 dB across twelve 4 bpp holdouts. At 6 bpp a formerly exact page lost pixels. Retain stored control above 4 bpp.",
         "Fixed-slope allocation needs no cross-tile heap. Reuse one tile at a time and charge bounded and layered requests against one shared block store.",
-        "All 324 extra tiled preset encodes kept every generated pass. Three-level quality 75 averaged 27% larger than the old preset, so check depth-specific calibration."
+        "All 324 extra tiled preset encodes kept every generated pass. Three-level quality 75 averaged 27% larger than the old preset, so check depth-specific calibration.",
+        "With shallow transforms the default preset normalization inflated zero-level output by 311% on average. Reusing clipped spatial gradients kept the direct pass decisions practical.",
+        "A luma-only cutoff cost 5.68 dB on a gray case. Limit chroma by its own peak and taper the LL area correction with quality.",
+        "Compared 1,008 shallow encodes over 36 inputs at seven qualities. The calibrated path leaves deep transforms and explicit targets byte-identical."
     ]
     acceptance {
         check small {

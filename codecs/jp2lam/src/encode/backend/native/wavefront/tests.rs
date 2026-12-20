@@ -532,6 +532,31 @@ fn document_trim_keeps_each_generated_pass_and_is_independent_of_layers() {
 }
 
 #[test]
+fn quality_shallow_lowpass_matches_memory_limited_and_progressive_paths() {
+    for image in [quality_image(), gray_image(96)] {
+        for depth in 0..=3 {
+            for quality in [1, 25, 70, 95] {
+                let mut options = EncodeOptions {
+                    quality,
+                    format: OutputFormat::Jp2,
+                    tile_policy: TilePolicy::Single,
+                    coding: CodingOptions {
+                        layers: QualityLayers::Count(3),
+                        decomposition_levels: Some(depth),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+                let direct = crate::encode::encode(&image, &options).unwrap();
+                options.resource_limits.max_working_memory = Some(65536);
+                let bounded = crate::encode::encode(&image, &options).unwrap();
+                assert_eq!(direct, bounded, "depth {depth}, quality {quality}");
+            }
+        }
+    }
+}
+
+#[test]
 fn quality_component_calibration_can_differ_from_global() {
     let sparse = vec![1i32; 16];
     let dense: Vec<i32> = (0..16).map(|index| 1 << (index % 10)).collect();
@@ -543,9 +568,10 @@ fn quality_component_calibration_can_differ_from_global() {
     let target = super::SlopeTarget::ApproxQuality {
         quality: 70,
         pixels: 4096,
+        depth: 5,
     };
-    let global = super::quality_tuning(&cursors, &weights, target);
-    let sparse_only = super::quality_tuning(&cursors[..1], &weights[..1], target);
+    let global = super::quality_tuning(&cursors, &weights, target, &mut None);
+    let sparse_only = super::quality_tuning(&cursors[..1], &weights[..1], target, &mut None);
     assert!(
         sparse_only.lambda < global.lambda,
         "per-component calibration must be able to lower lambda: {} vs {}",

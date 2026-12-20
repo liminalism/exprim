@@ -1433,6 +1433,11 @@ impl NativeBackend {
             components,
         } = seed_wavefront_cursors(self, context, tile, &geometry)?;
         let target = wavefront::SlopeTarget::from_plan(&context.plan);
+        if target.spatial_lowpass() {
+            cursors
+                .iter_mut()
+                .for_each(t1::cursor::BlockCursor::calibrate_lowpass);
+        }
         if context.plan.layer_plan.count() > 1 {
             wavefront::commit_quality(&mut cursors, &weights, target, &component_blocks, true)?;
             let payload =
@@ -1508,6 +1513,7 @@ impl NativeBackend {
             .then(|| IctTileInputs::load(context, tile.x0, tile.y0, tile.width(), tile.height()))
             .transpose()?;
         let mut layouts = Vec::with_capacity(geometry.len());
+        let mut luma = None;
         for (component, bands) in geometry.iter().enumerate() {
             let plane = if let Some(inputs) = &inputs {
                 self.prepare_component_coefficients_97_from_input(
@@ -1529,7 +1535,8 @@ impl NativeBackend {
                     tile.height(),
                 )?
             };
-            let layout = self.encode_quality_component_bounded(context, tile, &plane, bands)?;
+            let layout =
+                self.encode_quality_component_bounded(context, tile, &plane, bands, &mut luma)?;
             layouts.push(store_tier1_layout(store, component as u16, layout)?);
         }
         Ok(layouts)
@@ -1545,20 +1552,28 @@ impl NativeBackend {
         tile: TileRect,
         plane: &NativeComponentCoefficients,
         bands: &[WavefrontBandGeometry],
+        luma: &mut Option<f64>,
     ) -> Result<t1::NativeEncodedTier1Layout> {
         let target = wavefront::SlopeTarget::from_plan(&context.plan);
         let quality_floor = target.calibration_floor();
+        let seed = |rect, max_bitplanes| {
+            let mut cursor = make_wavefront_cursor(plane, rect, max_bitplanes)?;
+            if target.spatial_lowpass() {
+                cursor.calibrate_lowpass();
+            }
+            Ok::<_, Jp2LamError>(cursor)
+        };
         let mut max_slope = 0.0f64;
         'calibrate: for band in bands {
             for &rect in &band.blocks {
                 if max_slope * 1.2 >= quality_floor {
                     break 'calibrate;
                 }
-                let cursor = make_wavefront_cursor(plane, rect, band.max_bitplanes)?;
+                let cursor = seed(rect, band.max_bitplanes)?;
                 max_slope = max_slope.max(wavefront::block_max_hull_slope(&cursor, band.weight));
             }
         }
-        let tuning = target.tuning(max_slope);
+        let tuning = target.component_tuning(max_slope, luma);
 
         let mut jobs: Vec<(usize, CodeBlockRect, u8, f64)> = Vec::new();
         for (band_index, band) in bands.iter().enumerate() {
@@ -1568,7 +1583,7 @@ impl NativeBackend {
         }
         let encode =
             |&(band_index, rect, max_bitplanes, weight): &(usize, CodeBlockRect, u8, f64)| {
-                let mut cursor = make_wavefront_cursor(plane, rect, max_bitplanes)?;
+                let mut cursor = seed(rect, max_bitplanes)?;
                 wavefront::drive_quality_block(&mut cursor, weight, tuning, true);
                 #[cfg(feature = "counters")]
                 wavefront::record_stats(std::slice::from_ref(&cursor), true);

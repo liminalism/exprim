@@ -349,11 +349,17 @@ impl<'a> BlockCursor<'a> {
             return;
         }
         debug_assert!(self.packed.is_none());
-        let Seed::Packed(packed) = &self.seed else {
-            return;
+        let gradients = match &self.seed {
+            Seed::Packed(packed) => packed.clipped_gradients(),
+            Seed::Plane { plane, stride } => {
+                let start = self.rect.y0 as usize * stride + self.rect.x0 as usize;
+                Packed::gradient_ratios(self.width, self.height, |x, y| {
+                    plane[start + y * stride + x]
+                })
+            }
         };
         let bins = &mut self.bins[..usize::from(self.magnitude_bitplanes)];
-        for (bin, ratio) in bins.iter_mut().zip(packed.clipped_gradients()) {
+        for (bin, ratio) in bins.iter_mut().zip(gradients) {
             // The lower bound keeps even a flat region schedulable at a
             // finite slope. This discount never enters a packet price.
             let scale = (1.2 * ratio.powf(0.75)).clamp(0.05, 1.0);
