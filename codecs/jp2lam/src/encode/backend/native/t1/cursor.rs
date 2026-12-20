@@ -89,10 +89,33 @@ fn accumulate_magnitude(bins: &mut [MagnitudeBin; 32], magnitude: u32, unavailab
     bin.sum += u64::from(magnitude);
 }
 
+/// Leading magnitude bit planes and the zero planes above them.
+fn seed_bitplanes(bins: &[MagnitudeBin; 32], unavailable: bool, max_bitplanes: u8) -> (u8, u8) {
+    let highest = bins.iter().rposition(|bin| bin.count != 0);
+    let magnitude_bitplanes = if unavailable {
+        32
+    } else {
+        highest.map_or(0, |index| index as u8 + 1)
+    };
+    (
+        magnitude_bitplanes,
+        max_bitplanes.saturating_sub(magnitude_bitplanes),
+    )
+}
+
+/// Where a cursor's coefficients come from.
+///
+/// The borrowed form keeps the planar quantized component alive and gathers a
+/// block only when it first advances. The packed form already owns the block's
+/// sign-magnitude columns, so the source plane may be released after seeding.
+enum Seed<'a> {
+    Plane { plane: &'a [i32], stride: usize },
+    Packed(Packed),
+}
+
 /// Lazy forward-only cursor over one code block.
 pub(crate) struct BlockCursor<'a> {
-    plane: &'a [i32],
-    stride: usize,
+    seed: Seed<'a>,
     rect: CodeBlockRect,
     width: usize,
     height: usize,
@@ -148,7 +171,6 @@ impl<'a> BlockCursor<'a> {
         let mut invalid = width_range.is_none() || height_range.is_none();
         let width = width_range.unwrap_or(0) as usize;
         let height = height_range.unwrap_or(0) as usize;
-        let samples = width.saturating_mul(height);
         let mut bins = [MagnitudeBin::default(); 32];
         let mut unavailable = false;
         if width > 0 && height > 0 {
@@ -166,17 +188,74 @@ impl<'a> BlockCursor<'a> {
                 }
             }
         }
-        let highest = bins.iter().rposition(|bin| bin.count != 0);
-        let magnitude_bitplanes = if unavailable || invalid {
-            32
-        } else {
-            highest.map_or(0, |index| index as u8 + 1)
-        };
-        let zero_bitplanes = max_bitplanes.saturating_sub(magnitude_bitplanes);
+        Self::from_seed(
+            Seed::Plane { plane, stride },
+            rect,
+            max_bitplanes,
+            bins,
+            unavailable || invalid,
+        )
+    }
 
+    /// Seed a cursor directly from a floating-point coefficient plane.
+    ///
+    /// Every sample of `rect` is quantized with the dispatched kernel at
+    /// `step` and packed once into owned columns, folding the same
+    /// leading-magnitude histogram as [`Self::new`]. The plane is not
+    /// retained, so a caller may drop it as soon as this returns.
+    ///
+    /// Out-of-bounds geometry behaves like [`Self::new`]: the cursor reports
+    /// itself unavailable rather than encoding an empty block.
+    pub(crate) fn from_quantized_plane(
+        plane: &[f32],
+        stride: usize,
+        rect: CodeBlockRect,
+        max_bitplanes: u8,
+        step: f32,
+    ) -> Self {
+        let width_range = rect.x1.checked_sub(rect.x0);
+        let height_range = rect.y1.checked_sub(rect.y0);
+        let mut invalid = width_range.is_none() || height_range.is_none();
+        let width = width_range.unwrap_or(0) as usize;
+        let height = height_range.unwrap_or(0) as usize;
+        let mut bins = [MagnitudeBin::default(); 32];
+        let mut unavailable = false;
+        let mut packed = Packed::new();
+        if width > 0 && height > 0 {
+            let end = (rect.y1 as usize).checked_mul(stride);
+            match end {
+                Some(end) if stride >= rect.x1 as usize && plane.len() >= end => {
+                    packed.seed_quantized(plane, stride, &rect, step, |magnitude| {
+                        accumulate_magnitude(&mut bins, magnitude, &mut unavailable);
+                    });
+                }
+                _ => invalid = true,
+            }
+        }
+        Self::from_seed(
+            Seed::Packed(packed),
+            rect,
+            max_bitplanes,
+            bins,
+            unavailable || invalid,
+        )
+    }
+
+    /// Finish a cursor from its coefficient source and seed histogram.
+    fn from_seed(
+        seed: Seed<'a>,
+        rect: CodeBlockRect,
+        max_bitplanes: u8,
+        bins: [MagnitudeBin; 32],
+        unavailable: bool,
+    ) -> Self {
+        let width = rect.x1.saturating_sub(rect.x0) as usize;
+        let height = rect.y1.saturating_sub(rect.y0) as usize;
+        let samples = width.saturating_mul(height);
+        let (magnitude_bitplanes, zero_bitplanes) =
+            seed_bitplanes(&bins, unavailable, max_bitplanes);
         Self {
-            plane,
-            stride,
+            seed,
             rect,
             width,
             height,
@@ -184,7 +263,7 @@ impl<'a> BlockCursor<'a> {
             magnitude_bitplanes,
             zero_bitplanes,
             bins,
-            unavailable: unavailable || invalid,
+            unavailable,
             packed: None,
             coder: None,
             current_plane: None,
@@ -594,49 +673,61 @@ impl<'a> BlockCursor<'a> {
         }
     }
 
-    /// Audit every pass cut of this block.
+    /// Audit every pass cut of this block against an independent reference.
+    ///
+    /// `reference` is a block-local row-major plane (`width * height`, stride
+    /// `width`) built by the caller from a path that does not depend on this
+    /// cursor, so a packed cursor can be audited after its floating source
+    /// plane is gone. At every pass cut K the actual committed payload is
+    /// compared with a fresh reference encode stopped at K.
     ///
     /// Returns `(cuts compared, sum of conservative min(pos + 3, total),
-    /// sum of exact checkpoint flush lengths)`.  For every cut it also checks
-    /// that rolling back the saved checkpoint terminates to exactly the bytes
-    /// of a fresh encode stopped at that pass, so the length predictions are
-    /// verified rather than assumed.
-    ///
-    /// Cost is quadratic in the number of passes (a fresh encode per cut), so
-    /// this is intended for ignored corpus tests, never the normal suite.
+    /// sum of exact checkpoint flush lengths)`. Cost is quadratic in the number
+    /// of passes, so this is intended for ignored corpus tests.
     #[cfg(test)]
-    pub(crate) fn audit_real_block(&self) -> (usize, usize, usize) {
+    pub(crate) fn audit_real_block(mut self, reference: &[i32]) -> (usize, usize, usize) {
         let max_bitplanes = self.zero_bitplanes.saturating_add(self.magnitude_bitplanes);
-        let mut probe = BlockCursor::new(self.plane, self.stride, self.rect, max_bitplanes);
+        let width = self.width;
+        let height = self.height;
+        debug_assert_eq!(reference.len(), width * height);
+        let rect = CodeBlockRect {
+            x0: 0,
+            y0: 0,
+            x1: width as u32,
+            y1: height as u32,
+            ..self.rect
+        };
+        let mut probe = BlockCursor::new(reference, width, rect, max_bitplanes);
         let mut positions = Vec::new();
         let mut exact_lengths = Vec::new();
 
-        while probe.next_plane().is_some() {
-            probe.advance();
-            let pending: Vec<PassPoint> = probe.pending().to_vec();
-            let pending_positions = probe.pending_positions;
+        while self.next_plane().is_some() {
+            self.advance();
+            let pending: Vec<PassPoint> = self.pending().to_vec();
+            let pending_positions = self.pending_positions;
             for (index, point) in pending.into_iter().enumerate() {
-                probe.commit(point.passes);
-                let rollback = probe.selected_payload();
-                assert_eq!(rollback.len(), point.bytes, "exact length prediction");
-                let fresh = fresh_terminated(
-                    self.plane,
-                    self.stride,
-                    self.rect,
-                    max_bitplanes,
-                    point.passes,
-                );
+                self.commit(point.passes);
+                let actual = self.selected_payload();
+                assert_eq!(actual.len(), point.bytes, "exact length prediction");
+                advance_to(&mut probe, point.passes);
                 assert_eq!(
-                    rollback, fresh,
-                    "checkpoint rollback differs from fresh encode at pass {}",
+                    actual,
+                    probe.selected_payload(),
+                    "packed prefix differs from the reference at pass {}",
                     point.passes
                 );
                 positions.push(pending_positions[index]);
-                exact_lengths.push(rollback.len());
+                exact_lengths.push(actual.len());
             }
         }
 
-        let total = probe.selected_payload().len();
+        let total = self.selected_payload().len();
+        advance_to(&mut probe, self.selected().passes);
+        assert_eq!(
+            self.selected_payload(),
+            probe.selected_payload(),
+            "packed block differs from the reference"
+        );
         let conservative = positions
             .iter()
             .map(|&position| (position + 3).min(total))
@@ -649,24 +740,24 @@ impl<'a> BlockCursor<'a> {
         if self.packed.is_some() {
             return;
         }
-        let mut packed = Packed::new();
-        // The cursor's seed histogram already carries max magnitude and
-        // non-zero count, so skip the redundant reduction in the gather.
-        packed.load_plane::<false>(self.plane, self.stride, &self.rect);
+        let packed = match &mut self.seed {
+            Seed::Plane { plane, stride } => {
+                let mut packed = Packed::new();
+                // The cursor's seed histogram already carries max magnitude and
+                // non-zero count, so skip the redundant reduction in the gather.
+                packed.load_plane::<false>(plane, *stride, &self.rect);
+                packed
+            }
+            Seed::Packed(packed) => std::mem::replace(packed, Packed::new()),
+        };
         self.packed = Some(packed);
         self.coder = Some(MqCoder::with_capacity(self.width * self.height / 2 + 64));
     }
 }
 
+/// Drive a cursor forward until it has committed `passes` coding passes.
 #[cfg(test)]
-fn fresh_terminated(
-    plane: &[i32],
-    stride: usize,
-    rect: CodeBlockRect,
-    max_bitplanes: u8,
-    passes: u16,
-) -> Vec<u8> {
-    let mut cursor = BlockCursor::new(plane, stride, rect, max_bitplanes);
+fn advance_to(cursor: &mut BlockCursor<'_>, passes: u16) {
     while cursor.selected().passes < passes {
         if cursor.pending_len == 0 {
             cursor.advance();
@@ -674,7 +765,6 @@ fn fresh_terminated(
         let next = cursor.pending[0];
         cursor.commit(next.passes);
     }
-    cursor.finish()
 }
 
 #[allow(clippy::too_many_arguments)]

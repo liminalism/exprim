@@ -450,7 +450,11 @@ record exprim.jp2.single-pass-rdo/1 : work {
         "Larger groups and early termination reduced large-image header bottlenecks, bringing four-worker high-rate throughput close to OpenJPEG. Retain matched-size measurements because nominal rates can underfill.",
         "Fill parallel batches with competitive measured candidates while deferring their projected neighbors. Match the reference choices across all 120 Kodak targets before considering throughput gains.",
         "A speculative minimum of twelve candidates wasted work close to the cap. With 256 bytes or less left, apply the forecast after the first winner.",
-        "Pushing the parallel prefix toward 90% of the cap increased uncommitted work and sometimes lost 0.48 dB. Keep the conservative prefix and exact frontier."
+        "Pushing the parallel prefix toward 90% of the cap increased uncommitted work and sometimes lost 0.48 dB. Keep the conservative prefix and exact frontier.",
+        "At 7.4 megapixels, single-worker peak RSS reached 299 MiB at 4 bpp. Live cursors kept both the borrowed quantized planes and copied stripe columns.",
+        "Quantize four rows at a time into packed columns. The shared quantizer preserved 468 outputs and lowered single-run 7.4 MP peak memory from 235 to 154 MiB.",
+        "Review found the prefix audit still exercised borrowed coefficient planes. Compare production packed seeds against an independently quantized source before accepting this layout.",
+        "The packed-route audit matched all 198,870 Kodak cuts against fresh planar prefixes, including saturation and strided test cases. Keep the independent oracle."
     ]
     acceptance {
         check checkpoint {

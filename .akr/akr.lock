@@ -5,7 +5,7 @@ build {
     tool "akr 0.8.5"
     grammar "0.1"
     vocabulary "0.3"
-    source_graph "sha256:af82844435ba7ad6dc7a4bf1adbcb5afb6ae971701b10f2b6ba81990383c3da4"
+    source_graph "sha256:b19e6174faf1150f936d0fbc7e709bf7a6a624646c3f32033e1f558e868b2872"
 }
 
 source ".akr/project.akr" {
@@ -29,8 +29,8 @@ source ".akr/records/exprim/observations.akr" {
 }
 
 source ".akr/records/exprim/papercuts.akr" {
-    hash "sha256:dc8c58721a9385926d7d8e3b1e930c87bd759ce362b706085ef17f6397435a72"
-    records 51
+    hash "sha256:81e5cdeca71d97130004f6aa45aa42a0319e31ffcc481acc58de92b08457406b"
+    records 53
 }
 
 source ".akr/records/exprim/policies.akr" {
@@ -44,7 +44,7 @@ source ".akr/records/exprim/questions.akr" {
 }
 
 source ".akr/records/exprim/work.akr" {
-    hash "sha256:9b8f9fc8b2ddf424b21a097be2cc5fa8e9c04a29ad77e54a064cc4e4bb657d77"
+    hash "sha256:222e8635e7f5988493d68b74fc83ef682e334aa3950a189d4652c2d65fafaea0"
     records 41
 }
 
@@ -117,7 +117,7 @@ resolution @exprim.jp2.plane-pool/2 {
 resolution @exprim.jp2.quality-slope-encoder/1 {
     slot derived_from
     to @exprim.jp2.single-pass-rdo/1
-    hash "sha256:80a12418037f41c9b8547b14309d4dccc710f43c31926d726c503e980fec4989"
+    hash "sha256:f868ec22ec771b642ee600feeb5f0c107d2926484f27562a7a6834cbed5429b6"
 }
 
 resolution @exprim.jp2.quality-slope-encoder/1 {
@@ -831,6 +831,11 @@ seal @exprim.papercut.an-archived-jp2lam-checkout-omits-its/1 {
     hash "sha256:e640e6bd8d09787330e9c02c158857a246fc7e8c87b25180f9890921e59c9a2c"
 }
 
+seal @exprim.papercut.an-isolated-jp2lam-tree-made-with-git-archive/1 {
+    state verified
+    hash "sha256:c04011d8808cb957487703a0ccfeb434d91e44d69377c3ae39bb10aa9dbea50c"
+}
+
 seal @exprim.papercut.assumed-exprim-image-decodedformat-grayalpha8/1 {
     state verified
     hash "sha256:91c2eb4a6f55ba91cbd589f80cda2cef26d482078e4db628322e4960420cdef2"
@@ -879,6 +884,11 @@ seal @exprim.papercut.jp2lam-inspect-jp2-with-limits-returns-jp2lam/1 {
 seal @exprim.papercut.knowledge-context-calls-the-record-identifier/1 {
     state verified
     hash "sha256:0ed2865ce011789ff4cc6c1bf12a27ae06d270830b0fcbad58fd03b552f09cf4"
+}
+
+seal @exprim.papercut.on-resuming-a-planning-record-knowledge-get/1 {
+    state verified
+    hash "sha256:18a1adcf63e37e503e0c87dec33001cf347c2245da6908f24caefa6d1f0c8e6f"
 }
 
 seal @exprim.papercut.powershell-5-1-array-splatting-featargs-before/1 {

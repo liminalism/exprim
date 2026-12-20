@@ -1173,17 +1173,17 @@ impl NativeBackend {
             }
         };
 
-        let planes = self.prepare_wavefront_coefficient_planes(&context, tile)?;
         let cap = wavefront_payload_cap(&context, &main_header_segments, target)?;
 
         // Flat ids are component -> band -> raster, matching the original T1
-        // traversal. Cursors borrow the already-built coefficient planes.
+        // traversal. Cursors own the packed columns seeded from the floating
+        // DWT plane, so no quantized planar copy is retained.
         let geometry = wavefront_band_geometry(&context, tile)?;
         let WavefrontCursorSet {
             mut cursors,
             weights,
             components,
-        } = build_wavefront_cursors(&planes, &geometry, &context)?;
+        } = seed_wavefront_cursors(self, &context, tile, &geometry)?;
 
         let mut packets = t2::FrontierPackets::new(components, context.plan.progression_order);
         if packets.payload_len() > cap {
@@ -1243,7 +1243,6 @@ impl NativeBackend {
             Jp2LamError::EncodeFailed("quality wavefront requires exactly one tile".into())
         })?;
 
-        let planes = self.prepare_wavefront_coefficient_planes(context, tile)?;
         let geometry = wavefront_band_geometry(context, tile)?;
         let component_blocks: Vec<usize> = geometry
             .iter()
@@ -1253,7 +1252,7 @@ impl NativeBackend {
             mut cursors,
             weights,
             components,
-        } = build_wavefront_cursors(&planes, &geometry, context)?;
+        } = seed_wavefront_cursors(self, context, tile, &geometry)?;
         let mut packets = t2::FrontierPackets::new(components, context.plan.progression_order);
         let pixel_count = u64::from(context.plan.width) * u64::from(context.plan.height);
         wavefront::allocate_quality(
@@ -1494,7 +1493,9 @@ impl NativeBackend {
     ///
     /// Uses the same source loading, DWT and quantization as the stored path,
     /// including the packed RGB8 ICT fast path. Only the planes are retained;
-    /// no Tier-1 layout or encoded block store is built.
+    /// no Tier-1 layout or encoded block store is built. The production
+    /// wavefront paths seed cursors straight from the floating plane instead.
+    #[cfg(test)]
     fn prepare_wavefront_coefficient_planes(
         &self,
         context: &EncodeContext<'_>,
@@ -1565,8 +1566,10 @@ impl NativeBackend {
             }
         }
         // The quantized i32 planes stay live for every cursor, so their total
-        // is the real retained coefficient footprint (the transform's own f32
-        // scratch peaks were recorded separately).
+        // is the retained coefficient storage (the transform's own f32 scratch
+        // peaks were recorded separately). This counter covers coefficient
+        // storage only: flag grids, other cursor metadata and allocator
+        // overhead are excluded.
         let coefficient_bytes = planes
             .iter()
             .map(|plane| plane.data.len() * std::mem::size_of::<i32>())
@@ -1575,11 +1578,14 @@ impl NativeBackend {
         Ok(planes)
     }
 
-    /// Test-only: build the same cursor frontier as
-    /// [`Self::prepare_wavefront_codestream`] and audit every pass cut.
+    /// Test-only: build the same packed cursor frontier as
+    /// [`Self::prepare_wavefront_codestream`] and audit every pass cut against
+    /// an independent planar reference.
     ///
     /// Returns `(blocks, cuts, conservative, exact)`. The geometry loop is
-    /// deliberately identical to production; keep them in step.
+    /// deliberately identical to production; keep them in step. The reference
+    /// comes from the pre-fusion quantization path, never from the cursor under
+    /// audit.
     #[cfg(test)]
     pub(crate) fn audit_wavefront_cursors(
         &self,
@@ -1590,18 +1596,23 @@ impl NativeBackend {
         let tile = grid.tile_rect_at(0).ok_or_else(|| {
             Jp2LamError::EncodeFailed("wavefront audit requires exactly one tile".into())
         })?;
-        let planes = self.prepare_wavefront_coefficient_planes(&context, tile)?;
         let geometry = wavefront_band_geometry(&context, tile)?;
+        let planes = self.prepare_wavefront_coefficient_planes(&context, tile)?;
+        let WavefrontCursorSet { cursors, .. } =
+            seed_wavefront_cursors(self, &context, tile, &geometry)?;
 
         let mut blocks = 0usize;
         let mut cuts = 0usize;
         let mut conservative = 0usize;
         let mut exact = 0usize;
-        for (bands, plane) in geometry.iter().zip(&planes) {
+        let mut seeded = cursors.into_iter();
+        for (component, bands) in geometry.iter().enumerate() {
             for band in bands {
                 for &rect in &band.blocks {
-                    let cursor = make_wavefront_cursor(plane, rect, band.max_bitplanes)?;
-                    let (block_cuts, block_conservative, block_exact) = cursor.audit_real_block();
+                    let cursor = seeded.next().expect("seeded cursor count matches geometry");
+                    let reference = block_reference(&planes[component], rect);
+                    let (block_cuts, block_conservative, block_exact) =
+                        cursor.audit_real_block(&reference);
                     blocks += 1;
                     cuts += block_cuts;
                     conservative += block_conservative;
@@ -3608,56 +3619,183 @@ struct WavefrontCursorSet<'a> {
     components: Vec<Vec<t2::FrontierBand>>,
 }
 
-/// Seed one cursor per code block and rebuild the packet band tree.
+/// Seed one owned cursor per code block straight from the floating-point DWT
+/// plane, fusing quantization and the packed gather.
 ///
-/// Block seeding is a pure per-block histogram reduction; each cursor owns its
-/// seed, and collecting an indexed parallel iterator keeps the flat raster
-/// order the packet bands require.
-fn build_wavefront_cursors<'a>(
-    planes: &'a [NativeComponentCoefficients],
-    geometry: &[Vec<WavefrontBandGeometry>],
+/// The first three components (the colour transform) are prepared in parallel
+/// when the old wavefront parallelism is allowed, and each component job drops
+/// its own floating plane as soon as its seeds complete, so no full raw
+/// coefficient set is retained. Block seeding is a pure per-block reduction
+/// and runs on the pool too. Ordered indexed collections keep the flat raster
+/// order the packet bands require, and seeds are moved, never duplicated, into
+/// the final cursor set.
+fn seed_wavefront_cursors(
+    backend: &NativeBackend,
     context: &EncodeContext<'_>,
-) -> Result<WavefrontCursorSet<'a>> {
+    tile: TileRect,
+    geometry: &[Vec<WavefrontBandGeometry>],
+) -> Result<WavefrontCursorSet<'static>> {
+    let mct = native_use_mct(&context.plan) && context.plan.component_count >= 3;
+    let inputs = if mct {
+        Some(IctTileInputs::load(
+            context,
+            tile.x0,
+            tile.y0,
+            tile.width(),
+            tile.height(),
+        )?)
+    } else {
+        None
+    };
+    let head = if mct { 3.min(geometry.len()) } else { 0 };
+
+    // Returns the component's seeded cursors and the f32 plane bytes it held.
+    let work = |component_index: usize| -> Result<(Vec<t1::cursor::BlockCursor<'static>>, usize)> {
+        let bands = &geometry[component_index];
+        let component = &context.plan.components[component_index];
+        let dwt = match inputs.as_ref().filter(|_| component_index < 3) {
+            Some(inputs) => {
+                let data = inputs.output_component(component_index)?;
+                backend.forward_dwt_97_from_input(
+                    context,
+                    component_index,
+                    tile.x0,
+                    tile.y0,
+                    tile.width(),
+                    tile.height(),
+                    data,
+                )?
+            }
+            None => {
+                let tc = tile_component_rect(&tile, component_index as u16, component);
+                let data = irreversible_input_component_rect(
+                    context,
+                    component_index,
+                    tc.x0,
+                    tc.y0,
+                    tc.width(),
+                    tc.height(),
+                )?;
+                backend.forward_dwt_97_from_input(
+                    context,
+                    component_index,
+                    tc.x0,
+                    tc.y0,
+                    tc.width(),
+                    tc.height(),
+                    data,
+                )?
+            }
+        };
+
+        let jobs = wavefront_seed_jobs(
+            bands,
+            component.precision,
+            context.plan.component_subband_quants(component_index),
+            &dwt,
+        )?;
+
+        let seeded: Vec<t1::cursor::BlockCursor<'static>> = {
+            let make = |job: &SeedJob| {
+                t1::cursor::BlockCursor::from_quantized_plane(
+                    &dwt.data,
+                    dwt.width,
+                    job.rect,
+                    job.max_bitplanes,
+                    job.step,
+                )
+            };
+            if wavefront_parallel(context) && jobs.len() >= WAVEFRONT_PARALLEL_BLOCK_THRESHOLD {
+                use rayon::prelude::*;
+                jobs.par_iter().map(make).collect()
+            } else {
+                jobs.iter().map(make).collect()
+            }
+        };
+
+        let plane_bytes = dwt.data.len() * std::mem::size_of::<f32>();
+        drop(dwt);
+        Ok((seeded, plane_bytes))
+    };
+
+    let mut seeded_components: Vec<Vec<t1::cursor::BlockCursor<'static>>> =
+        Vec::with_capacity(geometry.len());
+    let mut retained_bytes = 0usize;
+    if wavefront_parallel(context) && head > 0 {
+        use rayon::prelude::*;
+        // Indexed parallel collection keeps component order deterministic.
+        let seeded: Vec<(Vec<t1::cursor::BlockCursor<'static>>, usize)> =
+            (0..head).into_par_iter().map(work).collect::<Result<_>>()?;
+        let planes: usize = seeded.iter().map(|(_, plane)| plane).sum();
+        let seeds: usize = (0..head)
+            .map(|component_index| packed_seed_bytes(&geometry[component_index]))
+            .sum();
+        // Conservative upper bound on coefficient storage while the head runs:
+        // every head plane and every head seed set could be live at once. The
+        // counter covers coefficient storage only (packed seed columns and
+        // floating planes); it excludes stripe flag grids, other cursor
+        // metadata, allocator overhead and the colour transform's inputs, and
+        // it is not process RSS.
+        crate::encode::counters::record_dwt_coefficients(planes + seeds);
+        retained_bytes += seeds;
+        seeded_components.extend(seeded.into_iter().map(|(blocks, _)| blocks));
+    } else {
+        // One worker, or no colour transform: the original serial order.
+        for (component_index, bands) in geometry.iter().enumerate().take(head) {
+            let (blocks, plane_bytes) = work(component_index)?;
+            retained_bytes += packed_seed_bytes(bands);
+            // Exact coefficient storage for one job at a time: retained seeds
+            // plus its plane.
+            crate::encode::counters::record_dwt_coefficients(retained_bytes + plane_bytes);
+            seeded_components.push(blocks);
+        }
+    }
+    for (component_index, bands) in geometry.iter().enumerate().skip(head) {
+        let (blocks, plane_bytes) = work(component_index)?;
+        retained_bytes += packed_seed_bytes(bands);
+        crate::encode::counters::record_dwt_coefficients(retained_bytes + plane_bytes);
+        seeded_components.push(blocks);
+    }
+
+    let set = assemble_wavefront_cursors(geometry, seeded_components)?;
+    // Every floating plane is gone; only the packed seed columns (coefficient
+    // storage) are retained.
+    crate::encode::counters::record_dwt_coefficients(retained_bytes);
+    Ok(set)
+}
+
+/// Flatten the ordered seeded components into the cursor set and packet tree.
+fn assemble_wavefront_cursors(
+    geometry: &[Vec<WavefrontBandGeometry>],
+    seeded_components: Vec<Vec<t1::cursor::BlockCursor<'static>>>,
+) -> Result<WavefrontCursorSet<'static>> {
     let block_count: usize = geometry
         .iter()
         .flat_map(|bands| bands.iter())
         .map(|band| band.blocks.len())
         .sum();
-    let mut seeds = Vec::with_capacity(block_count);
-    for (component, bands) in geometry.iter().enumerate() {
-        for band in bands {
-            for &rect in &band.blocks {
-                seeds.push((component, rect, band.max_bitplanes));
-            }
-        }
-    }
-    let make_cursor = |&(component, rect, max_bitplanes): &(usize, CodeBlockRect, u8)| {
-        make_wavefront_cursor(&planes[component], rect, max_bitplanes)
-    };
-    let seeded = if wavefront_parallel(context) && block_count >= WAVEFRONT_PARALLEL_BLOCK_THRESHOLD
-    {
-        use rayon::prelude::*;
-        seeds
-            .par_iter()
-            .map(make_cursor)
-            .collect::<Result<Vec<_>>>()?
-    } else {
-        seeds.iter().map(make_cursor).collect::<Result<Vec<_>>>()?
-    };
-
     let mut cursors = Vec::with_capacity(block_count);
     let mut weights = Vec::with_capacity(block_count);
-    let mut components: Vec<Vec<t2::FrontierBand>> = Vec::with_capacity(planes.len());
-    let mut seeded = seeded.into_iter();
+    let mut components = Vec::with_capacity(geometry.len());
+    let mut seeded_components = seeded_components.into_iter();
     for bands in geometry {
+        let mut seeded = seeded_components
+            .next()
+            .expect("seeded component count matches geometry")
+            .into_iter();
         let mut frontier_bands = Vec::with_capacity(bands.len());
         for band in bands {
             let mut frontier_blocks = Vec::with_capacity(band.blocks.len());
             for &rect in &band.blocks {
                 let cursor = seeded.next().expect("seeded cursor count matches geometry");
-                frontier_blocks.push((rect.y0 as usize, cursor.zero_bitplanes()));
-                cursors.push(cursor);
-                weights.push(band.weight);
+                push_seeded_block(
+                    cursor,
+                    rect,
+                    band.weight,
+                    &mut frontier_blocks,
+                    &mut cursors,
+                    &mut weights,
+                )?;
             }
             frontier_bands.push(t2::FrontierBand {
                 resolution: band.resolution,
@@ -3666,12 +3804,112 @@ fn build_wavefront_cursors<'a>(
         }
         components.push(frontier_bands);
     }
-    debug_assert!(seeded.next().is_none());
+    debug_assert!(seeded_components.next().is_none());
+    debug_assert_eq!(cursors.len(), block_count);
     Ok(WavefrontCursorSet {
         cursors,
         weights,
         components,
     })
+}
+
+/// Append one seeded block, rejecting magnitudes the packed form cannot hold.
+fn push_seeded_block(
+    cursor: t1::cursor::BlockCursor<'static>,
+    rect: CodeBlockRect,
+    weight: f64,
+    frontier_blocks: &mut Vec<(usize, u8)>,
+    cursors: &mut Vec<t1::cursor::BlockCursor<'static>>,
+    weights: &mut Vec<f64>,
+) -> Result<()> {
+    if cursor.magnitude_bitplanes() == 32 {
+        return Err(Jp2LamError::EncodeFailed(format!(
+            "wavefront code-block {}x{}..{}x{} has a coefficient magnitude outside the supported range",
+            rect.x0, rect.y0, rect.x1, rect.y1
+        )));
+    }
+    frontier_blocks.push((rect.y0 as usize, cursor.zero_bitplanes()));
+    cursors.push(cursor);
+    weights.push(weight);
+    Ok(())
+}
+
+/// One code block's quantized seed parameters.
+struct SeedJob {
+    rect: CodeBlockRect,
+    max_bitplanes: u8,
+    step: f32,
+}
+
+/// Build the per-block seed jobs for one component, validating every rectangle
+/// against the floating plane it will be gathered from.
+fn wavefront_seed_jobs(
+    bands: &[WavefrontBandGeometry],
+    precision: u32,
+    subband_quants: &[SubbandQuant],
+    dwt: &UnquantizedComponentDwt,
+) -> Result<Vec<SeedJob>> {
+    let plane_len = dwt
+        .width
+        .checked_mul(dwt.height)
+        .ok_or_else(|| Jp2LamError::EncodeFailed("coefficient plane size overflow".into()))?;
+    let mut jobs = Vec::new();
+    for band in bands {
+        let step = subband_quant_step(precision, band.resolution, band.band, subband_quants)?;
+        for &rect in &band.blocks {
+            let width = (rect.x1 - rect.x0) as usize;
+            let height = (rect.y1 - rect.y0) as usize;
+            if width == 0
+                || height == 0
+                || rect.x1 as usize > dwt.width
+                || rect.y1 as usize > dwt.height
+                || dwt.data.len() != plane_len
+            {
+                return Err(Jp2LamError::EncodeFailed(format!(
+                    "wavefront code-block {}x{}..{}x{} is invalid for a {}x{} coefficient plane of {} samples",
+                    rect.x0,
+                    rect.y0,
+                    rect.x1,
+                    rect.y1,
+                    dwt.width,
+                    dwt.height,
+                    dwt.data.len()
+                )));
+            }
+            jobs.push(SeedJob {
+                rect,
+                max_bitplanes: band.max_bitplanes,
+                step,
+            });
+        }
+    }
+    Ok(jobs)
+}
+
+/// One code block's samples copied row-major into a block-local plane.
+#[cfg(test)]
+fn block_reference(plane: &NativeComponentCoefficients, rect: CodeBlockRect) -> Vec<i32> {
+    let width = (rect.x1 - rect.x0) as usize;
+    let height = (rect.y1 - rect.y0) as usize;
+    let mut out = Vec::with_capacity(width * height);
+    for y in 0..height {
+        let start = (rect.y0 as usize + y) * plane.width + rect.x0 as usize;
+        out.extend_from_slice(&plane.data[start..start + width]);
+    }
+    out
+}
+
+/// Bytes of a component's packed seed columns: one `[u32; 4]` per four rows.
+fn packed_seed_bytes(bands: &[WavefrontBandGeometry]) -> usize {
+    bands
+        .iter()
+        .flat_map(|band| band.blocks.iter())
+        .map(|rect| {
+            let width = (rect.x1 - rect.x0) as usize;
+            let height = (rect.y1 - rect.y0) as usize;
+            width * height.div_ceil(4) * std::mem::size_of::<[u32; 4]>()
+        })
+        .sum()
 }
 
 /// Terminate every cursor once, counting only bodies that actually emit bytes.

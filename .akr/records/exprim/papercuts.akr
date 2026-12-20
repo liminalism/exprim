@@ -212,6 +212,18 @@ record exprim.papercut.an-archived-jp2lam-checkout-omits-its/1 : papercut {
     created_at 2026-12-19
 }
 
+record exprim.papercut.an-isolated-jp2lam-tree-made-with-git-archive/1 : papercut {
+    title "An isolated jp2lam tree made with git archive omitted the ignored crate…"
+    state verified
+    statement """
+        An isolated jp2lam tree made with git archive omitted the ignored crate lockfile, so the locked unit check failed before compilation. Copying the existing crate lockfile restored the intended check.
+        """
+    observed_at git:010bf7c5c980b6c28ac8dd83395c82d14c7989b2
+    about "git"
+    author "codex"
+    created_at 2026-12-20
+}
+
 record exprim.papercut.assumed-exprim-image-decodedformat-grayalpha8/1 : papercut {
     title "Assumed exprim::image::DecodedFormat::GrayAlpha8 in…"
     state verified
@@ -325,6 +337,18 @@ record exprim.papercut.knowledge-context-calls-the-record-identifier/1 : papercu
     observed_at git:6736433fa5ca47613fa84b9a7b908eda56a1f32c
     author "codex"
     created_at 2026-12-19
+}
+
+record exprim.papercut.on-resuming-a-planning-record-knowledge-get/1 : papercut {
+    title "On resuming a planning record, knowledge.get rejected key while…"
+    state verified
+    statement """
+        On resuming a planning record, knowledge.get rejected key while knowledge.context and trace use key. Accepting key as an alias for ref when no revision is requested would simplify recovery.
+        """
+    observed_at git:010bf7c5c980b6c28ac8dd83395c82d14c7989b2
+    about "akr"
+    author "codex"
+    created_at 2026-12-20
 }
 
 record exprim.papercut.powershell-5-1-array-splatting-featargs-before/1 : papercut {

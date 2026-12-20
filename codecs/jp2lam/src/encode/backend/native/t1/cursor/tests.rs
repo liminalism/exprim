@@ -49,6 +49,67 @@ fn sample_data(width: usize, height: usize, seed: &mut u32, density: u32) -> Vec
         .collect()
 }
 
+fn sample_floats(seed: &mut u32, width: usize, height: usize) -> Vec<f32> {
+    let mut data = Vec::with_capacity(width * height);
+    for _ in 0..width * height {
+        *seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        if seed.is_multiple_of(7) {
+            data.push(0.0);
+        } else {
+            let unit = (*seed >> 8) as f32 / (1u32 << 24) as f32 - 0.5;
+            data.push(unit * 2048.0);
+        }
+    }
+    data
+}
+
+/// Drive a cursor through every plane, committing each endpoint in order.
+fn drive_cursor(mut cursor: BlockCursor<'_>) -> (u8, u8, Vec<PassPoint>, Vec<u8>) {
+    let magnitude = cursor.magnitude_bitplanes();
+    let zero = cursor.zero_bitplanes();
+    let mut points = Vec::new();
+    while cursor.next_plane().is_some() {
+        cursor.advance();
+        let pending: Vec<PassPoint> = cursor.pending().to_vec();
+        for point in pending {
+            cursor.commit(point.passes);
+            points.push(point);
+        }
+    }
+    (magnitude, zero, points, cursor.finish())
+}
+
+/// Compare the packed f32 seed with the planar i32 seed for one geometry.
+fn check_seed_parity(
+    data: &[f32],
+    stride: usize,
+    geometry: CodeBlockRect,
+    max_bitplanes: u8,
+    step: f32,
+) {
+    let rows = data.len() / stride;
+    let mut quantized = vec![0i32; data.len()];
+    (crate::simd::PRIMITIVES.quant.quantize_f32_rect)(
+        data,
+        &mut quantized,
+        stride,
+        0,
+        0,
+        stride,
+        rows,
+        step,
+    );
+    let old = BlockCursor::new(&quantized, stride, geometry, max_bitplanes);
+    let fused = BlockCursor::from_quantized_plane(data, stride, geometry, max_bitplanes, step);
+
+    let (old_magnitude, old_zero, old_points, old_payload) = drive_cursor(old);
+    let (magnitude, zero, points, payload) = drive_cursor(fused);
+    assert_eq!(magnitude, old_magnitude, "{geometry:?} step {step}");
+    assert_eq!(zero, old_zero, "{geometry:?} step {step}");
+    assert_points_eq(&points, &old_points);
+    assert_eq!(payload, old_payload, "{geometry:?} step {step}");
+}
+
 fn decode(
     width: usize,
     height: usize,
@@ -583,7 +644,7 @@ fn cursor_audit_verifies_checkpoint_predictions() {
         );
         let batch = encode_codeblock_styled(&block, CodeBlockStyle::default(), true);
         let cursor = BlockCursor::new(&data, width, rect(BandOrientation::Hh, width, height), 18);
-        let (cuts, conservative, exact) = cursor.audit_real_block();
+        let (cuts, conservative, exact) = cursor.audit_real_block(&data);
         assert_eq!(cuts, batch.passes.len(), "every pass cut audited");
         assert!(
             exact <= conservative,
@@ -594,7 +655,7 @@ fn cursor_audit_verifies_checkpoint_predictions() {
 
     let zeros = vec![0i32; 6 * 3];
     let cursor = BlockCursor::new(&zeros, 6, rect(BandOrientation::Ll, 6, 3), 12);
-    assert_eq!(cursor.audit_real_block(), (0, 0, 0));
+    assert_eq!(cursor.audit_real_block(&zeros), (0, 0, 0));
 }
 
 #[test]
@@ -663,6 +724,141 @@ fn layered_capture_continuation_prefixes_are_monotone_and_cover_the_payload() {
         previous = end;
     }
     assert_eq!(previous, payload.len(), "final cut covers the payload");
+}
+
+#[test]
+fn quantized_plane_seed_matches_planar_seed() {
+    let mut seed = 0x9e37_79b9u32;
+    for (width, height) in [(1, 1), (3, 2), (5, 5), (7, 3), (16, 10), (64, 64), (70, 5)] {
+        for step in [1.0f32, 0.25, 3.5, 1.0 / 32.0] {
+            let data = sample_floats(&mut seed, width, height);
+            let mut quantized = vec![0i32; data.len()];
+            (crate::simd::PRIMITIVES.quant.quantize_f32_rect)(
+                &data,
+                &mut quantized,
+                width,
+                0,
+                0,
+                width,
+                height,
+                step,
+            );
+            let mut scalar = vec![0i32; data.len()];
+            crate::simd::scalar::quantize_f32_rect(
+                &data,
+                &mut scalar,
+                width,
+                0,
+                0,
+                width,
+                height,
+                step,
+            );
+            assert_eq!(quantized, scalar, "dispatched quantizer matches scalar");
+
+            let geometry = rect(BandOrientation::Hl, width, height);
+            let old = BlockCursor::new(&quantized, width, geometry, 18);
+            let fused = BlockCursor::from_quantized_plane(&data, width, geometry, 18, step);
+
+            let (old_magnitude, old_zero, old_points, old_payload) = drive_cursor(old);
+            let (magnitude, zero, points, payload) = drive_cursor(fused);
+            assert_eq!(magnitude, old_magnitude, "{width}x{height} step {step}");
+            assert_eq!(zero, old_zero, "{width}x{height} step {step}");
+            assert_points_eq(&points, &old_points);
+            assert_eq!(payload, old_payload, "{width}x{height} step {step}");
+        }
+    }
+}
+
+#[test]
+fn quantized_plane_seed_matches_strided_planar_seed() {
+    let mut seed = 0x2545_f491u32;
+    // Nonzero origin, a stride wider than the block and an odd tail height.
+    for (width, height, pad, x0, y0) in [(7, 3, 5, 2, 1), (13, 6, 3, 0, 2), (1, 1, 4, 3, 0)] {
+        let stride = width + pad;
+        let rows = y0 + height + 2;
+        let data: Vec<f32> = sample_floats(&mut seed, stride, rows);
+        let geometry = CodeBlockRect {
+            x0: x0 as u32,
+            y0: y0 as u32,
+            x1: (x0 + width) as u32,
+            y1: (y0 + height) as u32,
+            ..rect(BandOrientation::Hh, 0, 0)
+        };
+        for max_bitplanes in [8u8, 18, 31] {
+            for step in [1.0f32, 0.25, 3.5] {
+                check_seed_parity(&data, stride, geometry, max_bitplanes, step);
+            }
+        }
+    }
+}
+
+#[test]
+fn quantized_plane_seed_handles_extremes_and_invalid_rects() {
+    // Saturated magnitudes still agree with the planar seed.
+    let data = [
+        f32::MAX,
+        -f32::MAX,
+        1.0e30,
+        -1.0e30,
+        f32::MIN_POSITIVE,
+        0.0,
+        3.0,
+        -7.5,
+        123.25,
+        -0.5,
+        1.0e-30,
+        42.0,
+    ];
+    check_seed_parity(&data, 4, rect(BandOrientation::Ll, 4, 3), 31, 1e-6);
+
+    // Out-of-bounds, reversed and zero-sized geometry stays unavailable
+    // instead of panicking.
+    let invalid = CodeBlockRect {
+        x1: 9,
+        y1: 2,
+        ..rect(BandOrientation::Hl, 0, 0)
+    };
+    check_seed_parity(&data, 4, invalid, 18, 1.0);
+    let reversed = CodeBlockRect {
+        x0: 4,
+        x1: 2,
+        y1: 2,
+        ..rect(BandOrientation::Hl, 0, 0)
+    };
+    check_seed_parity(&data, 4, reversed, 18, 1.0);
+    let empty = CodeBlockRect {
+        x0: 2,
+        y0: 1,
+        x1: 2,
+        y1: 3,
+        ..rect(BandOrientation::Hl, 0, 0)
+    };
+    check_seed_parity(&data, 4, empty, 18, 1.0);
+}
+
+#[test]
+fn packed_cursor_audits_against_planar_reference() {
+    let mut seed = 0xabcdef01u32;
+    for (width, height) in [(1, 1), (5, 7), (13, 15)] {
+        let data = sample_floats(&mut seed, width, height);
+        let mut reference = vec![0i32; data.len()];
+        (crate::simd::PRIMITIVES.quant.quantize_f32_rect)(
+            &data,
+            &mut reference,
+            width,
+            0,
+            0,
+            width,
+            height,
+            2.5,
+        );
+        let geometry = rect(BandOrientation::Hh, width, height);
+        let packed = BlockCursor::from_quantized_plane(&data, width, geometry, 18, 2.5);
+        let (cuts, conservative, exact) = packed.audit_real_block(&reference);
+        assert!(cuts > 0, "{width}x{height} has pass cuts");
+        assert!(exact <= conservative, "{width}x{height} exact within bound");
+    }
 }
 
 #[test]

@@ -72,6 +72,29 @@ fn gather_samples<const STATS: bool>(
     }
 }
 
+/// Fold one quantized chunk into its packed columns.
+///
+/// Only `rows` lanes were quantized; the rest of a partial stripe stays zero.
+fn fold_chunk(
+    columns: &mut [[u32; 4]],
+    rows: usize,
+    scratch: &[[i32; 64]],
+    fold: &mut impl FnMut(u32),
+) {
+    for (offset, col) in columns.iter_mut().enumerate() {
+        for (lane, slot) in col.iter_mut().enumerate() {
+            let value = if lane < rows {
+                scratch[lane][offset]
+            } else {
+                0
+            };
+            let magnitude = value.unsigned_abs();
+            fold(magnitude);
+            *slot = magnitude | (value as u32 & (1 << 31));
+        }
+    }
+}
+
 pub(super) struct Packed {
     columns: Vec<[u32; 4]>,
     flags: StripeFlags,
@@ -136,6 +159,62 @@ impl Packed {
             (*max.iter().max().unwrap(), nnz.iter().sum())
         } else {
             (0, 0)
+        }
+    }
+
+    /// Fill the packed columns from a floating-point plane, quantizing every
+    /// sample with the dispatched kernel and folding each magnitude into
+    /// `fold`.
+    ///
+    /// The plane is only read, so a caller may drop it as soon as this
+    /// returns. Rows are quantized in horizontal chunks through the normal
+    /// `QuantizeRectFn` dispatch into a fixed stack scratch, so no whole
+    /// quantized plane exists and the rounding is exactly the planar path's.
+    /// A partial stripe is zero-padded exactly like [`Self::load_plane`]; the
+    /// padding bypasses the kernel and folds as a zero magnitude.
+    pub(super) fn seed_quantized(
+        &mut self,
+        plane: &[f32],
+        stride: usize,
+        rect: &super::CodeBlockRect,
+        step: f32,
+        mut fold: impl FnMut(u32),
+    ) {
+        let width = (rect.x1 - rect.x0) as usize;
+        let height = (rect.y1 - rect.y0) as usize;
+        self.width = width;
+        self.height = height;
+        self.lut = &LUT_CTXNO_ZC[orientation_index(rect.band)];
+        self.columns.resize(width * height.div_ceil(4), [0; 4]);
+        // One dispatch capture per block, and at most one stripe's rows of
+        // quantized scratch: only the written chunk prefix is ever read.
+        let quantize = crate::simd::PRIMITIVES.quant.quantize_f32_rect;
+        const CHUNK: usize = 64;
+        let mut scratch = [[0i32; CHUNK]; 4];
+        for (k, stripe) in self.columns.chunks_exact_mut(width).enumerate() {
+            let rows = (height - 4 * k).min(4);
+            let start = (rect.y0 as usize + 4 * k) * stride + rect.x0 as usize;
+            let row = |i: usize| {
+                let offset = start + i.min(rows - 1) * stride;
+                &plane[offset..offset + width]
+            };
+            let source = [row(0), row(1), row(2), row(3)];
+            for x0 in (0..width).step_by(CHUNK) {
+                let n = (width - x0).min(CHUNK);
+                for lane in 0..rows {
+                    quantize(
+                        &source[lane][x0..x0 + n],
+                        &mut scratch[lane][..n],
+                        n,
+                        0,
+                        0,
+                        n,
+                        1,
+                        step,
+                    );
+                }
+                fold_chunk(&mut stripe[x0..x0 + n], rows, &scratch, &mut fold);
+            }
         }
     }
 
