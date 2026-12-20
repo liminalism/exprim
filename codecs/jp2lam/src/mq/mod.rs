@@ -707,6 +707,25 @@ impl MqCheckpoint {
     /// with the same BYTEOUT rules, including carry propagation and 0xff
     /// stuffing. O(1) time and space, no allocation and no mutation.
     pub(crate) fn flushed_len(&self) -> usize {
+        self.project().0
+    }
+
+    /// Would a non-terminal prefix of the projected segment stop on 0xff?
+    /// Index 0 in the coder is a sentinel, so the last byte of a prefix of
+    /// length n occupies slot n. Before pos that slot is already immutable.
+    pub(crate) fn prefix_ends_ff(&self, coder: &MqCoder, length: usize) -> bool {
+        debug_assert!(length > 0 && length < self.flushed_len());
+        if length < self.pos {
+            coder.out[length] == 0xff
+        } else {
+            self.project().1[length - self.pos] == 0xff
+        }
+    }
+
+    // The two outgoing slots may each take a carry in the next BYTEOUT.
+    // The last (newly pending) slot cannot end a non-terminal prefix.
+    #[inline]
+    fn project(&self) -> (usize, [u8; 2]) {
         let mut c = self.c;
         let mut ct = u32::from(self.ct);
         let mut pos = self.pos;
@@ -719,11 +738,11 @@ impl MqCheckpoint {
         }
         // The two BYTEOUT calls of the final FLUSH.
         c <<= ct;
-        byteout_sim(&mut c, &mut ct, &mut pos, &mut pending);
+        let first = byteout_sim(&mut c, &mut ct, &mut pos, &mut pending);
         c <<= ct;
-        byteout_sim(&mut c, &mut ct, &mut pos, &mut pending);
+        let second = byteout_sim(&mut c, &mut ct, &mut pos, &mut pending);
         // take_bytes drops a trailing pending 0xff.
-        if pending == 0xff { pos - 1 } else { pos }
+        (if pending == 0xff { pos - 1 } else { pos }, [first, second])
     }
 }
 
@@ -731,7 +750,7 @@ impl MqCheckpoint {
 /// `pending` is the byte at `pos`, and the byte written past it becomes the new
 /// pending byte. Kept separate so the encoder's hot byteout is unchanged.
 #[inline]
-fn byteout_sim(c: &mut u32, ct: &mut u32, pos: &mut usize, pending: &mut u8) {
+fn byteout_sim(c: &mut u32, ct: &mut u32, pos: &mut usize, pending: &mut u8) -> u8 {
     let written;
     if *pending == 0xff {
         written = (*c >> 20) as u8;
@@ -755,7 +774,7 @@ fn byteout_sim(c: &mut u32, ct: &mut u32, pos: &mut usize, pending: &mut u8) {
         }
     }
     *pos += 1;
-    *pending = written;
+    std::mem::replace(pending, written)
 }
 
 /// Weight of the byte pending at the MQ encoder's write position, in the units
@@ -1768,6 +1787,13 @@ mod tests {
                 );
                 if cp.pos < coder.out.len() && coder.out[cp.pos] != cp.byte_at_pos {
                     carried += 1;
+                }
+                for end in 1..expected.len() {
+                    assert_eq!(
+                        cp.prefix_ends_ff(&coder, end),
+                        expected[end - 1] == 0xff,
+                        "case {case} cut {cut} prefix {end}"
+                    );
                 }
                 let restored = coder.clone().restore_and_flush(cp);
                 assert_eq!(restored, expected, "case {case} cut {cut}: restored bytes");

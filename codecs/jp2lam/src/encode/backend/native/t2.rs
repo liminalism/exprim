@@ -9,8 +9,50 @@ use crate::t2::{PacketSequenceBuilder, StoredPacket, StoredPayloadRange, TilePar
 use super::t1::{NativeEncodedTier1Band, NativeEncodedTier1Layout, NativeTier1SelectionLayout};
 
 pub(super) mod frontier;
+pub(super) use frontier::LayeredPackets;
 #[allow(unused_imports)]
 pub(super) use frontier::{BlockChoice, FrontierBand, FrontierPackets};
+
+/// A selection is committed to the cursors only when every affected packet
+/// fits. Progressive packets also need the cursor's continuation bytes.
+pub(super) trait PacketBudget {
+    fn payload_len(&mut self) -> usize;
+    fn payload_upper_bound(&self) -> usize;
+    /// Is there room to open a speculative group? Single-layer scheduling
+    /// has always used the conservative reserve for this heuristic.
+    fn room_for(&mut self, cap: usize, predicted: f64) -> bool {
+        cap.saturating_sub(self.payload_upper_bound()) as f64 >= predicted
+    }
+
+    fn accept(
+        &mut self,
+        changes: &[(usize, BlockChoice)],
+        cursors: &[super::t1::cursor::BlockCursor<'_>],
+        cap: usize,
+    ) -> bool;
+}
+
+impl PacketBudget for FrontierPackets {
+    fn payload_len(&mut self) -> usize {
+        self.payload_len()
+    }
+
+    fn payload_upper_bound(&self) -> usize {
+        self.payload_upper_bound()
+    }
+
+    fn accept(
+        &mut self,
+        changes: &[(usize, BlockChoice)],
+        _cursors: &[super::t1::cursor::BlockCursor<'_>],
+        cap: usize,
+    ) -> bool {
+        match changes {
+            &[(id, choice)] => self.try_set(id, choice, cap),
+            _ => self.try_batch(changes, cap),
+        }
+    }
+}
 
 /// Part of the legacy pipeline superseded by `TilePartPayload`-direct
 /// building; kept under `#[cfg(test)]` — see `native::layout`'s module doc
@@ -558,15 +600,34 @@ impl<'a> From<&'a StoredCodeBlock> for HeaderBlock<'a> {
 /// Per-code-block header state that persists from one layer's packet to the
 /// next for the same (resolution, component, precinct): whether the block has
 /// been included yet (B.10.4) and its current `Lblock` (B.10.7.1).
+#[derive(Clone, Copy)]
 struct BlockHeaderState {
     included: bool,
     lblock: u32,
+}
+
+impl BlockHeaderState {
+    const INITIAL: Self = Self {
+        included: false,
+        lblock: 3,
+    };
 }
 
 struct BandHeaderState {
     inclusion: TagTree,
     zero_bitplanes: TagTree,
     blocks: Vec<BlockHeaderState>,
+}
+
+impl BandHeaderState {
+    fn reset(&mut self) {
+        self.inclusion.reset();
+        for node in &mut self.zero_bitplanes.nodes {
+            node.low = 0;
+            node.known = 0;
+        }
+        self.blocks.fill(BlockHeaderState::INITIAL);
+    }
 }
 
 /// Header state for every band of one (resolution, component) packet, in the
@@ -601,13 +662,7 @@ impl PacketHeaderState {
                     BandHeaderState {
                         inclusion,
                         zero_bitplanes,
-                        blocks: blocks
-                            .iter()
-                            .map(|_| BlockHeaderState {
-                                included: false,
-                                lblock: 3,
-                            })
-                            .collect(),
+                        blocks: vec![BlockHeaderState::INITIAL; blocks.len()],
                     }
                 })
                 .collect(),
@@ -703,16 +758,8 @@ impl ProbePacket<'_> {
             .zip(&self.offsets)
             .zip(&mut self.state.bands)
         {
-            state.inclusion.reset();
-            for node in &mut state.zero_bitplanes.nodes {
-                node.low = 0;
-                node.known = 0;
-            }
+            state.reset();
             for (i, block) in blocks.iter().enumerate() {
-                state.blocks[i] = BlockHeaderState {
-                    included: false,
-                    lblock: 3,
-                };
                 let n = usize::from(selected[offset + i]).min(block.passes.len());
                 if n != 0 {
                     body += block.passes[n - 1].cumulative_length;
@@ -751,25 +798,41 @@ fn write_layer_header(
     state: &mut PacketHeaderState,
     range: impl Fn(usize, usize, &HeaderBlock<'_>) -> (usize, usize),
 ) {
+    write_layer_fields(
+        bio,
+        layer,
+        state,
+        |b, i| range(b, i, &bands[b][i]),
+        |b, i, start, end, segments| {
+            append_segments(segments, &bands[b][i].passes[start..end]);
+        },
+    );
+}
+
+/// Shared B.10 syntax for stored pass tables and live single-segment cuts.
+/// The caller supplies only pass ranges and the lengths of their segments.
+fn write_layer_fields(
+    bio: &mut PacketBio,
+    layer: u16,
+    state: &mut PacketHeaderState,
+    range: impl Fn(usize, usize) -> (usize, usize),
+    lengths: impl Fn(usize, usize, usize, usize, &mut Vec<(u32, u32)>),
+) {
     bio.putbit(1);
-    for (band_index, blocks) in bands.iter().enumerate() {
-        if blocks.is_empty() {
-            continue;
-        }
-        let band_state = &mut state.bands[band_index];
+    for (band_index, band_state) in state.bands.iter_mut().enumerate() {
         // Every block first included in this layer must be in the inclusion
         // tag tree before any block of the band is coded: a parent node's
         // value is the minimum over its subtree, and the first leaf coded
         // under it commits that value to the stream (B.10.2).
-        for (index, block) in blocks.iter().enumerate() {
-            let (start, end) = range(band_index, index, block);
+        for index in 0..band_state.blocks.len() {
+            let (start, end) = range(band_index, index);
             if !band_state.blocks[index].included && end > start {
                 band_state.inclusion.set_value(index, i32::from(layer));
             }
         }
 
-        for (index, block) in blocks.iter().enumerate() {
-            let (start, end) = range(band_index, index, block);
+        for index in 0..band_state.blocks.len() {
+            let (start, end) = range(band_index, index);
             let new_passes = end - start;
             let block_state = &mut band_state.blocks[index];
 
@@ -797,7 +860,7 @@ fn write_layer_header(
             // largest codeword segment it carries, then one length per segment.
             let segments = &mut state.segments;
             segments.clear();
-            append_segments(segments, &block.passes[start..end]);
+            lengths(band_index, index, start, end, segments);
             let increment = length_increment(block_state.lblock, segments);
             put_commacode(bio, increment);
             block_state.lblock += increment;

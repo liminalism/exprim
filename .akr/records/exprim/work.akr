@@ -415,6 +415,43 @@ record exprim.jp2.plane-pool/2 : work {
     author "dk"
 }
 
+record exprim.jp2.progressive-rate-frontier/1 : work {
+    title "Continue exact-rate cursors across progressive quality layers"
+    state proposed
+    scope [
+        path "codecs/jp2lam/src/encode/backend/native/**",
+        path "codecs/jp2lam/src/mq/**",
+        path "codecs/jp2lam/tests/**"
+    ]
+    intent """
+        The user wants one MQ termination per block and a single packet emission. Reuse the exact-rate wavefront for ordinary single-tile multi-layer budgets while preserving early-layer prefixes, final caps and resource-limited behavior.
+        """
+    trace [
+        "Final MQ lengths can shrink and a carry can change a previous layer's last byte. Project the two mutable slots, preserve the original continuation limit and advance past 0xff.",
+        "All 510 tested layer prefixes decoded without OpenJPEG warnings. Decoding every earlier cut from later codewords independently also matched fresh Tier-1 termination, including stuffed boundaries.",
+        "Recounting all affected layers on every change doubled four-layer time versus a single layer. Bound tag-tree costs and segment fields, reserving exact recounts for tight budgets.",
+        "The conservative reserve changed speculation on 24 of 30 fixtures. Recount only when a scheduling threshold is ambiguous. This restored all exact-pricing hashes.",
+        "Across 360 capped four-layer encodes both workers agreed, no store was used and at most three passes remained pending. OpenJPEG decoded 7,110 progressive prefixes without warnings.",
+        "The smallest requested ratio prefixes can be below mandatory headers. Distinguish unchanged output there from a decoder warning and retain the empty layer."
+    ]
+    acceptance {
+        check prefix {
+            statement """
+                Check OpenJPEG prefix decoding, segment and byte accounting, progression orders and intermediate budgets. Preserve styles, explicit memory limits, lossless and the one-layer route.
+                """
+            method observation
+        }
+        check reuse {
+            statement """
+                Verify one forward encoding per block, at most one frontier bitplane, a single packet emission and no rate retry. Compare time, output bytes and fidelity to stored layered output.
+                """
+            method observation
+        }
+    }
+    derived_from [ @exprim.jp2.single-pass-rdo ]
+    author "dk"
+}
+
 record exprim.jp2.quality-slope-encoder/1 : work {
     title "Stop slope-driven quality presets before coding any rejected passes"
     state completed

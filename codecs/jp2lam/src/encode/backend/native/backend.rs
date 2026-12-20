@@ -1133,12 +1133,22 @@ impl NativeBackend {
                 }
             }
             Some(OutputRateTarget::Bytes(_)) if !bounded && tiles == 1 => FrontierPath::Exact,
+            // Bound the live cut table and the number of tag-tree traversals
+            // per offer. Larger layer counts keep the stored selector.
+            Some(OutputRateTarget::Bytes(_))
+                if tiles == 1
+                    && plan.resource_limits.max_working_memory.is_none()
+                    && plan.layer_plan.count() <= 8
+                    && frontier_working_set_fits(context) =>
+            {
+                FrontierPath::Exact
+            }
             Some(OutputRateTarget::Bytes(bytes)) if !bounded && plan.decomposition_levels >= 3 => {
                 // The joint tile budget is calibrated through 4 bpp.
                 // Higher gray targets can already give pixel-exact output
                 // on the stored path. Check geometry before seeding any tile.
                 let pixels = u64::from(plan.width) * u64::from(plan.height);
-                if bytes <= pixels / 2 && multi_tile_working_set_fits(context) {
+                if bytes <= pixels / 2 && frontier_working_set_fits(context) {
                     FrontierPath::Multi
                 } else {
                     FrontierPath::Stored
@@ -1211,16 +1221,22 @@ impl NativeBackend {
                 .for_each(t1::cursor::BlockCursor::calibrate_lowpass);
         }
 
-        let mut packets = t2::FrontierPackets::new(components, context.plan.progression_order);
-        if packets.payload_len() > cap {
-            return Err(Jp2LamError::InvalidInput(format!(
-                "target output size {target} bytes is smaller than mandatory codestream/container overhead"
-            )));
-        }
-        wavefront::allocate(&mut cursors, &weights, &mut packets, cap)?;
-
-        let bodies = finish_wavefront_cursors(cursors);
-        let payload = packets.finish(bodies)?;
+        let layers = &context.plan.layer_plan;
+        let order = context.plan.progression_order;
+        let payload = if layers.count() == 1 {
+            let mut packets = t2::FrontierPackets::new(components, order);
+            if packets.payload_len() > cap {
+                return Err(Jp2LamError::InvalidInput(format!(
+                    "target output size {target} bytes is smaller than mandatory codestream/container overhead"
+                )));
+            }
+            wavefront::allocate(&mut cursors, &weights, &mut packets, cap)?;
+            packets.finish(finish_wavefront_cursors(cursors))?
+        } else {
+            let mut packets = t2::LayeredPackets::new(components, order, layers.count());
+            wavefront::allocate_layers(&mut cursors, &weights, &mut packets, layers, cap, target)?;
+            packets.finish(finish_wavefront_cursors(cursors))?
+        };
         #[cfg(feature = "counters")]
         crate::encode::counters::record_wavefront_packet_finalization();
 
@@ -3481,7 +3497,7 @@ fn wavefront_payload_cap_for_tiles(
 /// exactly as in the single-tile path, so they do not scale with the tile
 /// count. Both bounds only grow as tiles are added, so the loop stops as soon
 /// as either cannot come back under the ceiling.
-fn multi_tile_working_set_fits(context: &EncodeContext<'_>) -> bool {
+fn frontier_working_set_fits(context: &EncodeContext<'_>) -> bool {
     use wavefront::tiles::{GeometrySummary, MULTI_TILE_WORKING_SET_CEILING, Preflight};
 
     let Some(OutputRateTarget::Bytes(target)) = context.plan.output_rate_target else {
@@ -3492,7 +3508,7 @@ fn multi_tile_working_set_fits(context: &EncodeContext<'_>) -> bool {
     };
     let grid = tile_grid(&context.plan);
     // `TileRect::tile_index` is a u16, so a larger grid cannot be emitted.
-    if grid.num_tiles() < 2 || grid.num_tiles() > u32::from(u16::MAX) + 1 {
+    if grid.num_tiles() == 0 || grid.num_tiles() > u32::from(u16::MAX) + 1 {
         return false;
     }
     let mut preflight = Preflight::new(grid.num_tiles() as usize);
@@ -5065,7 +5081,7 @@ mod tests {
     }
 
     #[test]
-    fn wavefront_route_leaves_lossless_styled_and_layered_paths_unchanged() {
+    fn wavefront_route_limits_progressive_state_and_preserves_edge_modes() {
         let lossless = rgb_context(64, 64, 100, ResourceLimits::default());
         assert_eq!(
             NativeBackend.frontier_path(&lossless),
@@ -5085,8 +5101,51 @@ mod tests {
         layered.plan.layer_plan = crate::plan::LayerPlan::Geometric(2);
         assert_eq!(
             NativeBackend.frontier_path(&layered),
+            super::FrontierPath::Exact
+        );
+        layered.plan.layer_plan = crate::plan::LayerPlan::Geometric(9);
+        assert_eq!(
+            NativeBackend.frontier_path(&layered),
             super::FrontierPath::Stored
         );
+        layered.plan.layer_plan = crate::plan::LayerPlan::Geometric(3);
+        layered.plan.resource_limits.max_working_memory = Some(64 << 20);
+        assert_eq!(
+            NativeBackend.frontier_path(&layered),
+            super::FrontierPath::Stored
+        );
+    }
+
+    #[test]
+    fn wavefront_layered_caps_include_all_headers_and_segment_continuations() {
+        let mut context =
+            explicit_rgb_context(257, 245, OutputFormat::Jp2, ResourceLimits::default());
+        let Some(crate::plan::OutputRateTarget::Bytes(cap)) = context.plan.output_rate_target
+        else {
+            panic!("expected a byte target");
+        };
+        use crate::plan::{LayerPlan, ProgressionOrder as P};
+        for order in [P::Lrcp, P::Rlcp, P::Rpcl, P::Pcrl, P::Cprl] {
+            context.plan.progression_order = order;
+            for layers in [
+                LayerPlan::Geometric(2),
+                LayerPlan::Geometric(4),
+                LayerPlan::Geometric(8),
+                LayerPlan::OutputBytes(vec![cap / 4, cap / 2, cap * 2]),
+            ] {
+                context.plan.layer_plan = layers;
+                let (parts, emit) = NativeBackend
+                    .prepare_codestream_parts_and_plan(&context)
+                    .unwrap();
+                let length = super::complete_output_len(&context, &emit, &parts).unwrap();
+                assert!(
+                    length <= cap && length * 100 >= cap * 95,
+                    "got {length} of {cap}"
+                );
+                let bytes = parts.encode(&emit).unwrap();
+                crate::decode::decode_jp2(&bytes).unwrap();
+            }
+        }
     }
 
     #[test]

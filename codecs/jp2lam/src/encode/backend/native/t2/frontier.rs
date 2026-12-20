@@ -21,6 +21,9 @@ use super::{
     put_commacode, put_numpasses,
 };
 
+mod layers;
+pub(crate) use layers::LayeredPackets;
+
 /// How many passes of one code-block a layer carries, and their coded bytes.
 ///
 /// `Default` (no passes, no bytes) is the all-zero block: it is omitted from

@@ -34,6 +34,28 @@ pub(crate) struct PassPoint {
 /// Matches the stored Tier-1 conservative prefix rule.
 pub(crate) const MQ_PASS_PENDING_BYTES: usize = 3;
 
+/// A proposed final pass, borrowed until the allocator accepts or rejects it.
+/// Earlier layers need a prefix of this same codeword, never a second FLUSH.
+pub(crate) struct LayerProjection<'a> {
+    coder: &'a MqCoder,
+    endpoint: &'a MqCheckpoint,
+    total: usize,
+    pub(crate) continuation: usize,
+}
+
+impl LayerProjection<'_> {
+    /// Resolve a prior unstuffed continuation limit against the bytes that
+    /// would be emitted at this endpoint. An MQ 0xff always has a stuffed
+    /// successor with its high bit clear, so at most one step is necessary.
+    pub(crate) fn prefix_end(&self, limit: usize) -> usize {
+        if limit == 0 || limit >= self.total {
+            limit.min(self.total)
+        } else {
+            limit + usize::from(self.endpoint.prefix_ends_ff(self.coder, limit))
+        }
+    }
+}
+
 /// A committed pass endpoint captured for layered emission.
 ///
 /// `position` is the MQ write position at the pass boundary (no termination),
@@ -347,6 +369,19 @@ impl<'a> BlockCursor<'a> {
     /// Last committed endpoint.
     pub(crate) fn selected(&self) -> PassPoint {
         self.selected
+    }
+
+    pub(crate) fn layer_projection(&self, passes: u16) -> Option<LayerProjection<'_>> {
+        let slot = self
+            .pending()
+            .iter()
+            .position(|point| point.passes == passes)?;
+        Some(LayerProjection {
+            coder: self.coder.as_ref()?,
+            endpoint: self.pending_checkpoints[slot].as_ref()?,
+            total: self.pending[slot].bytes,
+            continuation: self.pending_positions[slot] + MQ_PASS_PENDING_BYTES,
+        })
     }
 
     /// Uncommitted endpoints of the current plane, in ascending pass order.

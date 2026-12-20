@@ -264,6 +264,60 @@ fn cursor_matches_batch_across_shapes_and_orientations() {
 }
 
 #[test]
+fn projected_layer_prefixes_decode_like_fresh_termination_at_every_cut() {
+    let mut seed = 89723;
+    let mut stuffed = 0;
+    for band in [
+        BandOrientation::Ll,
+        BandOrientation::Hl,
+        BandOrientation::Hh,
+    ] {
+        for (width, height, density) in [(3, 5, 5), (13, 15, 1), (19, 8, 3), (16, 16, 1)] {
+            let data = sample_data(width, height, &mut seed, density);
+            stuffed += check_layer_cuts(&data, width, height, band);
+        }
+    }
+    assert!(
+        stuffed > 0,
+        "exercise at least one 0xff continuation adjustment"
+    );
+}
+
+fn check_layer_cuts(data: &[i32], width: usize, height: usize, band: BandOrientation) -> usize {
+    let mut stuffed = 0;
+    let mut cursor = BlockCursor::new(data, width, rect(band, width, height), 18);
+    let zero = cursor.zero_bitplanes();
+    let mut earlier: Vec<(usize, u16, Vec<i32>)> = Vec::new();
+    while cursor.next_plane().is_some() {
+        cursor.advance();
+        while let Some(point) = cursor.pending().first().copied() {
+            let projection = cursor.layer_projection(point.passes).unwrap();
+            let continuation = projection.continuation;
+            let ends: Vec<_> = earlier
+                .iter()
+                .map(|(limit, _, _)| projection.prefix_end(*limit))
+                .collect();
+            cursor.commit(point.passes);
+            let bytes = cursor.selected_payload();
+            for ((limit, passes, expected), end) in earlier.iter().zip(ends) {
+                stuffed += usize::from(end > *limit);
+                let prefix = &bytes[..end];
+                assert_stuffed(prefix);
+                assert_eq!(
+                    &decode(width, height, band, 18, zero, *passes, prefix),
+                    expected,
+                    "earlier cut {passes}, final cut {}",
+                    point.passes
+                );
+            }
+            let expected = decode(width, height, band, 18, zero, point.passes, &bytes);
+            earlier.push((continuation, point.passes, expected));
+        }
+    }
+    stuffed
+}
+
+#[test]
 fn cursor_handles_all_zero_and_sparse_blocks() {
     let band = BandOrientation::Hh;
     let zeros = vec![0i32; 7 * 5];

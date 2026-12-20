@@ -2,7 +2,7 @@ use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 
 use super::*;
-use crate::encode::backend::native::t2::FrontierBand;
+use crate::encode::backend::native::t2::{FrontierBand, FrontierPackets};
 use crate::plan::{BandOrientation, ProgressionOrder};
 use crate::tiling::CodeBlockRect;
 
@@ -385,7 +385,7 @@ fn gather_group_tightens_rate_guard_near_cap() {
         planned.push(entry(9.0, 100.0, id));
     }
     let mut group = Vec::new();
-    gather_group(&mut group, &mut planned, top, 10_000, 40);
+    gather_group(&mut group, &mut planned, top, |n| n <= 10_000.0, 40);
     assert!(group.len() >= MIN_PLANNED_BATCH);
 
     // Exactly at the tight boundary the rate guard applies immediately after
@@ -395,7 +395,13 @@ fn gather_group_tightens_rate_guard_near_cap() {
         planned.push(entry(9.0, 100.0, id));
     }
     let mut group = Vec::new();
-    gather_group(&mut group, &mut planned, top, TIGHT_PLANNED_SLACK, 40);
+    gather_group(
+        &mut group,
+        &mut planned,
+        top,
+        |n| n <= TIGHT_PLANNED_SLACK as f64,
+        40,
+    );
     assert_eq!(group.len(), 2);
 
     // One byte above the boundary restores the full minimum batch.
@@ -404,14 +410,20 @@ fn gather_group_tightens_rate_guard_near_cap() {
         planned.push(entry(9.0, 100.0, id));
     }
     let mut group = Vec::new();
-    gather_group(&mut group, &mut planned, top, TIGHT_PLANNED_SLACK + 1, 40);
+    gather_group(
+        &mut group,
+        &mut planned,
+        top,
+        |n| n <= (TIGHT_PLANNED_SLACK + 1) as f64,
+        40,
+    );
     assert_eq!(group.len(), MIN_PLANNED_BATCH);
 
     // The winner is admitted even with no residual at all.
     let mut planned = BinaryHeap::new();
     planned.push(entry(9.0, 100.0, 1));
     let mut group = Vec::new();
-    gather_group(&mut group, &mut planned, top, 0, 40);
+    gather_group(&mut group, &mut planned, top, |n| n <= 0.0, 40);
     assert_eq!(group.len(), 1);
 }
 

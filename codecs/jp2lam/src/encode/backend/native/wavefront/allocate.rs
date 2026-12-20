@@ -3,7 +3,7 @@
 //!
 //! Every [`BlockCursor`] is driven forward at most one bit plane at a time,
 //! and an endpoint is committed only after the exact Tier-2 packet
-//! transaction in [`FrontierPackets`] accepted it.  The payload cap is
+//! transaction in [`PacketBudget`] accepted it.  The payload cap is
 //! therefore never exceeded, no matter how rough the distortion estimates
 //! are.
 //!
@@ -21,7 +21,7 @@ use std::collections::BinaryHeap;
 
 use super::super::{
     t1::cursor::{BlockCursor, PassPoint},
-    t2::{BlockChoice, FrontierPackets},
+    t2::{BlockChoice, PacketBudget},
 };
 use crate::error::{Jp2LamError, Result};
 
@@ -88,7 +88,7 @@ const COMPETITIVE_FRACTION: f64 = 0.8;
 pub(super) fn allocate(
     cursors: &mut [BlockCursor<'_>],
     weights: &[f64],
-    packets: &mut FrontierPackets,
+    packets: &mut impl PacketBudget,
     cap: usize,
 ) -> Result<()> {
     debug_assert_eq!(weights.len(), cursors.len(), "one weight per cursor");
@@ -239,7 +239,7 @@ enum MeasuredStep {
 fn select_measured(
     cursors: &mut [BlockCursor<'_>],
     weights: &[f64],
-    packets: &mut FrontierPackets,
+    packets: &mut impl PacketBudget,
     measured: &mut BinaryHeap<HeapEntry>,
     planned: &mut BinaryHeap<HeapEntry>,
     state: &mut SelectionState,
@@ -294,7 +294,7 @@ fn select_measured(
 /// so it is still an activation with measured anchor, never a forecast alone.
 fn commit_primary(
     cursors: &mut [BlockCursor<'_>],
-    packets: &mut FrontierPackets,
+    packets: &mut impl PacketBudget,
     id: usize,
     step: Candidate,
     state: &SelectionState,
@@ -306,7 +306,7 @@ fn commit_primary(
     if !free && step.key <= 0.0 && !state.unconstrained {
         return false;
     }
-    if !packets.try_set(id, choice, state.cap) {
+    if !packets.accept(&[(id, choice)], cursors, state.cap) {
         return false;
     }
     cursors[id].commit(choice.passes);
@@ -317,7 +317,7 @@ fn commit_primary(
 /// floor against the next measured candidate.
 fn try_commit_fallback(
     cursors: &mut [BlockCursor<'_>],
-    packets: &mut FrontierPackets,
+    packets: &mut impl PacketBudget,
     id: usize,
     step: Candidate,
     ranked: &[(PassPoint, f64)],
@@ -345,7 +345,7 @@ fn try_commit_fallback(
             passes: point.passes,
             bytes: point.bytes,
         };
-        if packets.try_set(id, choice, state.cap) {
+        if packets.accept(&[(id, choice)], cursors, state.cap) {
             cursors[id].commit(point.passes);
             return true;
         }
@@ -381,7 +381,7 @@ fn ranked_endpoints(cursor: &BlockCursor<'_>, weight: f64) -> ([(PassPoint, f64)
 fn open_planned_batch(
     cursors: &mut [BlockCursor<'_>],
     weights: &[f64],
-    packets: &mut FrontierPackets,
+    packets: &mut impl PacketBudget,
     planned: &mut BinaryHeap<HeapEntry>,
     measured: &mut BinaryHeap<HeapEntry>,
     group: &mut Vec<HeapEntry>,
@@ -390,12 +390,11 @@ fn open_planned_batch(
     let Some(top) = planned.pop() else {
         return false;
     };
-    let remaining = state.cap.saturating_sub(packets.payload_upper_bound());
     gather_group(
         group,
         planned,
         top,
-        remaining,
+        |bytes| packets.room_for(state.cap, bytes),
         planned_group_limit(cursors.len()),
     );
     defer_topup(cursors, weights, packets, planned, measured, group, state);
@@ -418,12 +417,12 @@ fn gather_group(
     group: &mut Vec<HeapEntry>,
     planned: &mut BinaryHeap<HeapEntry>,
     top: HeapEntry,
-    remaining: usize,
+    mut room_for: impl FnMut(f64) -> bool,
     group_limit: usize,
 ) {
     group.clear();
     group.push(top);
-    if remaining <= MIN_PLANNED_SLACK {
+    if !room_for((MIN_PLANNED_SLACK + 1) as f64) {
         return;
     }
 
@@ -431,7 +430,7 @@ fn gather_group(
     // Near the cap, opening the full minimum batch wastes MQ work that the
     // remaining rate cannot pay for.  Apply the rate guard from the first
     // candidate after the winner instead; the winner is always admitted.
-    let min_batch = if remaining <= TIGHT_PLANNED_SLACK {
+    let min_batch = if !room_for((TIGHT_PLANNED_SLACK + 1) as f64) {
         1
     } else {
         MIN_PLANNED_BATCH
@@ -444,7 +443,7 @@ fn gather_group(
         if key_cmp(next.key, floor) == Ordering::Less {
             break;
         }
-        if group.len() >= min_batch && predicted + next.rate > remaining as f64 {
+        if group.len() >= min_batch && !room_for(predicted + next.rate) {
             break;
         }
         predicted += next.rate;
@@ -460,7 +459,7 @@ fn gather_group(
 fn defer_topup(
     cursors: &mut [BlockCursor<'_>],
     weights: &[f64],
-    packets: &mut FrontierPackets,
+    packets: &mut impl PacketBudget,
     planned: &mut BinaryHeap<HeapEntry>,
     measured: &mut BinaryHeap<HeapEntry>,
     group: &mut Vec<HeapEntry>,
@@ -472,8 +471,8 @@ fn defer_topup(
     while group.len() < DEFER_GROUP {
         // Approximate expected cost of the reserved group against real slack.
         let predicted: f64 = group.iter().map(|entry| entry.rate).sum();
-        let slack = state.cap.saturating_sub(packets.payload_upper_bound()) as f64;
-        if slack <= DEFER_RESERVE + DEFER_SAFETY * predicted {
+        let required = (DEFER_RESERVE + DEFER_SAFETY * predicted).floor() + 1.0;
+        if !packets.room_for(state.cap, required) {
             break;
         }
         let planned_top = planned.peek().map(|entry| entry.key);
@@ -880,7 +879,7 @@ fn advance_group(cursors: &mut [BlockCursor<'_>], entries: &[HeapEntry], offset:
 fn prefix_phase(
     cursors: &mut [BlockCursor<'_>],
     weights: &[f64],
-    packets: &mut FrontierPackets,
+    packets: &mut impl PacketBudget,
     cap: usize,
     lambda: f64,
 ) {
@@ -933,7 +932,7 @@ fn prefix_phase(
         if proposals.is_empty() {
             break;
         }
-        if !packets.try_batch(&proposals, batch_cap) {
+        if !packets.accept(&proposals, cursors, batch_cap) {
             // Stop at the first rejection: pending endpoints are left exactly
             // where they are and compete later at the full cap.
             return;

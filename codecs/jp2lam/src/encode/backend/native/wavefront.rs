@@ -15,7 +15,7 @@ pub(super) mod tiles;
 pub(super) use slope::SlopeTarget;
 
 use super::t1::cursor::BlockCursor;
-use super::t2::{BlockChoice, FrontierPackets};
+use super::t2::{BlockChoice, FrontierPackets, LayeredPackets, PacketBudget};
 use crate::error::{Jp2LamError, Result};
 
 /// Header bytes for the first inclusion of a block, charged once.
@@ -39,6 +39,49 @@ pub(super) fn allocate(
     cap: usize,
 ) -> Result<()> {
     allocate::allocate(cursors, weights, packets, cap)?;
+    #[cfg(feature = "counters")]
+    record_stats(cursors, false);
+    Ok(())
+}
+
+/// Continue the same MQ cursors at each increasing target. A pass that was
+/// too expensive for one layer is still pending when the next heap is seeded.
+/// Empty packets for all future layers are already included in the price.
+pub(super) fn allocate_layers(
+    cursors: &mut [BlockCursor<'_>],
+    weights: &[f64],
+    packets: &mut LayeredPackets,
+    layers: &crate::plan::LayerPlan,
+    cap: usize,
+    file_target: u64,
+) -> Result<()> {
+    use crate::plan::LayerPlan;
+    let empty = packets.payload_len();
+    if empty > cap {
+        return Err(Jp2LamError::InvalidInput(format!(
+            "target output size {file_target} bytes is smaller than mandatory codestream/container overhead"
+        )));
+    }
+    let fixed = file_target.saturating_sub(cap as u64);
+    let last = usize::from(layers.count()) - 1;
+    for layer in 0..=last {
+        if layer != 0 {
+            packets.next_layer();
+        }
+        let target = match layers {
+            LayerPlan::Geometric(_) => {
+                let shift = (last - layer) as u32;
+                empty + (cap - empty).checked_shr(shift).unwrap_or_default()
+            }
+            LayerPlan::OutputBytes(targets) if layer < last => {
+                targets[layer].saturating_sub(fixed).min(cap as u64) as usize
+            }
+            _ => cap,
+        };
+        if target > packets.payload_len() {
+            allocate::allocate(cursors, weights, packets, target)?;
+        }
+    }
     #[cfg(feature = "counters")]
     record_stats(cursors, false);
     Ok(())

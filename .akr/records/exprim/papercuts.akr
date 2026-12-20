@@ -544,6 +544,17 @@ record exprim.papercut.the-pair-py-comparison-harness-overwrites-the/1 : papercu
     created_at 2026-12-19
 }
 
+record exprim.papercut.the-progressive-benchmark-labeled-every/1 : papercut {
+    title "The progressive benchmark labeled every identical adjacent layer as a…"
+    state verified
+    statement """
+        The progressive benchmark labeled every identical adjacent layer as a warning, conflating empty ratio prefixes with decoder warnings. Check the warning count separately when an intermediate target is below container overhead.
+        """
+    observed_at git:8f878086e5e7daf5f5855108d6639ddb030e28c5
+    author "Codex"
+    created_at 2026-12-20
+}
+
 record exprim.papercut.the-scratch-benchmark-driver-shifts-positional/1 : papercut {
     title "The scratch benchmark driver shifts positional arguments before…"
     state verified
