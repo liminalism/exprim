@@ -149,6 +149,8 @@ fn quality_wavefront_route_gates() {
 
     let mut layered = base.clone();
     layered.coding.layers = QualityLayers::Count(2);
+    assert_eq!(route(&layered), "quality");
+    layered.coding.layers = QualityLayers::Count(9);
     assert_eq!(route(&layered), "quality-bounded");
 
     let mut bounded = base.clone();
@@ -392,7 +394,7 @@ fn quality_layered_wavefront_keeps_the_single_layer_picture() {
     };
 
     let single = encode(&single_options, "quality");
-    let layered = encode(&layered_options, "quality-bounded");
+    let layered = encode(&layered_options, "quality");
     let single_image = crate::decode::decode_jp2(&single).expect("decode single");
     let layered_image = crate::decode::decode_jp2(&layered).expect("decode layered");
     for (from_single, from_layers) in single_image
@@ -431,7 +433,12 @@ fn quality_layered_bounded_and_unbounded_outputs_match() {
     let encode = |max_working_memory| {
         let options = options(max_working_memory);
         let context = EncodeContext::new(&image, &options).expect("context");
-        assert_eq!(NativeBackend.wavefront_route(&context), "quality-bounded");
+        let expected = if max_working_memory.is_some() {
+            "quality-bounded"
+        } else {
+            "quality"
+        };
+        assert_eq!(NativeBackend.wavefront_route(&context), expected);
         let (parts, emit) = NativeBackend
             .prepare_codestream_parts_and_plan(&context)
             .expect("encode");
@@ -439,6 +446,37 @@ fn quality_layered_bounded_and_unbounded_outputs_match() {
     };
     assert_eq!(encode(None), encode(Some(512 * 1024 * 1024)));
     assert_eq!(encode(None), encode(Some(64 * 1024)));
+}
+
+#[test]
+fn quality_layered_progressions_match_the_stored_splitter() {
+    use crate::plan::ProgressionOrder as Order;
+    for image in [quality_image(), gray_image(96)] {
+        for order in [
+            Order::Lrcp,
+            Order::Rlcp,
+            Order::Rpcl,
+            Order::Pcrl,
+            Order::Cprl,
+        ] {
+            for mut options in [
+                EncodeOptions {
+                    quality: 88,
+                    format: OutputFormat::Jp2,
+                    ..Default::default()
+                },
+                EncodeOptions::document(92, OutputFormat::Jp2),
+            ] {
+                options.coding.layers = QualityLayers::Ratios(vec![48.0, 24.0, 8.0]);
+                options.coding.progression_order = order;
+                options.tile_policy = TilePolicy::Single;
+                let bytes = crate::encode::encode(&image, &options).unwrap();
+                options.resource_limits.max_working_memory = Some(65536);
+                let stored = crate::encode::encode(&image, &options).unwrap();
+                assert_eq!(bytes, stored, "layer split changed at {order:?}");
+            }
+        }
+    }
 }
 
 #[test]

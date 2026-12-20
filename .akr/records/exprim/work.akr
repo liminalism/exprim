@@ -452,6 +452,37 @@ record exprim.jp2.progressive-rate-frontier/1 : work {
     author "dk"
 }
 
+record exprim.jp2.progressive-slope-output/1 : work {
+    title "Emit layered slope presets from retained codewords without the block store"
+    state proposed
+    scope [ path "codecs/jp2lam/src/encode/backend/native/**" ]
+    intent """
+        For ordinary single-tile unbounded lossy quality presets, split the committed codeword into progressive contributions without storing it a second time or building trial tile-parts. Preserve bounded and multi-tile behavior.
+        """
+    trace [
+        "The existing preset path already chose all retained passes before emission, but layering still made a second copy in the shared store.",
+        "Build nested cuts from the same measured gains and continuation lengths as the stored splitter. Count the single-layer header directly for ratio targets.",
+        "Direct and memory-limited streams matched on initial count and ratio tests across all five progression orders and both photographic and document presets.",
+        "All 425 photographic and document files matched the stored path. Counters confirmed no block storage or rejected passes. OpenJPEG decoded 3,090 prefixes without warnings."
+    ]
+    acceptance {
+        check output {
+            statement """
+                Compare progressive outputs to the stored quality selector for count and ratio layers, ordinary and document profiles, and all progression orders. Verify decoding and worker determinism.
+                """
+            method observation
+        }
+        check work {
+            statement """
+                Confirm each included codeword is terminated just once, no MQ passes are discarded, the unbounded path avoids the block store and finalizes packets once. Retain memory-limited behavior.
+                """
+            method observation
+        }
+    }
+    derived_from [ @exprim.jp2.single-pass-rdo ]
+    author "dk"
+}
+
 record exprim.jp2.quality-slope-encoder/1 : work {
     title "Stop slope-driven quality presets before coding any rejected passes"
     state completed

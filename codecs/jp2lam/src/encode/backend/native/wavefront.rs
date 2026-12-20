@@ -101,8 +101,7 @@ pub(super) fn allocate_quality(
     target: SlopeTarget,
     component_blocks: &[usize],
 ) -> Result<()> {
-    drive_quality(cursors, weights, target, component_blocks, false);
-    verify_no_pending(cursors)?;
+    commit_quality(cursors, weights, target, component_blocks, false)?;
 
     let changes: Vec<(usize, BlockChoice)> = cursors
         .iter()
@@ -123,6 +122,20 @@ pub(super) fn allocate_quality(
             "quality wavefront packet batch was rejected".into(),
         ));
     }
+    Ok(())
+}
+
+/// The final quality endpoint is independent of the number of layers.
+/// Capture only when intermediate continuation points will be needed.
+pub(super) fn commit_quality(
+    cursors: &mut [BlockCursor<'_>],
+    weights: &[f64],
+    target: SlopeTarget,
+    component_blocks: &[usize],
+    layered: bool,
+) -> Result<()> {
+    drive_quality(cursors, weights, target, component_blocks, layered);
+    verify_no_pending(cursors)?;
     #[cfg(feature = "counters")]
     record_stats(cursors, false);
     Ok(())

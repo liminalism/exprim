@@ -1122,28 +1122,26 @@ impl NativeBackend {
         if tiles == 0 || tiles > u32::from(u16::MAX) + 1 {
             return FrontierPath::Stored;
         }
-        let bounded = plan.resource_limits.max_working_memory.is_some()
-            || !matches!(plan.layer_plan, LayerPlan::Single);
+        let limited = plan.resource_limits.max_working_memory.is_some();
+        let single_layer = matches!(plan.layer_plan, LayerPlan::Single);
+        // Each live layer needs one cumulative cut per block. Bound both
+        // retained cuts and header recounts, and preserve shared storage for
+        // layered requests spanning multiple tiles.
+        let direct = !limited
+            && (single_layer
+                || (tiles == 1
+                    && plan.layer_plan.count() <= 8
+                    && frontier_working_set_fits(context)));
         match plan.output_rate_target {
             None if document || plan.rate_mode == RateMode::QualityLambda => {
-                if bounded {
-                    FrontierPath::QualityBounded
-                } else {
+                if direct {
                     FrontierPath::Quality
+                } else {
+                    FrontierPath::QualityBounded
                 }
             }
-            Some(OutputRateTarget::Bytes(_)) if !bounded && tiles == 1 => FrontierPath::Exact,
-            // Bound the live cut table and the number of tag-tree traversals
-            // per offer. Larger layer counts keep the stored selector.
-            Some(OutputRateTarget::Bytes(_))
-                if tiles == 1
-                    && plan.resource_limits.max_working_memory.is_none()
-                    && plan.layer_plan.count() <= 8
-                    && frontier_working_set_fits(context) =>
-            {
-                FrontierPath::Exact
-            }
-            Some(OutputRateTarget::Bytes(bytes)) if !bounded && plan.decomposition_levels >= 3 => {
+            Some(OutputRateTarget::Bytes(_)) if direct && tiles == 1 => FrontierPath::Exact,
+            Some(OutputRateTarget::Bytes(bytes)) if direct && plan.decomposition_levels >= 3 => {
                 // The joint tile budget is calibrated through 4 bpp.
                 // Higher gray targets can already give pixel-exact output
                 // on the stored path. Check geometry before seeding any tile.
@@ -1398,10 +1396,11 @@ impl NativeBackend {
         let _p = crate::encode::profile_enter("native::quality_wavefront");
         let emit_plan = native_emit_plan(&context.plan);
         let main_header_segments = build_main_header_segments(&emit_plan)?;
+        let header_bytes = main_header_segments.iter().map(Vec::len).sum();
         let tile_parts = tile_grid(&context.plan)
             .tile_rects()
             .into_iter()
-            .map(|tile| self.prepare_quality_tile(context, tile))
+            .map(|tile| self.prepare_quality_tile(context, tile, header_bytes))
             .collect::<Result<Vec<_>>>()?;
         #[cfg(feature = "counters")]
         crate::encode::counters::record_wavefront_packet_finalization();
@@ -1421,6 +1420,7 @@ impl NativeBackend {
         &self,
         context: &EncodeContext<'_>,
         tile: TileRect,
+        header_bytes: usize,
     ) -> Result<TilePart> {
         let geometry = wavefront_band_geometry(context, tile)?;
         let component_blocks: Vec<usize> = geometry
@@ -1432,12 +1432,19 @@ impl NativeBackend {
             weights,
             components,
         } = seed_wavefront_cursors(self, context, tile, &geometry)?;
+        let target = wavefront::SlopeTarget::from_plan(&context.plan);
+        if context.plan.layer_plan.count() > 1 {
+            wavefront::commit_quality(&mut cursors, &weights, target, &component_blocks, true)?;
+            let payload =
+                finish_quality_layers(context, &geometry, components, cursors, header_bytes)?;
+            return wavefront_tile_part(tile.tile_index, payload);
+        }
         let mut packets = t2::FrontierPackets::new(components, context.plan.progression_order);
         wavefront::allocate_quality(
             &mut cursors,
             &weights,
             &mut packets,
-            wavefront::SlopeTarget::from_plan(&context.plan),
+            target,
             &component_blocks,
         )?;
 
@@ -2812,45 +2819,32 @@ fn layer_stored_selections(
         }
     }
 
-    let body_targets: Vec<u64> = match &context.plan.layer_plan {
-        LayerPlan::Single => unreachable!("single layer returned above"),
-        LayerPlan::Geometric(n) => (0..usize::from(*n) - 1)
-            .map(|index| {
-                let steps_below_final = (usize::from(*n) - 1 - index) as i32;
-                (final_body as f64 * 0.5f64.powi(steps_below_final)).round() as u64
-            })
-            .collect(),
-        LayerPlan::OutputBytes(targets) => {
-            // Fixed overhead of the stream as a single layer: headers, boxes,
-            // packet headers. Intermediate layers add packet headers of their
-            // own, so their output sizes land a little above the targets.
-            let single: Vec<_> = final_selections
-                .iter()
-                .cloned()
-                .map(|tile| vec![tile])
-                .collect();
-            let parts = build_layered_stored_tile_parts(
-                stored_tiles,
-                &single,
-                shared_store.clone(),
-                context.plan.progression_order,
-            )?;
-            let emit_plan = native_emit_plan(&context.plan);
-            let complete = complete_output_len(
-                context,
-                &emit_plan,
-                &CodestreamParts {
-                    main_header_segments: build_main_header_segments(&emit_plan)?,
-                    tile_parts: parts,
-                },
-            )?;
-            let overhead = complete.saturating_sub(final_body);
-            targets
-                .iter()
-                .map(|&target| target.saturating_sub(overhead).min(final_body))
-                .collect()
-        }
-    };
+    let body_targets = layer_body_targets(&context.plan.layer_plan, final_body, || {
+        // Fixed overhead of the stream as a single layer: headers, boxes,
+        // packet headers. Intermediate layers add packet headers of their
+        // own, so their output sizes land a little above the targets.
+        let single: Vec<_> = final_selections
+            .iter()
+            .cloned()
+            .map(|tile| vec![tile])
+            .collect();
+        let parts = build_layered_stored_tile_parts(
+            stored_tiles,
+            &single,
+            shared_store.clone(),
+            context.plan.progression_order,
+        )?;
+        let emit_plan = native_emit_plan(&context.plan);
+        let complete = complete_output_len(
+            context,
+            &emit_plan,
+            &CodestreamParts {
+                main_header_segments: build_main_header_segments(&emit_plan)?,
+                tile_parts: parts,
+            },
+        )?;
+        Ok(complete.saturating_sub(final_body))
+    })?;
 
     // Measured-MSE curves, cut at the final selection so no layer can reach
     // past it.
@@ -2892,26 +2886,7 @@ fn layer_stored_selections(
         curve.points.retain(|point| point.passes <= limit);
     }
 
-    // Layers from the one below the final downwards, each clamped to the
-    // layer above so the selections nest.
-    let prepared = PreparedCurves::new(&curves)
-        .map_err(|error| Jp2LamError::EncodeFailed(error.to_string()))?;
-    let mut counts_per_layer = vec![final_counts.clone(); layer_count];
-    for index in (0..layer_count - 1).rev() {
-        let target = u32::try_from(body_targets[index]).unwrap_or(u32::MAX);
-        let selection = prepared
-            .select(target)
-            .map_err(|error| Jp2LamError::EncodeFailed(error.to_string()))?;
-        let mut counts = vec![0u16; final_counts.len()];
-        for block in selection.selections {
-            counts[block.block_id] = block.passes;
-        }
-        let above = &counts_per_layer[index + 1];
-        for (count, &cap) in counts.iter_mut().zip(above) {
-            *count = (*count).min(cap);
-        }
-        counts_per_layer[index] = counts;
-    }
+    let counts_per_layer = nested_layer_counts(&curves, final_counts, &body_targets)?;
 
     let mut layered = Vec::with_capacity(stored_tiles.len());
     let mut tile_block_offset = 0usize;
@@ -2932,6 +2907,53 @@ fn layer_stored_selections(
         layered.push(layers);
     }
     Ok(layered)
+}
+
+fn layer_body_targets(
+    plan: &LayerPlan,
+    final_body: u64,
+    overhead: impl FnOnce() -> Result<u64>,
+) -> Result<Vec<u64>> {
+    Ok(match plan {
+        LayerPlan::Single => Vec::new(),
+        LayerPlan::Geometric(n) => (1..*n)
+            .rev()
+            .map(|steps| (final_body as f64 * 0.5f64.powi(i32::from(steps))).round() as u64)
+            .collect(),
+        LayerPlan::OutputBytes(targets) => {
+            let fixed = overhead()?;
+            targets
+                .iter()
+                .map(|target| target.saturating_sub(fixed).min(final_body))
+                .collect()
+        }
+    })
+}
+
+/// Work backwards from the retained passes. Each layer is a prefix of the
+/// one above it, even if adjacent targets lie on the same hull segment.
+fn nested_layer_counts(
+    curves: &[CodeBlockPcrdCurve],
+    final_counts: Vec<u16>,
+    body_targets: &[u64],
+) -> Result<Vec<Vec<u16>>> {
+    let prepared = PreparedCurves::new(curves)
+        .map_err(|error| Jp2LamError::EncodeFailed(error.to_string()))?;
+    let mut layers = Vec::with_capacity(body_targets.len() + 1);
+    layers.push(final_counts);
+    for &budget in body_targets.iter().rev() {
+        let selection = prepared
+            .select(u32::try_from(budget).unwrap_or(u32::MAX))
+            .map_err(|error| Jp2LamError::EncodeFailed(error.to_string()))?;
+        let above = layers.last().expect("final layer");
+        let mut counts = vec![0; above.len()];
+        for block in selection.selections {
+            counts[block.block_id] = block.passes.min(above[block.block_id]);
+        }
+        layers.push(counts);
+    }
+    layers.reverse();
+    Ok(layers)
 }
 
 /// Appends one component's selected pass counts to `counts`, in band and
@@ -3477,8 +3499,7 @@ fn wavefront_payload_cap_for_tiles(
         })
 }
 
-/// Conservative aggregate working-set check for one global multi-tile
-/// wavefront.
+/// Retained working-set check for a global multi-tile or layered frontier.
 ///
 /// A cheap checked preflight from tile-component dimensions and the code-block
 /// area runs before any code-block rectangle is materialized. Only while its
@@ -3492,8 +3513,15 @@ fn wavefront_payload_cap_for_tiles(
 fn frontier_working_set_fits(context: &EncodeContext<'_>) -> bool {
     use wavefront::tiles::{GeometrySummary, MULTI_TILE_WORKING_SET_CEILING, Preflight};
 
-    let Some(OutputRateTarget::Bytes(target)) = context.plan.output_rate_target else {
-        return false;
+    let target = match context.plan.output_rate_target {
+        Some(OutputRateTarget::Bytes(target)) => target,
+        // No declared memory budget. Estimate two bytes per coefficient for
+        // the retained codewords when deciding whether to keep layer cuts
+        // in memory. Larger presets use the component-at-a-time visitor.
+        None => u64::from(context.plan.width)
+            .saturating_mul(u64::from(context.plan.height))
+            .saturating_mul(u64::from(context.plan.component_count))
+            .saturating_mul(2),
     };
     let Ok(mq_output) = usize::try_from(target) else {
         return false;
@@ -3699,6 +3727,7 @@ fn wavefront_detail_weight(
 struct WavefrontBandGeometry {
     resolution: u8,
     band: crate::plan::BandOrientation,
+    quant: SubbandQuant,
     max_bitplanes: u8,
     weight: f64,
     blocks: Vec<CodeBlockRect>,
@@ -3782,6 +3811,7 @@ fn wavefront_band_geometry_scaled(
             bands.push(WavefrontBandGeometry {
                 resolution: subband.resolution,
                 band: subband.band,
+                quant,
                 max_bitplanes: guard_bits.saturating_sub(1).saturating_add(quant.exponent),
                 weight,
                 blocks: codeblock_rects_for_subband(
@@ -4189,6 +4219,68 @@ fn scale_ll_weight(band: crate::plan::BandOrientation, weight: f64, ll_scale: f6
     // through f32 to reproduce those measured decisions. Non-LL weights and the
     // unit scale never enter this branch.
     f64::from((weight as f32) * (ll_scale as f32))
+}
+
+/// Group an already committed quality selection into nested prefixes. Only
+/// pass positions and cumulative distortion survive alongside the codewords.
+fn finish_quality_layers(
+    context: &EncodeContext<'_>,
+    geometry: &[Vec<WavefrontBandGeometry>],
+    components: Vec<Vec<t2::FrontierBand>>,
+    mut cursors: Vec<t1::cursor::BlockCursor<'_>>,
+    header_bytes: usize,
+) -> Result<crate::t2::TilePartPayload> {
+    let plan = &context.plan;
+    let mut packets =
+        t2::LayeredPackets::new(components, plan.progression_order, plan.layer_plan.count());
+    let mut captures = Vec::with_capacity(cursors.len());
+    let mut counts = Vec::with_capacity(cursors.len());
+    for cursor in &mut cursors {
+        let passes = cursor.selected().passes;
+        let history = cursor.take_capture();
+        if history.len() != usize::from(passes) {
+            return Err(Jp2LamError::EncodeFailed(
+                "incomplete progressive pass capture".into(),
+            ));
+        }
+        captures.push(history);
+        counts.push(passes);
+    }
+    let bodies = finish_wavefront_cursors(cursors);
+    let total = bodies.iter().map(|b| b.len() as u64).sum();
+    let targets = layer_body_targets(&plan.layer_plan, total, || {
+        let headers = packets.single_header_bytes(&counts, &bodies);
+        // One tile. SOC + SOT + SOD + EOC cost 2 + 12 + 2 + 2 bytes.
+        let stream = header_bytes
+            .checked_add(18)
+            .and_then(|n| n.checked_add(headers))
+            .and_then(|n| n.checked_add(usize::try_from(total).ok()?))
+            .ok_or_else(|| Jp2LamError::EncodeFailed("progressive length overflow".into()))?;
+        Ok(complete_output_len_for_codestream(context, stream)? - total)
+    })?;
+    let mut curves = Vec::with_capacity(counts.len());
+    for (component, bands) in geometry.iter().enumerate() {
+        let precision = plan.components[component].precision;
+        let weight = pcrd_component_weight(context, component);
+        for band in bands {
+            for _ in &band.blocks {
+                let id = curves.len();
+                let curve = rate::captured_curve(
+                    id,
+                    &captures[id],
+                    &bodies[id],
+                    plan.num_resolutions,
+                    band.quant,
+                    precision,
+                    weight,
+                )
+                .map_err(|error| Jp2LamError::EncodeFailed(error.to_string()))?;
+                curves.push(curve);
+            }
+        }
+    }
+    let layers = nested_layer_counts(&curves, counts, &targets)?;
+    packets.finish_captured(&layers, &captures, bodies)
 }
 
 /// Terminate every cursor once, counting only bodies that actually emit bytes.

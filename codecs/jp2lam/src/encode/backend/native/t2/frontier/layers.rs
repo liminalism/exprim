@@ -2,7 +2,7 @@
 //! independently terminated codewords. Each later choice resolves the earlier
 //! continuation lengths against its own MQ bytes before pricing the headers.
 
-use super::super::super::t1::cursor::BlockCursor;
+use super::super::super::t1::cursor::{BlockCursor, CapturedPass, MQ_PASS_PENDING_BYTES};
 use super::super::{
     BandHeaderState, BlockHeaderState, PacketBio, PacketBudget, PacketHeaderState, packet_order,
     write_layer_fields,
@@ -336,11 +336,57 @@ impl LayeredPackets {
         true
     }
 
+    /// The stored selector interprets ratio targets after subtracting the
+    /// header cost of the final selection as a single layer. Count those
+    /// fields directly, without assembling a temporary tile-part.
+    pub(crate) fn single_header_bytes(&mut self, counts: &[u16], bodies: &[Vec<u8>]) -> usize {
+        debug_assert_eq!(self.cuts.len(), 2);
+        for (id, cut) in self.cuts[1].iter_mut().enumerate() {
+            cut.passes = counts[id];
+            cut.bytes = bodies[id].len();
+        }
+        self.packets.iter_mut().map(|p| p.price(&self.cuts)).sum()
+    }
+
+    /// The slope decision already committed every pass. Only split the
+    /// retained codewords at nested pass counts, with no rate transactions.
+    pub(crate) fn finish_captured(
+        mut self,
+        counts: &[Vec<u16>],
+        captures: &[Vec<CapturedPass>],
+        bodies: Vec<Vec<u8>>,
+    ) -> Result<TilePartPayload> {
+        for (layer, selected) in counts.iter().enumerate() {
+            if layer != 0 {
+                self.next_layer();
+            }
+            for (id, &passes) in selected.iter().enumerate() {
+                let cut = if passes == 0 {
+                    Cut::default()
+                } else {
+                    let pass = captures[id][usize::from(passes) - 1];
+                    let previous = self.cuts[layer][id].bytes;
+                    Cut {
+                        passes,
+                        bytes: pass.conservative_prefix_end(&bodies[id], previous),
+                        continuation: (pass.position + MQ_PASS_PENDING_BYTES) as u32,
+                    }
+                };
+                self.cuts[layer + 1][id] = cut;
+            }
+        }
+        self.emit(bodies, None)
+    }
+
+    pub(crate) fn finish(mut self, bodies: Vec<Vec<u8>>) -> Result<TilePartPayload> {
+        let price = self.payload_len();
+        self.emit(bodies, Some(price))
+    }
+
     /// Serialize in progression order once, using the same layer fields as
     /// the count-only writer. A codeword shared by two layers is split only
     /// here. Unsliced codewords move directly into the output.
-    pub(crate) fn finish(mut self, mut bodies: Vec<Vec<u8>>) -> Result<TilePartPayload> {
-        let total = self.payload_len();
+    fn emit(mut self, mut bodies: Vec<Vec<u8>>, price: Option<usize>) -> Result<TilePartPayload> {
         if self.cuts.len() != self.layers + 1 || bodies.len() != self.block_packet.len() {
             return Err(Jp2LamError::EncodeFailed(
                 "incomplete progressive allocation".into(),
@@ -377,7 +423,9 @@ impl LayeredPackets {
             builder = builder.push_header_body_segments(header, segments);
         }
         let payload = builder.finish_payload();
-        if payload.byte_len() != total {
+        if let Some(total) = price
+            && payload.byte_len() != total
+        {
             return Err(Jp2LamError::EncodeFailed(format!(
                 "progressive payload {} differs from price {}",
                 payload.byte_len(),

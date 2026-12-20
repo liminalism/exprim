@@ -251,37 +251,82 @@ fn raw_records_for_passes(
     taubman_masking_weight: f64,
     perceptual: bool,
 ) -> Vec<RawPassRecord> {
+    let deltas = passes
+        .iter()
+        .map(|p| (p.pass_index, p.cumulative_length, p.mse_numerator));
+    weighted_records(
+        deltas,
+        subband_weight,
+        quant_step,
+        component_weight,
+        |measured_delta| {
+            if perceptual {
+                perceptual_distortion_delta(
+                    measured_delta,
+                    resolution,
+                    band,
+                    block_class,
+                    quality,
+                    contrast_visibility_weight,
+                    taubman_masking_weight,
+                )
+            } else {
+                measured_delta
+            }
+        },
+    )
+}
+
+/// Build a progressive curve from the retained pass boundaries alone.
+/// Match the stored layer splitter's original synthesis weights so adding a
+/// memory limit does not change the chosen cuts.
+pub(super) fn captured_curve(
+    id: usize,
+    passes: &[super::t1::cursor::CapturedPass],
+    payload: &[u8],
+    num_resolutions: u8,
+    quant: SubbandQuant,
+    precision: u32,
+    component_weight: f64,
+) -> Result<CodeBlockPcrdCurve, PcrdError> {
+    let weight = subband_weight_for(num_resolutions, quant.resolution, quant.band, false);
+    let step = quant_step_from_subband(quant, precision);
+    let mut end = 0;
+    let mut distortion = 0.0;
+    let deltas = passes.iter().map(|p| {
+        end = p.conservative_prefix_end(payload, end);
+        let delta = p.distortion - distortion;
+        distortion = p.distortion;
+        (p.passes - 1, end, delta)
+    });
+    let records = weighted_records(deltas, weight, step, component_weight, |d| d);
+    build_hull_curve(id, &records)
+}
+
+fn weighted_records(
+    passes: impl ExactSizeIterator<Item = (u16, usize, f64)>,
+    subband_weight: f64,
+    quant_step: f64,
+    component_weight: f64,
+    weight: impl Fn(f64) -> f64,
+) -> Vec<RawPassRecord> {
     let mut prev_cumulative = 0u32;
     let mut records = Vec::with_capacity(passes.len());
-
-    for pass in passes {
+    for (pass_index, length, numerator) in passes {
         // Annex-J measured ΔMSE: Tier-1 numerator is in quantized-coefficient
         // units; Δ² maps to DWT-coefficient units and the squared synthesis
         // norm maps to image-domain squared error. Midpoint reconstruction
         // can make an individual pass's aggregate slightly negative (some
         // samples worsen); clamp — the hull prune drops zero-slope points.
         let measured_delta =
-            (pass.mse_numerator * quant_step * quant_step * subband_weight * component_weight)
-                .max(0.0);
-        let distortion_delta = if perceptual {
-            perceptual_distortion_delta(
-                measured_delta,
-                resolution,
-                band,
-                block_class,
-                quality,
-                contrast_visibility_weight,
-                taubman_masking_weight,
-            )
-        } else {
-            measured_delta
-        };
+            (numerator * quant_step * quant_step * subband_weight * component_weight).max(0.0);
+        let distortion_delta = weight(measured_delta);
 
-        let cumulative = pass.cumulative_length as u32 + HEADER_OVERHEAD_BYTES;
+        let cumulative = length as u32 + HEADER_OVERHEAD_BYTES;
         let incremental = cumulative - prev_cumulative;
         prev_cumulative = cumulative;
         records.push(RawPassRecord::new(
-            pass.pass_index,
+            pass_index,
             incremental,
             cumulative,
             distortion_delta,
