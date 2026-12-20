@@ -58,6 +58,43 @@ record exprim.jbig2.ffi-facade/1 : work {
     author "dk"
 }
 
+record exprim.jp2.document-slope-frontier/1 : work {
+    title "Apply the document trim threshold before MQ"
+    state proposed
+    scope [
+        path "codecs/jp2lam/src/dwt/pcrd.rs",
+        path "codecs/jp2lam/src/encode/backend/native/**",
+        path "codecs/jp2lam/src/model.rs",
+        path "codecs/jp2lam/src/plan/**"
+    ]
+    intent """
+        DocumentTrim uses a fixed slope cutoff on measured hulls. Check whether pre-MQ selection at the document threshold can retain document fidelity and eliminate discarded work. Leave decoded perceptual searches and lossless semantics intact.
+        """
+    trace [
+        "The stored document selector evaluates a fixed 1000-unit slope. Keep its quantizer and gain units while forecasting each group before starting MQ.",
+        "At plane zero the centered reconstruction errors are ±1/2. Their squares cancel. The uniform refinement shortcut incorrectly predicted 1/4 per coefficient here.",
+        "Reprice the residual document work after committed propagation even on a promising plane. At quality 50 this reduced excess bytes from 9% to 0.3%.",
+        "All 66 document encodes retained every generated pass. Quality 85 traded 5.8% more bytes for 0.75 dB mean PSNR and 1.88 SSIMULACRA2 points.",
+        "Default, minimal and counter builds passed 675, 663 and 571 tests respectively. Existing lint diagnostics stayed unchanged and control-flow analysis reported no findings."
+    ]
+    acceptance {
+        check routing {
+            statement """
+                Check zero rejected passes, deterministic bytes, layers, memory bounds, decoding and hard-cap separation. Keep the document quantizer and measured threshold rationale.
+                """
+            method observation
+        }
+        check trim {
+            statement """
+                Test document presets with gray and color content against stored trimming and quantify any changes in size, decoded fidelity, endpoint selection and timing.
+                """
+            method observation
+        }
+    }
+    derived_from [ @exprim.jp2.single-pass-rdo ]
+    author "dk"
+}
+
 record exprim.jp2.encoder-input-and-lifts/1 : work {
     title "Reduce encoder input and wavelet work within the existing memory plan"
     state completed

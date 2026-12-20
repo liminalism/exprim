@@ -244,8 +244,8 @@ fn read_icc_u32(bytes: &[u8], at: usize) -> crate::error::Result<usize> {
     let slice = bytes
         .get(at..at + 4)
         .ok_or_else(|| invalid_input("ICC tag table is truncated"))?;
-    let arr = <[u8; 4]>::try_from(slice)
-        .map_err(|_| invalid_input("ICC tag table is truncated"))?;
+    let arr =
+        <[u8; 4]>::try_from(slice).map_err(|_| invalid_input("ICC tag table is truncated"))?;
     Ok(u32::from_be_bytes(arr) as usize)
 }
 
@@ -611,7 +611,10 @@ impl ExtendedColorEncoding {
                 Self::IccProfile {
                     component_model, ..
                 },
-            ) => usize::from(n) == component_model.channel_count() && component_count >= usize::from(n),
+            ) => {
+                usize::from(n) == component_model.channel_count()
+                    && component_count >= usize::from(n)
+            }
             (
                 cs,
                 Self::IccProfile {
@@ -1755,8 +1758,8 @@ fn invalid_input(message: impl Into<String>) -> crate::error::Jp2LamError {
 /// Content profile selecting the lossy rate-control strategy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ContentProfile {
-    /// General-purpose behavior (photo-safe): quality-scaled quantization steps
-    /// plus lambda-based PCRD pass selection with the heuristic distortion model.
+    /// General-purpose behavior for photos. Approximate quality uses
+    /// quality-scaled quantization and a rate-distortion slope threshold.
     #[default]
     General,
     /// Continuous-tone photographic content. This is currently the explicit
@@ -1764,10 +1767,10 @@ pub enum ContentProfile {
     /// compatibility alias during API migration.
     Photo,
     /// Scanned document pages (text/line art on a flat background).
-    /// Rate control is quantization-driven (much coarser steps per quality)
-    /// with a light measured-ΔMSE PCRD trim. On cleaned text pages this gives
-    /// ~35% smaller output than `General` at equal PSNR. Not suitable for
-    /// continuous-tone (photo) content.
+    /// Coarser quantization controls size. A fixed slope threshold trims
+    /// passes with little expected gain. With default-style 8-bit gray or
+    /// sRGB input, the encoder forecasts that gain before coding each pass
+    /// group. Use `Photo` for continuous-tone content.
     Document,
 }
 

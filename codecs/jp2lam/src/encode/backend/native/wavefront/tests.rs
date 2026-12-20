@@ -442,6 +442,58 @@ fn quality_layered_bounded_and_unbounded_outputs_match() {
 }
 
 #[test]
+fn document_slope_is_fixed_and_an_explicit_target_is_separate() {
+    let image = gray_image(96);
+    let mut options = EncodeOptions::document(85, OutputFormat::Jp2);
+    let context = EncodeContext::new(&image, &options).unwrap();
+    let target = super::SlopeTarget::from_plan(&context.plan);
+    assert_eq!(NativeBackend.wavefront_route(&context), "quality");
+    assert_eq!(target.calibration_floor(), 0.0);
+    for max in [0.0, 1.0, 1.0e8] {
+        let tuning = target.tuning(max);
+        assert!(tuning.document);
+        assert_eq!(tuning.lambda, crate::dwt::pcrd::DOCUMENT_TRIM_LAMBDA);
+    }
+    options.rate_control = Some(RateControl::TargetBytes(1024));
+    let context = EncodeContext::new(&image, &options).unwrap();
+    assert_eq!(NativeBackend.wavefront_route(&context), "legacy");
+    let bytes = crate::encode::encode(&image, &options).unwrap();
+    assert!(bytes.len() <= 1024);
+    crate::decode::decode_jp2(&bytes).unwrap();
+}
+
+#[test]
+fn document_trim_keeps_each_generated_pass_and_is_independent_of_layers() {
+    let tuning = super::SlopeTarget::Document.tuning(0.0);
+    for weight in [1.0, 7.0, 100.0, 2000.0] {
+        let data = plane();
+        let mut cursor = BlockCursor::new(&data, 4, rect(), 8);
+        drive_block(&mut cursor, weight, tuning);
+        assert!(cursor.pending().is_empty());
+    }
+    for image in [quality_image(), gray_image(64)] {
+        let mut options = EncodeOptions::document(85, OutputFormat::Jp2);
+        options.tile_policy = TilePolicy::Fixed {
+            width: 33,
+            height: 31,
+        };
+        options.coding.decomposition_levels = Some(1);
+        let single = crate::encode::encode(&image, &options).unwrap();
+        options.resource_limits.max_threads = Some(1);
+        assert_eq!(single, crate::encode::encode(&image, &options).unwrap());
+        options.coding.layers = QualityLayers::Count(3);
+        options.resource_limits.max_working_memory = Some(65536);
+        let layered = crate::encode::encode(&image, &options).unwrap();
+        let decoded = crate::decode::decode_jp2(&single).unwrap();
+        let reference = crate::decode::decode_jp2(&layered).unwrap();
+        assert_eq!(decoded.components.len(), reference.components.len());
+        for (a, b) in decoded.components.iter().zip(&reference.components) {
+            assert_eq!(a.data, b.data);
+        }
+    }
+}
+
+#[test]
 fn quality_component_calibration_can_differ_from_global() {
     let sparse = vec![1i32; 16];
     let dense: Vec<i32> = (0..16).map(|index| 1 << (index % 10)).collect();
@@ -450,8 +502,12 @@ fn quality_component_calibration_can_differ_from_global() {
         BlockCursor::new(&dense, 4, rect(), 8),
     ];
     let weights = [1.0, 1.0];
-    let global = super::quality_tuning(&cursors, &weights, 70, 4096);
-    let sparse_only = super::quality_tuning(&cursors[..1], &weights[..1], 70, 4096);
+    let target = super::SlopeTarget::ApproxQuality {
+        quality: 70,
+        pixels: 4096,
+    };
+    let global = super::quality_tuning(&cursors, &weights, target);
+    let sparse_only = super::quality_tuning(&cursors[..1], &weights[..1], target);
     assert!(
         sparse_only.lambda < global.lambda,
         "per-component calibration must be able to lower lambda: {} vs {}",
@@ -471,7 +527,7 @@ fn quality_lambda_zero_keeps_all_passes() {
         1.0,
         SlopeTuning {
             lambda: 0.0,
-            adapt: 0.65,
+            document: false,
         },
     );
     assert_eq!(cursor.selected().passes, full);
@@ -488,7 +544,7 @@ fn quality_lambda_selection_is_monotone_and_leaves_no_pending() {
             1.0,
             SlopeTuning {
                 lambda,
-                adapt: 0.65,
+                document: false,
             },
         );
         assert!(cursor.pending().is_empty(), "no uncommitted passes");

@@ -50,7 +50,7 @@ fn prefix_score_includes_the_empty_prefix_and_charges_header() {
 fn cost_factor_uses_committed_ratio_with_shrinkage() {
     let tuning = SlopeTuning {
         lambda: 1.0,
-        adapt: 0.65,
+        document: false,
     };
     assert!((tuning.cost_factor(100, 100.0) - 1.0).abs() < 1e-12);
     assert!(tuning.cost_factor(0, 1000.0) < 1.0);

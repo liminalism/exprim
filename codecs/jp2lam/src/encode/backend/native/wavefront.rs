@@ -12,6 +12,7 @@ mod slope;
 #[cfg(test)]
 mod tests;
 pub(super) mod tiles;
+pub(super) use slope::SlopeTarget;
 
 use super::t1::cursor::BlockCursor;
 use super::t2::{BlockChoice, FrontierPackets};
@@ -19,6 +20,11 @@ use crate::error::{Jp2LamError, Result};
 
 /// Header bytes for the first inclusion of a block, charged once.
 const FIRST_INCLUSION_HEADER_BYTES: f64 = 2.0;
+
+/// The significance forecast includes the later cleanup scan. On documents
+/// most edges propagate from previously significant neighbors. Charge 70%
+/// of that forecast when deciding whether to start propagation alone.
+const DOCUMENT_SP_RATE: f64 = 0.70;
 
 /// Allocate pass endpoints for every cursor against the packet frontier.
 ///
@@ -49,18 +55,10 @@ pub(super) fn allocate_quality(
     cursors: &mut [BlockCursor<'_>],
     weights: &[f64],
     packets: &mut FrontierPackets,
-    quality: u8,
-    pixel_count: u64,
+    target: SlopeTarget,
     component_blocks: &[usize],
 ) -> Result<()> {
-    drive_quality(
-        cursors,
-        weights,
-        quality,
-        pixel_count,
-        component_blocks,
-        false,
-    );
+    drive_quality(cursors, weights, target, component_blocks, false);
     verify_no_pending(cursors)?;
 
     let changes: Vec<(usize, BlockChoice)> = cursors
@@ -87,15 +85,6 @@ pub(super) fn allocate_quality(
     Ok(())
 }
 
-/// Calibrate one component's λ from its own blocks' histogram slopes.
-pub(super) fn component_tuning(
-    quality: u8,
-    pixel_count: u64,
-    max_slope: f64,
-) -> slope::SlopeTuning {
-    slope::SlopeTuning::new(quality, pixel_count, max_slope)
-}
-
 /// Highest estimated hull slope of one block.
 pub(super) fn block_max_hull_slope(cursor: &BlockCursor<'_>, weight: f64) -> f64 {
     slope::max_hull_slope(cursor, weight)
@@ -117,41 +106,36 @@ pub(super) fn drive_quality_block(
 fn quality_tuning(
     cursors: &[BlockCursor<'_>],
     weights: &[f64],
-    quality: u8,
-    pixel_count: u64,
+    target: SlopeTarget,
 ) -> slope::SlopeTuning {
-    // Calibrate on this component's full pre-MQ histogram before any MQ work.
-    let max_slope = cursors
-        .iter()
-        .enumerate()
-        .map(|(id, cursor)| slope::max_hull_slope(cursor, weight_of(weights, id)))
-        .fold(0.0f64, f64::max);
-    slope::SlopeTuning::new(quality, pixel_count, max_slope)
+    let floor = target.calibration_floor();
+    let mut max_slope = 0.0f64;
+    for (id, cursor) in cursors.iter().enumerate() {
+        if max_slope * 1.2 >= floor {
+            break;
+        }
+        max_slope = max_slope.max(slope::max_hull_slope(cursor, weight_of(weights, id)));
+    }
+    target.tuning(max_slope)
 }
 
 fn drive_quality(
     cursors: &mut [BlockCursor<'_>],
     weights: &[f64],
-    quality: u8,
-    pixel_count: u64,
+    target: SlopeTarget,
     component_blocks: &[usize],
     layered: bool,
 ) {
     let total: usize = component_blocks.iter().sum();
     if component_blocks.is_empty() || total != cursors.len() || weights.len() != cursors.len() {
-        let tuning = quality_tuning(cursors, weights, quality, pixel_count);
+        let tuning = quality_tuning(cursors, weights, target);
         drive_slice(cursors, weights, tuning, layered);
         return;
     }
     let mut start = 0usize;
     for &count in component_blocks {
         let end = start + count;
-        let tuning = quality_tuning(
-            &cursors[start..end],
-            &weights[start..end],
-            quality,
-            pixel_count,
-        );
+        let tuning = quality_tuning(&cursors[start..end], &weights[start..end], target);
         drive_slice(
             &mut cursors[start..end],
             &weights[start..end],
@@ -240,11 +224,21 @@ fn drive_block(cursor: &mut BlockCursor<'_>, weight: f64, tuning: slope::SlopeTu
         let (sig_d, sig_r) = cursor.estimate_significance(bitplane);
         let sig_d = slope::finite_non_negative(sig_d);
         let sig_r = slope::finite_non_negative(sig_r);
-        let sig_slope = slope::slope(weight * sig_d, sig_r * factor + header);
+        let sp_cost = if tuning.document {
+            DOCUMENT_SP_RATE
+        } else {
+            1.0
+        };
+        let sig_slope = slope::slope(weight * sig_d, sig_r * factor * sp_cost + header);
         let start_whole = whole_slope >= tuning.lambda
             || slope::best_prefix_score(cursor, weight, tuning.lambda, factor, header) > 0.0;
 
-        if sig_slope >= tuning.lambda && sig_slope > whole_slope && whole_slope < tuning.lambda {
+        // A strong edge can pay for an entire plane while most of the
+        // residual document scan has negligible value. Re-price the tail
+        // after propagation, even when the whole plane initially qualified.
+        if (tuning.document && start_whole)
+            || (sig_slope >= tuning.lambda && whole_slope < tuning.lambda)
+        {
             // Significance wins: generate SP and commit it unconditionally.
             cursor.advance_significance();
             commit_last(cursor);

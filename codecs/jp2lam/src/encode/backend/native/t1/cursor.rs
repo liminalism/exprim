@@ -80,6 +80,14 @@ impl MagnitudeBin {
     }
 }
 
+/// For uniform residuals the mean refinement gain is (2^bp / 2)^2,
+/// except at bp=0. There the two integer reconstruction errors straddle
+/// the quantization midpoint by exactly 1/2 and their squares agree.
+fn refinement_gain(one: u32, previous: f64) -> f64 {
+    let half = f64::from(one >> 1);
+    half * half * previous
+}
+
 /// Fold one magnitude into the leading-magnitude histogram.
 fn accumulate_magnitude(bins: &mut [MagnitudeBin; 32], magnitude: u32, unavailable: &mut bool) {
     if magnitude == 0 {
@@ -416,7 +424,7 @@ impl<'a> BlockCursor<'a> {
         };
 
         let previous = self.significant_before(bp) as f64;
-        let refinement = 0.25 * f64::from(one) * f64::from(one) * previous;
+        let refinement = refinement_gain(one, previous);
 
         let total = self.samples as f64;
         let remaining = (total - previous).max(0.0);
@@ -448,7 +456,7 @@ impl<'a> BlockCursor<'a> {
     ///
     /// Scheduling hint only, never a bound: significance D is exact from the
     /// histogram, while refinement assumes a uniform residual improvement of
-    /// `one^2 / 4` per already-significant coefficient.  Bytes use
+    /// `floor(one / 2)^2` per already-significant coefficient. Bytes use
     /// `(prev + n + remaining * H2(n / remaining)) / 8`.
     pub(crate) fn estimate(&self, bp: u8) -> (f64, f64) {
         match self.plane_estimate_terms(bp) {
@@ -616,7 +624,7 @@ impl<'a> BlockCursor<'a> {
     ///
     /// Approximate, never a bound: cleanup D is the histogram significance
     /// aggregate minus the measured SP delta; cleanup bytes scale the
-    /// significance byte hint by that D ratio.  MR uses `one^2 / 4` per
+    /// significance byte hint by that D ratio. MR uses `floor(one / 2)^2` per
     /// already-significant coefficient and `prev / 8` bytes.
     pub(crate) fn tail_estimate(&self) -> Option<(f64, f64)> {
         if self.tail_done {
@@ -627,7 +635,7 @@ impl<'a> BlockCursor<'a> {
         let cleanup = (significance - self.sp_distortion).max(0.0);
         let one = 1u32 << bp;
         let previous = self.significant_before(bp) as f64;
-        let refinement = 0.25 * f64::from(one) * f64::from(one) * previous;
+        let refinement = refinement_gain(one, previous);
         let cleanup_bytes = if significance > 0.0 {
             significance_bytes * (cleanup / significance).clamp(0.0, 1.0)
         } else {

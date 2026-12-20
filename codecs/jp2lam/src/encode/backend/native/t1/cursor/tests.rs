@@ -376,7 +376,11 @@ fn estimate_significance_decomposes_from_full_estimate() {
                 .count();
             assert_eq!(previous, expected_previous, "previous significance at {bp}");
 
-            let refinement = 0.25 * f64::from(one) * f64::from(one) * previous as f64;
+            let refinement = if bp == 0 {
+                0.0
+            } else {
+                0.25 * f64::from(one) * f64::from(one) * previous as f64
+            };
             let tolerance = 1e-9 * full_distortion.max(1.0);
             assert!(
                 (full_distortion - (significance + refinement)).abs() <= tolerance,
@@ -388,6 +392,22 @@ fn estimate_significance_decomposes_from_full_estimate() {
             assert!(significance >= 0.0 && significance_bytes >= 0.0);
         }
     }
+}
+
+#[test]
+fn last_plane_refinement_matches_the_measured_zero_gain() {
+    let values: Vec<i32> = (2..=65).collect();
+    let mut cursor = BlockCursor::new(&values, 8, rect(BandOrientation::Ll, 8, 8), 8);
+    assert_eq!(cursor.estimate(0), (0.0, 8.0));
+    while cursor.next_plane() != Some(0) {
+        cursor.advance();
+        cursor.commit(cursor.pending().last().unwrap().passes);
+    }
+    cursor.advance_significance();
+    assert_eq!(cursor.tail_estimate(), Some((0.0, 8.0)));
+    cursor.advance_tail();
+    let points = cursor.pending();
+    assert_eq!(points[1].distortion, points[0].distortion);
 }
 
 #[test]

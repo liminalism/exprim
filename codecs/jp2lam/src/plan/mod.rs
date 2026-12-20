@@ -5,10 +5,9 @@ use crate::error::{Jp2LamError, Result};
 #[cfg(test)]
 use crate::model::Image;
 use crate::model::{
-    ChannelRole, ColorEncoding, ComponentTransform, ComponentView,
-    ComponentWaveletOverride, EncodeOptions, EncodeRequest, ExtendedColorEncoding,
-    ExtendedColorSpace, ImageView, LinearSrgbTransform, OutputFormat, PerceptualTarget,
-    RateControl, ResourceLimits, TilePolicy,
+    ChannelRole, ColorEncoding, ComponentTransform, ComponentView, ComponentWaveletOverride,
+    EncodeOptions, EncodeRequest, ExtendedColorEncoding, ExtendedColorSpace, ImageView,
+    LinearSrgbTransform, OutputFormat, PerceptualTarget, RateControl, ResourceLimits, TilePolicy,
 };
 use derive::{
     apply_document_step_scaling, apply_quality_step_scaling, derive_code_block_size, derive_lane,
@@ -96,13 +95,12 @@ pub(crate) enum OutputRateTarget {
 /// How PCRD pass selection is driven for lossy encodes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RateMode {
-    /// Quality maps to a lambda threshold; the heuristic distortion model
-    /// ranks passes. Original behavior.
+    /// Quality maps to a slope threshold. The stored encoder also uses
+    /// these quantizers on uncalibrated byte targets.
     QualityLambda,
     /// Single-layer byte budget with synthesis-normalized distortion.
     ExplicitTarget,
-    /// Quantization step size does the rate control; PCRD only trims passes
-    /// with negligible measured-ΔMSE payoff. Used by `ContentProfile::Document`.
+    /// Document quantization controls size. Trim passes at a fixed slope.
     DocumentTrim,
     /// SSIMULACRA2 floor: global quantizer plus PCRD body-byte search.
     PerceptualTarget,
@@ -353,8 +351,9 @@ impl EncodingPlan {
         let pixels = u64::from(image.width) * u64::from(image.height);
         let gray = components.len() == 1;
         let single_tile = tile.width >= image.width && tile.height >= image.height;
-        // Preserve the existing allocation below 2 KiB. At tiny budgets
-        // a single indivisible pass can exceed the entire fill tolerance.
+        // Keep the stored encoder's quantizer policy below 2 KiB. The
+        // direct frontier checks the resolved byte target separately and
+        // derives its fine quantizer even for these small budgets.
         let rate_mode = if perceptual.is_some() {
             RateMode::PerceptualTarget
         } else if matches!(options.profile, crate::model::ContentProfile::Document)

@@ -1103,12 +1103,15 @@ impl NativeBackend {
     fn frontier_path(&self, context: &EncodeContext<'_>) -> FrontierPath {
         use crate::plan::RateMode;
         let plan = &context.plan;
+        let document =
+            plan.rate_mode == RateMode::DocumentTrim && plan.output_rate_target.is_none();
         if plan.perceptual.is_some()
             || plan.is_lossless()
-            || !matches!(
-                plan.rate_mode,
-                RateMode::ExplicitTarget | RateMode::QualityLambda
-            )
+            || (!document
+                && !matches!(
+                    plan.rate_mode,
+                    RateMode::ExplicitTarget | RateMode::QualityLambda
+                ))
             || plan.code_block_style != CodeBlockStyle::default()
             || !wavefront_structure_eligible(plan)
         {
@@ -1122,7 +1125,7 @@ impl NativeBackend {
         let bounded = plan.resource_limits.max_working_memory.is_some()
             || !matches!(plan.layer_plan, LayerPlan::Single);
         match plan.output_rate_target {
-            None if plan.rate_mode == RateMode::QualityLambda => {
+            None if document || plan.rate_mode == RateMode::QualityLambda => {
                 if bounded {
                     FrontierPath::QualityBounded
                 } else {
@@ -1366,7 +1369,7 @@ impl NativeBackend {
         Ok((parts, emit_plan))
     }
 
-    /// Encode a true fixed-slope ApproxQuality request with the pre-MQ
+    /// Encode a fixed-slope quality or document request with the pre-MQ
     /// wavefront allocator.
     ///
     /// The plan's quantizers and marker signaling are used as-is: no rescale,
@@ -1414,13 +1417,11 @@ impl NativeBackend {
             components,
         } = seed_wavefront_cursors(self, context, tile, &geometry)?;
         let mut packets = t2::FrontierPackets::new(components, context.plan.progression_order);
-        let pixel_count = u64::from(context.plan.width) * u64::from(context.plan.height);
         wavefront::allocate_quality(
             &mut cursors,
             &weights,
             &mut packets,
-            context.plan.quality,
-            pixel_count,
+            wavefront::SlopeTarget::from_plan(&context.plan),
             &component_blocks,
         )?;
 
@@ -1428,7 +1429,7 @@ impl NativeBackend {
         wavefront_tile_part(tile.tile_index, payload)
     }
 
-    /// Encode a fixed-slope ApproxQuality request through the bounded
+    /// Encode a fixed-slope quality or document request through the bounded
     /// component visitor.
     ///
     /// Each component is prepared alone, calibrated from its own blocks, driven
@@ -1443,14 +1444,13 @@ impl NativeBackend {
         let emit_plan = native_emit_plan(&context.plan);
         let main_header_segments = build_main_header_segments(&emit_plan)?;
         let grid = tile_grid(&context.plan);
-        let pixel_count = u64::from(context.plan.width) * u64::from(context.plan.height);
         let mut store = EncodedBlockStore::from_resource_limits(&context.plan.resource_limits);
         let mut stored_tiles = Vec::new();
         let mut selections = Vec::new();
         // Share one storage limit across all tiles. Release each transform
         // plane as soon as its retained blocks have been added to the store.
         for tile in grid.tile_rects() {
-            let layouts = self.store_quality_tile(context, tile, pixel_count, &mut store)?;
+            let layouts = self.store_quality_tile(context, tile, &mut store)?;
             selections.push(
                 layouts
                     .iter()
@@ -1478,7 +1478,6 @@ impl NativeBackend {
         &self,
         context: &EncodeContext<'_>,
         tile: TileRect,
-        pixel_count: u64,
         store: &mut EncodedBlockStore,
     ) -> Result<Vec<StoredTier1Layout>> {
         let geometry = wavefront_band_geometry(context, tile)?;
@@ -1507,8 +1506,7 @@ impl NativeBackend {
                     tile.height(),
                 )?
             };
-            let layout =
-                self.encode_quality_component_bounded(context, tile, &plane, bands, pixel_count)?;
+            let layout = self.encode_quality_component_bounded(context, tile, &plane, bands)?;
             layouts.push(store_tier1_layout(store, component as u16, layout)?);
         }
         Ok(layouts)
@@ -1524,21 +1522,20 @@ impl NativeBackend {
         tile: TileRect,
         plane: &NativeComponentCoefficients,
         bands: &[WavefrontBandGeometry],
-        pixel_count: u64,
     ) -> Result<t1::NativeEncodedTier1Layout> {
-        let quality_floor = crate::dwt::pcrd::quality_to_lambda(1, pixel_count);
+        let target = wavefront::SlopeTarget::from_plan(&context.plan);
+        let quality_floor = target.calibration_floor();
         let mut max_slope = 0.0f64;
         'calibrate: for band in bands {
             for &rect in &band.blocks {
-                let cursor = make_wavefront_cursor(plane, rect, band.max_bitplanes)?;
-                max_slope = max_slope.max(wavefront::block_max_hull_slope(&cursor, band.weight));
-                // Once quality 1 would be a no-op, more blocks cannot change λ.
-                if max_slope > 0.0 && max_slope * 1.2 >= quality_floor {
+                if max_slope * 1.2 >= quality_floor {
                     break 'calibrate;
                 }
+                let cursor = make_wavefront_cursor(plane, rect, band.max_bitplanes)?;
+                max_slope = max_slope.max(wavefront::block_max_hull_slope(&cursor, band.weight));
             }
         }
-        let tuning = wavefront::component_tuning(context.plan.quality, pixel_count, max_slope);
+        let tuning = target.tuning(max_slope);
 
         let mut jobs: Vec<(usize, CodeBlockRect, u8, f64)> = Vec::new();
         for (band_index, band) in bands.iter().enumerate() {
@@ -3748,17 +3745,16 @@ fn wavefront_band_geometry_scaled(
                         subband.resolution, subband.band
                     ))
                 })?;
-            let base_weight = rate::exact_rate_weight(
+            let base_weight = rate::wavefront_weight(
                 context.plan.num_resolutions,
                 subband.resolution,
                 subband.band,
                 quant,
                 precision,
                 component_weight,
+                context.plan.rate_mode != crate::plan::RateMode::DocumentTrim,
             );
-            // The two empirical W9 trims were measured for the exact-rate
-            // allocator only; quality-lambda keeps the plain normalized weight
-            // so its λ units stay consistent.
+            // Additional detail weighting was calibrated for hard caps only.
             let weight = if matches!(
                 context.plan.rate_mode,
                 crate::plan::RateMode::ExplicitTarget

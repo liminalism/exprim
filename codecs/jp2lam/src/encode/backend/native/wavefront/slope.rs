@@ -33,31 +33,68 @@ fn lambda_multiplier(quality: u8) -> f64 {
     0.19 - 0.005 * excess
 }
 
+/// A document threshold has fixed units. ApproxQuality adapts its
+/// quality-to-slope mapping to weak components before the first MQ decision.
+#[derive(Clone, Copy)]
+pub(crate) enum SlopeTarget {
+    ApproxQuality { quality: u8, pixels: u64 },
+    Document,
+}
+
+impl SlopeTarget {
+    pub(crate) fn from_plan(plan: &crate::plan::EncodingPlan) -> Self {
+        match plan.rate_mode {
+            crate::plan::RateMode::DocumentTrim => Self::Document,
+            _ => Self::ApproxQuality {
+                quality: plan.quality,
+                pixels: u64::from(plan.width) * u64::from(plan.height),
+            },
+        }
+    }
+
+    /// No histogram walk is required for the document cutoff, the empty
+    /// preset or the full-depth preset.
+    pub(crate) fn calibration_floor(self) -> f64 {
+        match self {
+            Self::ApproxQuality {
+                quality: 1..=98,
+                pixels,
+            } => crate::dwt::pcrd::quality_to_lambda(1, pixels),
+            _ => 0.0,
+        }
+    }
+
+    pub(crate) fn tuning(self, max_slope: f64) -> SlopeTuning {
+        match self {
+            Self::Document => SlopeTuning {
+                lambda: crate::dwt::pcrd::DOCUMENT_TRIM_LAMBDA,
+                document: true,
+            },
+            Self::ApproxQuality { quality, pixels } => SlopeTuning {
+                lambda: calibrated_lambda(quality, pixels, max_slope),
+                document: false,
+            },
+        }
+    }
+}
+
 /// Runtime state for the adaptive committed-history allocator.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct SlopeTuning {
     pub(super) lambda: f64,
-    pub(super) adapt: f64,
+    pub(super) document: bool,
 }
 
 impl SlopeTuning {
-    /// Calibrate λ from the whole pre-MQ histogram, before any MQ work.
-    pub(super) fn new(quality: u8, pixel_count: u64, max_slope: f64) -> Self {
-        Self {
-            lambda: calibrated_lambda(quality, pixel_count, max_slope),
-            adapt: ADAPT_STRENGTH,
-        }
-    }
-
     /// Shrunk actual/estimated byte ratio for the last completed plane.
     ///
     /// Only committed history is used. The `+12` prior keeps a tiny plane from
-    /// swinging the factor, the clamp bounds a bad histogram, and `adapt` moves
+    /// swinging the factor, the clamp bounds a bad histogram, and we move
     /// only partway toward the observed ratio.
     pub(super) fn cost_factor(self, actual_bytes: usize, estimated_bytes: f64) -> f64 {
         let ratio =
             ((actual_bytes as f64 + 12.0) / (estimated_bytes.max(0.0) + 12.0)).clamp(0.45, 1.2);
-        1.0 + self.adapt * (ratio - 1.0)
+        1.0 + ADAPT_STRENGTH * (ratio - 1.0)
     }
 }
 
