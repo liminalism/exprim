@@ -461,7 +461,10 @@ record exprim.jp2.single-pass-rdo/1 : work {
         "Rejected twenty-one tighter scheduling variants. One cut uncommitted scans 35% but cost up to 3.6 SSIMULACRA2 points on one image.",
         "Tiled explicit encoding still creates a block store and retries rate selection. Test a shared packet budget across tile boundaries before extending eligibility.",
         "A tiled .25 bpp landscape lost 4.4 SSIMULACRA2 points when three smooth tiles lost 310 bytes. Increasing the low-pass weight recovered the loss.",
-        "Shallow transforms expose a larger issue. At one decomposition the direct path loses 0.63 dB on average at 0.25 bpp despite meeting its size target."
+        "Shallow transforms expose a larger issue. At one decomposition the direct path loses 0.63 dB on average at 0.25 bpp despite meeting its size target.",
+        "A smooth chroma plane needed 18 MQ bytes while marginal entropy predicted 599. Clip adjacent coefficient gradients per bitplane to expose cheap low-frequency detail earlier.",
+        "Place spatial rate discounts in existing histogram padding. Early LL scheduling changes no packet prices and allocates no extra per-block buffer.",
+        "Across 600 Kodak samples at zero through four decompositions, the worst average deficit against the prior encoder improved from 1.09 dB to near parity."
     ]
     acceptance {
         check checkpoint {
@@ -525,6 +528,39 @@ record exprim.jp2.tiled-rate-frontier/1 : work {
         check topology {
             statement """
                 Verify exact tile-part prices, all progression orders, overflow and resource guards, byte caps, single emission and repeatability across worker counts.
+                """
+            method observation
+        }
+    }
+    derived_from [ @exprim.jp2.single-pass-rdo ]
+    author "dk"
+}
+
+record exprim.jp2.wavefront-dispatch/1 : work {
+    title "Close gaps in small-cap and tiled lossy frontier dispatch"
+    state proposed
+    scope [
+        path "codecs/jp2lam/src/encode/backend/native/**",
+        path "codecs/jp2lam/src/encode/plan/**",
+        path "codecs/jp2lam/src/plan/**"
+    ]
+    intent """
+        Single-tile targets under 2 KiB still select stored allocation. Test direct emission across the header boundary and check whether the high-rate tiled and tiled quality routes can safely share one-pass selection.
+        """
+    trace [
+        "Real counters found seven gray 4 bpp tiles skipped the frontier. The original planner also excludes every target below 2048 bytes, even on one tile.",
+        "The user stopped delegated implementation. Continue directly, preserving the successful tiled milestone and testing small-file feasibility and frontiers independently."
+    ]
+    acceptance {
+        check small {
+            statement """
+                Demonstrate tiny-file feasibility, exact file caps, independent decodes and at most one rejected bitplane per block on the eligible single-tile path. Preserve edge-mode routing.
+                """
+            method observation
+        }
+        check tiled {
+            statement """
+                Measure tiled high-rate and quality preset behavior. Verify zero discarded passes for supported slope-driven cases and document evidence for any routing limits.
                 """
             method observation
         }

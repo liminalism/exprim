@@ -1208,12 +1208,27 @@ impl NativeBackend {
         // Flat ids are component -> band -> raster, matching the original T1
         // traversal. Cursors own the packed columns seeded from the floating
         // DWT plane, so no quantized planar copy is retained.
-        let geometry = wavefront_band_geometry(&context, tile)?;
+        let depth = context.plan.decomposition_levels;
+        // Low-frequency errors are particularly visible on smooth regions
+        // at low bitrates. Taper the shallow-LL gain from 9/8 to unity
+        // between one and two bits per pixel. At depth zero every band is LL.
+        let ll_scale = if (1..=3).contains(&depth) {
+            let pixels = f64::from(context.plan.width) * f64::from(context.plan.height);
+            1.0 + 0.125 * (2.0 - target as f64 * 8.0 / pixels).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let geometry = wavefront_band_geometry_scaled(&context, tile, ll_scale)?;
         let WavefrontCursorSet {
             mut cursors,
             weights,
             components,
         } = seed_wavefront_cursors(self, &context, tile, &geometry)?;
+        if depth <= 3 {
+            cursors
+                .iter_mut()
+                .for_each(t1::cursor::BlockCursor::calibrate_lowpass);
+        }
 
         let mut packets = t2::FrontierPackets::new(components, context.plan.progression_order);
         if packets.payload_len() > cap {
@@ -3816,7 +3831,7 @@ fn wavefront_band_geometry_scaled(
             } else {
                 base_weight
             };
-            // Multi-tile calibration; `1.0` is bit-exact.
+            // LL calibration for shallow or tiled requests.
             let weight = scale_ll_weight(subband.band, weight, ll_scale);
             bands.push(WavefrontBandGeometry {
                 resolution: subband.resolution,

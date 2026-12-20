@@ -838,6 +838,61 @@ fn quantized_plane_seed_handles_extremes_and_invalid_rects() {
 }
 
 #[test]
+fn lowpass_gradients_exclude_padding_and_cross_stripe_boundaries() {
+    let width = 5;
+    let height = 7;
+    let mut data = vec![10_000.0; 8 * height];
+    let mut edges = Vec::new();
+    for y in 0..height {
+        for x in 0..width {
+            let i = y * 8 + x;
+            data[i] = ((x * x + y * 3) as i32 - 11) as f32;
+            if x != 0 {
+                edges.push(f64::from((data[i] - data[i - 1]).abs()));
+            }
+            if y != 0 {
+                edges.push(f64::from((data[i] - data[i - 8]).abs()));
+            }
+        }
+    }
+    let geometry = rect(BandOrientation::Ll, width, height);
+    let cursor = BlockCursor::from_quantized_plane(&data, 8, geometry, 8, 1.0);
+    let super::Seed::Packed(packed) = &cursor.seed else {
+        unreachable!()
+    };
+    for (bp, mean) in packed.clipped_gradients().into_iter().enumerate() {
+        let scale = (1u64 << bp) as f64;
+        let direct = edges.iter().map(|d| (d / scale).min(1.0)).sum::<f64>() / edges.len() as f64;
+        assert_eq!(mean, direct, "plane {bp}");
+    }
+}
+
+#[test]
+fn spatial_lowpass_forecast_only_changes_planned_rate() {
+    let data: Vec<f32> = (0..63).map(|x| 47.0 + (x % 3) as f32).collect();
+    let make = |band| BlockCursor::from_quantized_plane(&data, 9, rect(band, 9, 7), 8, 1.0);
+    for band in [BandOrientation::Ll, BandOrientation::Hh] {
+        let control = make(band);
+        let mut cursor = make(band);
+        cursor.calibrate_lowpass();
+        assert_eq!(cursor.spatial_forecast(), band == BandOrientation::Ll);
+        let bp = control.next_plane().unwrap();
+        let (gain, bytes) = control.estimate(bp);
+        let (calibrated_gain, forecast) = cursor.estimate(bp);
+        assert_eq!(gain, calibrated_gain);
+        if band == BandOrientation::Ll {
+            assert!(forecast > 0.0 && forecast < bytes * 0.2);
+        } else {
+            assert_eq!(forecast, bytes);
+        }
+        let (_, _, passes, body) = drive_cursor(cursor);
+        let (_, _, expected, reference) = drive_cursor(control);
+        assert_points_eq(&passes, &expected);
+        assert_eq!(body, reference);
+    }
+}
+
+#[test]
 fn packed_cursor_audits_against_planar_reference() {
     let mut seed = 0xabcdef01u32;
     for (width, height) in [(1, 1), (5, 7), (13, 15)] {

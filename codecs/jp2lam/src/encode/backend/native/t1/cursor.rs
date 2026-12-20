@@ -69,7 +69,15 @@ impl CapturedPass {
 #[derive(Copy, Clone, Debug, Default)]
 struct MagnitudeBin {
     count: u32,
+    // Reuses the padding before sum. Zero leaves the entropy forecast alone.
+    rate_discount: f32,
     sum: u64,
+}
+
+impl MagnitudeBin {
+    fn byte_scale(self) -> f64 {
+        1.0 - f64::from(self.rate_discount)
+    }
 }
 
 /// Fold one magnitude into the leading-magnitude histogram.
@@ -125,6 +133,7 @@ pub(crate) struct BlockCursor<'a> {
     /// Indexed by `bit_length - 1`, i.e. the most significant bit plane.
     bins: [MagnitudeBin; 32],
     unavailable: bool,
+    spatial_forecast: bool,
 
     // Materialized lazily on the first advance.
     packed: Option<Packed>,
@@ -264,6 +273,7 @@ impl<'a> BlockCursor<'a> {
             zero_bitplanes,
             bins,
             unavailable,
+            spatial_forecast: false,
             packed: None,
             coder: None,
             current_plane: None,
@@ -295,6 +305,35 @@ impl<'a> BlockCursor<'a> {
     /// Number of samples in the code block.
     pub(crate) fn samples(&self) -> usize {
         self.samples
+    }
+
+    /// A shallow transform leaves strong spatial correlations in LL.
+    /// Marginal entropy alone can price an 18-byte smooth plane at hundreds
+    /// of bytes, burying it below less valuable detail. Estimate each plane
+    /// once from adjacent differences while the seed is still intact.
+    pub(crate) fn calibrate_lowpass(&mut self) {
+        if self.rect.band != crate::plan::BandOrientation::Ll
+            || self.unavailable
+            || self.magnitude_bitplanes == 0
+        {
+            return;
+        }
+        debug_assert!(self.packed.is_none());
+        let Seed::Packed(packed) = &self.seed else {
+            return;
+        };
+        let bins = &mut self.bins[..usize::from(self.magnitude_bitplanes)];
+        for (bin, ratio) in bins.iter_mut().zip(packed.clipped_gradients()) {
+            // The lower bound keeps even a flat region schedulable at a
+            // finite slope. This discount never enters a packet price.
+            let scale = (1.2 * ratio.powf(0.75)).clamp(0.05, 1.0);
+            bin.rate_discount = (1.0 - scale) as f32;
+        }
+        self.spatial_forecast = bins.iter().any(|bin| bin.rate_discount > 0.0);
+    }
+
+    pub(crate) fn spatial_forecast(&self) -> bool {
+        self.spatial_forecast
     }
 
     /// Last committed endpoint.
@@ -400,8 +439,8 @@ impl<'a> BlockCursor<'a> {
         Some((
             significance,
             refinement,
-            full_bits / 8.0,
-            (significance_bits / 8.0).max(0.0),
+            full_bits / 8.0 * bin.byte_scale(),
+            (significance_bits / 8.0).max(0.0) * bin.byte_scale(),
         ))
     }
 
@@ -596,7 +635,7 @@ impl<'a> BlockCursor<'a> {
         };
         Some((
             cleanup + refinement,
-            (cleanup_bytes + previous / 8.0).max(0.0),
+            (cleanup_bytes + previous / 8.0 * self.bins[bp as usize].byte_scale()).max(0.0),
         ))
     }
 

@@ -173,47 +173,39 @@ fn seed(
     planned: &mut BinaryHeap<HeapEntry>,
     measured: &mut BinaryHeap<HeapEntry>,
 ) {
-    for (id, cursor) in cursors.iter().enumerate() {
-        let weight = weight_of(weights, id);
-        if weight <= 0.0 {
-            continue;
-        }
-        let Some(step) = candidate(cursor, weight) else {
-            continue;
-        };
-        let entry = HeapEntry {
-            key: step.key,
-            rate: step.rate,
-            action: step.action,
-            id,
-        };
-        if step.action.is_some() {
-            planned.push(entry);
-        } else {
-            measured.push(entry);
-        }
+    for id in 0..cursors.len() {
+        refresh(cursors, weights, planned, measured, id);
     }
 }
 
 /// Re-rank one block after it changed and put it in the matching heap.
 fn refresh(
-    cursors: &mut [BlockCursor<'_>],
+    cursors: &[BlockCursor<'_>],
     weights: &[f64],
     planned: &mut BinaryHeap<HeapEntry>,
     measured: &mut BinaryHeap<HeapEntry>,
     id: usize,
 ) {
     let weight = weight_of(weights, id);
+    if weight <= 0.0 {
+        return;
+    }
     let Some(next) = candidate(&cursors[id], weight) else {
         return;
     };
-    let entry = HeapEntry {
+    let mut entry = HeapEntry {
         key: next.key,
         rate: next.rate,
         action: next.action,
         id,
     };
     if next.action.is_some() {
+        // Smooth LL can hide several cheap passes behind a weak first
+        // plane. Give these blocks earlier access to the one-plane window.
+        // A measured endpoint always competes at its actual slope.
+        if cursors[id].spatial_forecast() {
+            entry.key *= 16.0;
+        }
         planned.push(entry);
     } else {
         measured.push(entry);

@@ -95,6 +95,16 @@ fn fold_chunk(
     }
 }
 
+/// Sign-magnitude lanes reserve negative zero for the one magnitude
+/// that needs 32 bits.
+fn signed_coefficient(lane: u32) -> i32 {
+    match lane {
+        0x8000_0000 => i32::MIN,
+        0x8000_0001.. => -(lane as i32 & i32::MAX),
+        _ => lane as i32,
+    }
+}
+
 pub(super) struct Packed {
     columns: Vec<[u32; 4]>,
     flags: StripeFlags,
@@ -216,6 +226,46 @@ impl Packed {
                 fold_chunk(&mut stripe[x0..x0 + n], rows, &scratch, &mut fold);
             }
         }
+    }
+
+    /// Mean of min(|a-b| / 2^bp, 1) over valid horizontal and vertical
+    /// neighbors. A gradient contributes its exact magnitude once its bit
+    /// length is <= bp. The remaining gradients each contribute one.
+    pub(super) fn clipped_gradients(&self) -> [f64; 32] {
+        let mut counts = [0u32; 33];
+        let mut sums = [0u64; 33];
+        // At most 4096 samples per code block and two edges per sample.
+        let mut pairs = 0u32;
+        let mut add = |a: i32, b: i32| {
+            let delta = a.abs_diff(b);
+            let bits = (u32::BITS - delta.leading_zeros()) as usize;
+            counts[bits] += 1;
+            sums[bits] += u64::from(delta);
+            pairs += 1;
+        };
+        let at =
+            |x: usize, y: usize| signed_coefficient(self.columns[(y / 4) * self.width + x][y % 4]);
+        for y in 0..self.height {
+            for x in 1..self.width {
+                add(at(x - 1, y), at(x, y));
+            }
+        }
+        for y in 1..self.height {
+            for x in 0..self.width {
+                add(at(x, y - 1), at(x, y));
+            }
+        }
+        if pairs == 0 {
+            return [1.0; 32];
+        }
+        let mut clipped = pairs;
+        let mut below = 0u64;
+        std::array::from_fn(|bp| {
+            clipped -= counts[bp];
+            below += sums[bp];
+            let scale = 1u64 << bp;
+            (below + u64::from(clipped) * scale) as f64 / (u64::from(pairs) * scale) as f64
+        })
     }
 
     pub(super) fn reset_flags(&mut self) {
