@@ -625,3 +625,72 @@ fn cursor_one_by_one_commits_every_endpoint() {
     assert_eq!(cursor.pending().len(), 0);
     assert!(!cursor.finish().is_empty());
 }
+
+#[test]
+fn layered_capture_continuation_prefixes_are_monotone_and_cover_the_payload() {
+    let mut seed = 0x51_0993u32;
+    let plane = sample_data(16, 16, &mut seed, 3);
+    let mut cursor = BlockCursor::new(&plane, 16, rect(BandOrientation::Ll, 16, 16), 8);
+    cursor.enable_layered_capture();
+    while cursor.next_plane().is_some() {
+        cursor.advance();
+        let pending: Vec<PassPoint> = cursor.pending().to_vec();
+        for point in pending {
+            cursor.commit(point.passes);
+        }
+    }
+    let captures = cursor.take_capture();
+    assert_eq!(captures.len(), usize::from(cursor.selected().passes));
+    let payload = cursor.finish();
+
+    let mut previous = 0usize;
+    for (index, captured) in captures.iter().enumerate() {
+        assert_eq!(usize::from(captured.passes), index + 1);
+        let end = if index + 1 == captures.len() {
+            payload.len()
+        } else {
+            captured.conservative_prefix_end(&payload, previous)
+        };
+        assert!(end >= previous, "continuation end moved backwards");
+        assert!(end <= payload.len(), "continuation end exceeded payload");
+        if end > 0 && end < payload.len() {
+            assert_ne!(
+                payload[end - 1],
+                0xff,
+                "intermediate cut must not end on a stuffed byte"
+            );
+        }
+        previous = end;
+    }
+    assert_eq!(previous, payload.len(), "final cut covers the payload");
+}
+
+#[test]
+fn layered_capture_handles_blank_and_tiny_blocks() {
+    let blank = vec![0i32; 16];
+    let mut cursor = BlockCursor::new(&blank, 4, rect(BandOrientation::Ll, 4, 4), 8);
+    cursor.enable_layered_capture();
+    while cursor.next_plane().is_some() {
+        cursor.advance();
+        let pending: Vec<PassPoint> = cursor.pending().to_vec();
+        for point in pending {
+            cursor.commit(point.passes);
+        }
+    }
+    assert!(cursor.take_capture().is_empty());
+    assert!(cursor.finish().is_empty());
+
+    let tiny = [3i32];
+    let mut cursor = BlockCursor::new(&tiny, 1, rect(BandOrientation::Ll, 1, 1), 4);
+    cursor.enable_layered_capture();
+    while cursor.next_plane().is_some() {
+        cursor.advance();
+        let pending: Vec<PassPoint> = cursor.pending().to_vec();
+        for point in pending {
+            cursor.commit(point.passes);
+        }
+    }
+    let captures = cursor.take_capture();
+    assert_eq!(captures.len(), usize::from(cursor.selected().passes));
+    assert!(!cursor.finish().is_empty());
+}

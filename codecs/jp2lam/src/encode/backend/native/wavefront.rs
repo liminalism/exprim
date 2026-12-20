@@ -8,12 +8,16 @@
 //! exceeded.
 
 mod allocate;
+mod slope;
 #[cfg(test)]
 mod tests;
 
 use super::t1::cursor::BlockCursor;
-use super::t2::FrontierPackets;
-use crate::error::Result;
+use super::t2::{BlockChoice, FrontierPackets};
+use crate::error::{Jp2LamError, Result};
+
+/// Header bytes for the first inclusion of a block, charged once.
+const FIRST_INCLUSION_HEADER_BYTES: f64 = 2.0;
 
 /// Allocate pass endpoints for every cursor against the packet frontier.
 ///
@@ -31,6 +35,263 @@ pub(super) fn allocate(
     #[cfg(feature = "counters")]
     record_stats(cursors);
     Ok(())
+}
+
+/// Allocate passes for a quality-lambda encode by pre-MQ slope.
+///
+/// No byte cap is applied: the block prefixes are chosen from the histogram
+/// model, every generated pass is committed, and one unlimited `try_batch`
+/// synchronizes the packet choices for [`FrontierPackets::finish`].
+/// `component_blocks` gives the flat block count per component so calibration
+/// is per component.
+pub(super) fn allocate_quality(
+    cursors: &mut [BlockCursor<'_>],
+    weights: &[f64],
+    packets: &mut FrontierPackets,
+    quality: u8,
+    pixel_count: u64,
+    component_blocks: &[usize],
+) -> Result<()> {
+    drive_quality(
+        cursors,
+        weights,
+        quality,
+        pixel_count,
+        component_blocks,
+        false,
+    );
+    verify_no_pending(cursors)?;
+
+    let changes: Vec<(usize, BlockChoice)> = cursors
+        .iter()
+        .enumerate()
+        .filter(|(_, cursor)| cursor.selected().passes > 0)
+        .map(|(id, cursor)| {
+            (
+                id,
+                BlockChoice {
+                    passes: cursor.selected().passes,
+                    bytes: cursor.selected().bytes,
+                },
+            )
+        })
+        .collect();
+    if !packets.try_batch(&changes, usize::MAX) {
+        return Err(Jp2LamError::EncodeFailed(
+            "quality wavefront packet batch was rejected".into(),
+        ));
+    }
+    #[cfg(feature = "counters")]
+    record_stats(cursors);
+    Ok(())
+}
+
+/// Calibrate one component's λ from its own blocks' histogram slopes.
+pub(super) fn component_tuning(
+    quality: u8,
+    pixel_count: u64,
+    max_slope: f64,
+) -> slope::SlopeTuning {
+    slope::SlopeTuning::new(quality, pixel_count, max_slope)
+}
+
+/// Highest estimated hull slope of one block.
+pub(super) fn block_max_hull_slope(cursor: &BlockCursor<'_>, weight: f64) -> f64 {
+    slope::max_hull_slope(cursor, weight)
+}
+
+/// Drive one block, optionally capturing every committed pass.
+pub(super) fn drive_quality_block(
+    cursor: &mut BlockCursor<'_>,
+    weight: f64,
+    tuning: slope::SlopeTuning,
+    layered: bool,
+) {
+    if layered {
+        cursor.enable_layered_capture();
+    }
+    drive_block(cursor, weight, tuning);
+}
+
+fn quality_tuning(
+    cursors: &[BlockCursor<'_>],
+    weights: &[f64],
+    quality: u8,
+    pixel_count: u64,
+) -> slope::SlopeTuning {
+    // Calibrate on this component's full pre-MQ histogram before any MQ work.
+    let max_slope = cursors
+        .iter()
+        .enumerate()
+        .map(|(id, cursor)| slope::max_hull_slope(cursor, weight_of(weights, id)))
+        .fold(0.0f64, f64::max);
+    slope::SlopeTuning::new(quality, pixel_count, max_slope)
+}
+
+fn drive_quality(
+    cursors: &mut [BlockCursor<'_>],
+    weights: &[f64],
+    quality: u8,
+    pixel_count: u64,
+    component_blocks: &[usize],
+    layered: bool,
+) {
+    let total: usize = component_blocks.iter().sum();
+    if component_blocks.is_empty() || total != cursors.len() || weights.len() != cursors.len() {
+        let tuning = quality_tuning(cursors, weights, quality, pixel_count);
+        drive_slice(cursors, weights, tuning, layered);
+        return;
+    }
+    let mut start = 0usize;
+    for &count in component_blocks {
+        let end = start + count;
+        let tuning = quality_tuning(
+            &cursors[start..end],
+            &weights[start..end],
+            quality,
+            pixel_count,
+        );
+        drive_slice(
+            &mut cursors[start..end],
+            &weights[start..end],
+            tuning,
+            layered,
+        );
+        start = end;
+    }
+    debug_assert_eq!(start, cursors.len());
+}
+
+fn drive_slice(
+    cursors: &mut [BlockCursor<'_>],
+    weights: &[f64],
+    tuning: slope::SlopeTuning,
+    layered: bool,
+) {
+    use rayon::prelude::*;
+    cursors.par_iter_mut().enumerate().for_each(|(id, cursor)| {
+        if layered {
+            cursor.enable_layered_capture();
+        }
+        drive_block(cursor, weight_of(weights, id), tuning);
+    });
+}
+
+fn verify_no_pending(cursors: &[BlockCursor<'_>]) -> Result<()> {
+    if cursors.iter().any(|cursor| !cursor.pending().is_empty()) {
+        return Err(Jp2LamError::EncodeFailed(
+            "quality wavefront left uncommitted pass endpoints".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn weight_of(weights: &[f64], id: usize) -> f64 {
+    match weights.get(id) {
+        Some(&weight) if weight.is_finite() && weight > 0.0 => weight,
+        _ => 0.0,
+    }
+}
+
+/// Drive one block by its own committed progress.
+///
+/// Every generated pass is committed; the adaptive cost factor is updated only
+/// from completed planes. Whole planes are preferred whenever their forecast
+/// clears λ, which keeps the pass count monotone as λ decreases.
+fn drive_block(cursor: &mut BlockCursor<'_>, weight: f64, tuning: slope::SlopeTuning) {
+    if weight <= 0.0 {
+        return;
+    }
+    let mut factor = 1.0;
+    while let Some(bitplane) = cursor.next_plane() {
+        let header = if cursor.selected().passes == 0 {
+            FIRST_INCLUSION_HEADER_BYTES
+        } else {
+            0.0
+        };
+        let (whole_d, whole_r) = cursor.estimate(bitplane);
+        let whole_d = slope::finite_non_negative(whole_d);
+        let whole_r = slope::finite_non_negative(whole_r);
+        let before = cursor.selected().bytes;
+
+        // Lambda zero asks for every pass: take whole planes unconditionally.
+        if tuning.lambda <= 0.0 {
+            cursor.advance();
+            commit_last(cursor);
+            factor = tuning.cost_factor(cursor.selected().bytes.saturating_sub(before), whole_r);
+            continue;
+        }
+
+        let top_plane = cursor.selected().passes == 0;
+        let whole_slope = slope::slope(weight * whole_d, whole_r * factor + header);
+        if top_plane {
+            // The top plane is cleanup only and already unlocks the rest.
+            let prefix = slope::best_prefix_score(cursor, weight, tuning.lambda, factor, header);
+            if whole_slope < tuning.lambda && prefix <= 0.0 {
+                break;
+            }
+            cursor.advance();
+            commit_last(cursor);
+            factor = tuning.cost_factor(cursor.selected().bytes.saturating_sub(before), whole_r);
+            continue;
+        }
+
+        let (sig_d, sig_r) = cursor.estimate_significance(bitplane);
+        let sig_d = slope::finite_non_negative(sig_d);
+        let sig_r = slope::finite_non_negative(sig_r);
+        let sig_slope = slope::slope(weight * sig_d, sig_r * factor + header);
+        let start_whole = whole_slope >= tuning.lambda
+            || slope::best_prefix_score(cursor, weight, tuning.lambda, factor, header) > 0.0;
+
+        if sig_slope >= tuning.lambda && sig_slope > whole_slope && whole_slope < tuning.lambda {
+            // Significance wins: generate SP and commit it unconditionally.
+            cursor.advance_significance();
+            commit_last(cursor);
+            let Some((tail_d, tail_r)) = cursor.tail_estimate() else {
+                factor = tuning.cost_factor(cursor.selected().bytes.saturating_sub(before), sig_r);
+                continue;
+            };
+            let tail_d = slope::finite_non_negative(tail_d);
+            let tail_r = slope::finite_non_negative(tail_r);
+            let tail_slope = slope::slope(weight * tail_d, tail_r * factor);
+            // Completing this tail may unlock a profitable lower prefix.
+            let mut unlock_d = tail_d;
+            let mut unlock_r = tail_r * factor;
+            let mut unlock = weight * unlock_d - tuning.lambda * unlock_r;
+            for lower in (0..bitplane).rev() {
+                let (d, r) = cursor.estimate(lower);
+                unlock_d += slope::finite_non_negative(d);
+                unlock_r += slope::finite_non_negative(r) * factor;
+                unlock = unlock.max(weight * unlock_d - tuning.lambda * unlock_r);
+            }
+            // A free tail is always committed: it costs nothing and leaves the
+            // cursor on a finished plane.
+            if tail_r <= 0.0 || tail_slope >= tuning.lambda || unlock > 0.0 {
+                cursor.advance_tail();
+                commit_last(cursor);
+                factor = tuning.cost_factor(
+                    cursor.selected().bytes.saturating_sub(before),
+                    sig_r + tail_r,
+                );
+                continue;
+            }
+            break;
+        }
+
+        if start_whole {
+            cursor.advance();
+            commit_last(cursor);
+            factor = tuning.cost_factor(cursor.selected().bytes.saturating_sub(before), whole_r);
+            continue;
+        }
+        break;
+    }
+}
+
+fn commit_last(cursor: &mut BlockCursor<'_>) {
+    if let Some(&last) = cursor.pending().last() {
+        cursor.commit(last.passes);
+    }
 }
 
 #[cfg(feature = "counters")]

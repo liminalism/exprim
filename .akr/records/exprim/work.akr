@@ -391,7 +391,10 @@ record exprim.jp2.quality-slope-encoder/1 : work {
         "Large quality-mode batches carry increasing block ids. Validate those linearly while retaining duplicate rejection on unsorted rate-driven groups.",
         "Layered cuts need continuation-safe lengths, including an endpoint check for 0xff. Final lengths alone can pass a full decode while earlier layer boundaries are wrong.",
         "The full suite found that quality 80 changed when a budget enabled component parallelism. Reuse independent slope decisions in the memory-bounded component visitor.",
-        "Removing the forecast clamp left photographs unchanged but erased low-contrast patterns. Per-component calibration kept or improved their PSNR and removes the cross-component barrier."
+        "Removing the forecast clamp left photographs unchanged but erased low-contrast patterns. Per-component calibration kept or improved their PSNR and removes the cross-component barrier.",
+        "Serialise block jobs whenever memory is explicitly limited. The component visitor can release each plane before the next, and no tile-wide cursor estimate has to guess vector capacity.",
+        "OpenJPEG decoded 1,602 progressive layer prefixes with zero errors or warnings. Reconstructed final pixels matched the one-layer reference across all tested progressions.",
+        "After per-component calibration, 27 adjacent PSNR drops remained against 189 in the previous encoder. Corpus means improved at every step of the full preset ladder."
     ]
     acceptance {
         check calibration {

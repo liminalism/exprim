@@ -29,6 +29,42 @@ pub(crate) struct PassPoint {
     pub(crate) distortion: f64,
 }
 
+/// Bytes the MQ coder may still owe for a pass at a boundary without
+/// termination: the byte at the write position plus the two register bytes.
+/// Matches the stored Tier-1 conservative prefix rule.
+pub(crate) const MQ_PASS_PENDING_BYTES: usize = 3;
+
+/// A committed pass endpoint captured for layered emission.
+///
+/// `position` is the MQ write position at the pass boundary (no termination),
+/// and `distortion` is the cursor's cumulative raw distortion. Only layered
+/// QualityLambda encodes enable capture; single-layer encodes keep `None` and
+/// allocate nothing.
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+pub(crate) struct CapturedPass {
+    pub(crate) passes: u16,
+    pub(crate) position: usize,
+    pub(crate) distortion: f64,
+}
+
+impl CapturedPass {
+    /// Conservative continuation end for a non-terminal pass.
+    ///
+    /// Mirrors the legacy Tier-1 rule: the MQ write position plus the bytes the
+    /// registers may still hold, clipped to the terminated payload, and nudged
+    /// past a trailing `0xff` so the prefix ends on a byte the decoder's fill
+    /// can follow. The final pass must use the terminated payload length.
+    pub(crate) fn conservative_prefix_end(self, payload: &[u8], previous: usize) -> usize {
+        let mut end = (self.position + MQ_PASS_PENDING_BYTES)
+            .min(payload.len())
+            .max(previous);
+        while end < payload.len() && payload[end - 1] == 0xff {
+            end += 1;
+        }
+        end
+    }
+}
+
 /// One sample bin of the leading-magnitude histogram.
 #[derive(Copy, Clone, Debug, Default)]
 struct MagnitudeBin {
@@ -90,6 +126,10 @@ pub(crate) struct BlockCursor<'a> {
     pending_len: usize,
     pending_checkpoints: [Option<MqCheckpoint>; 3],
     pending_positions: [usize; 3],
+
+    /// Layered QualityLambda only: every pass included by a commit, in order.
+    capture: Option<Vec<CapturedPass>>,
+    captured_passes: u16,
 }
 
 impl<'a> BlockCursor<'a> {
@@ -158,6 +198,8 @@ impl<'a> BlockCursor<'a> {
             pending_len: 0,
             pending_checkpoints: [None, None, None],
             pending_positions: [0; 3],
+            capture: None,
+            captured_passes: 0,
         }
     }
 
@@ -184,6 +226,22 @@ impl<'a> BlockCursor<'a> {
     /// Uncommitted endpoints of the current plane, in ascending pass order.
     pub(crate) fn pending(&self) -> &[PassPoint] {
         &self.pending[..self.pending_len]
+    }
+
+    /// Start recording committed pass endpoints for layered emission.
+    ///
+    /// The capacity is the full pass count of this block, so capture never
+    /// reallocates. Single-layer callers never call this.
+    pub(crate) fn enable_layered_capture(&mut self) {
+        let magnitude = u64::from(self.magnitude_bitplanes);
+        let full = if magnitude == 0 { 0 } else { 3 * magnitude - 2 };
+        self.capture = Some(Vec::with_capacity(full as usize));
+        self.captured_passes = 0;
+    }
+
+    /// Take the captured pass endpoints, leaving the cursor uncaptured.
+    pub(crate) fn take_capture(&mut self) -> Vec<CapturedPass> {
+        self.capture.take().unwrap_or_default()
     }
 
     /// Next plane that may be encoded, or `None` when the cursor is done or
@@ -477,6 +535,29 @@ impl<'a> BlockCursor<'a> {
         };
         self.selected = self.pending[index];
         self.selected_checkpoint = self.pending_checkpoints[index].take();
+
+        // Layered mode records every pass the commit includes, not just the
+        // accepted endpoint: committing the plane tail carries the earlier
+        // MR/CL passes too. Positions are the untruncated MQ write positions.
+        // Single-layer commits skip this entirely, including the array copies.
+        if self.capture.is_some() {
+            let endpoints = self.pending;
+            let positions = self.pending_positions;
+            let capture = self.capture.as_mut().expect("checked above");
+            let mut captured = self.captured_passes;
+            for slot in 0..=index {
+                let point = endpoints[slot];
+                if point.passes > captured {
+                    capture.push(CapturedPass {
+                        passes: point.passes,
+                        position: positions[slot],
+                        distortion: point.distortion,
+                    });
+                    captured = point.passes;
+                }
+            }
+            self.captured_passes = captured;
+        }
 
         let remaining = self.pending_len - index - 1;
         for offset in 0..remaining {

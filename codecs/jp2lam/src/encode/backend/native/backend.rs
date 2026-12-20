@@ -1052,6 +1052,12 @@ impl NativeBackend {
         if self.wavefront_eligible(context) {
             return self.prepare_wavefront_codestream(context);
         }
+        if self.quality_wavefront_eligible(context) {
+            return self.prepare_quality_wavefront_codestream(context);
+        }
+        if self.quality_bounded_wavefront_eligible(context) {
+            return self.prepare_quality_bounded_codestream(context);
+        }
         if let (RateMode::ExplicitTarget, Some(OutputRateTarget::Bytes(target))) =
             (plan.rate_mode, plan.output_rate_target)
             && plan.quant_scale > FINE_TARGET_SCALE
@@ -1085,45 +1091,59 @@ impl NativeBackend {
     /// Every other mode keeps the existing stored/pipelined path.
     fn wavefront_eligible(&self, context: &EncodeContext<'_>) -> bool {
         let plan = &context.plan;
-        if plan.perceptual.is_some()
-            || plan.is_lossless()
-            || !matches!(plan.rate_mode, crate::plan::RateMode::ExplicitTarget)
-            || !matches!(plan.output_rate_target, Some(OutputRateTarget::Bytes(_)))
-            || !matches!(plan.layer_plan, LayerPlan::Single)
-            || plan.code_block_style != CodeBlockStyle::default()
-            || plan.resource_limits.max_working_memory.is_some()
-        {
-            return false;
-        }
-        if tile_grid(plan).tile_rects().len() != 1 {
-            return false;
-        }
-        let component_count = usize::from(plan.component_count);
-        if !matches!(component_count, 1 | 3) {
-            return false;
-        }
-        if plan.components.iter().any(|component| {
-            component.precision != 8 || component.signed || component.dx != 1 || component.dy != 1
-        }) {
-            return false;
-        }
-        for component_index in 0..component_count {
-            if !matches!(
-                plan.component_transform(component_index),
-                WaveletTransform::Irreversible97
-            ) || plan.component_quant_style(component_index)
-                != QuantizationStyle::ScalarExpounded
-            {
-                return false;
-            }
-        }
-        match component_count {
-            1 => matches!(plan.extended_color_encoding, ExtendedColorEncoding::Gray),
-            3 => {
-                native_use_mct(plan)
-                    && matches!(plan.extended_color_encoding, ExtendedColorEncoding::Srgb)
-            }
-            _ => false,
+        plan.perceptual.is_none()
+            && !plan.is_lossless()
+            && matches!(plan.rate_mode, crate::plan::RateMode::ExplicitTarget)
+            && matches!(plan.output_rate_target, Some(OutputRateTarget::Bytes(_)))
+            && matches!(plan.layer_plan, LayerPlan::Single)
+            && plan.code_block_style == CodeBlockStyle::default()
+            && plan.resource_limits.max_working_memory.is_none()
+            && wavefront_geometry_eligible(plan)
+    }
+
+    /// Whether this is a true fixed-slope ApproxQuality request.
+    ///
+    /// Requires `QualityLambda` with no byte target at all, so rate-limited
+    /// requests that merely fell back to lambda selection keep the old path.
+    fn quality_wavefront_eligible(&self, context: &EncodeContext<'_>) -> bool {
+        let plan = &context.plan;
+        plan.perceptual.is_none()
+            && !plan.is_lossless()
+            && matches!(plan.rate_mode, crate::plan::RateMode::QualityLambda)
+            && plan.output_rate_target.is_none()
+            && matches!(plan.layer_plan, LayerPlan::Single)
+            && plan.code_block_style == CodeBlockStyle::default()
+            && plan.resource_limits.max_working_memory.is_none()
+            && wavefront_geometry_eligible(plan)
+    }
+
+    /// Whether a fixed-slope ApproxQuality request must use the bounded
+    /// component visitor.
+    ///
+    /// That is any eligible multi-layer request, and any single-layer request
+    /// with a declared working-memory budget.
+    fn quality_bounded_wavefront_eligible(&self, context: &EncodeContext<'_>) -> bool {
+        let plan = &context.plan;
+        (plan.layer_plan.count() > 1 || plan.resource_limits.max_working_memory.is_some())
+            && plan.perceptual.is_none()
+            && !plan.is_lossless()
+            && matches!(plan.rate_mode, crate::plan::RateMode::QualityLambda)
+            && plan.output_rate_target.is_none()
+            && plan.code_block_style == CodeBlockStyle::default()
+            && wavefront_geometry_eligible(plan)
+    }
+
+    /// Test-only route label for gate assertions.
+    #[cfg(test)]
+    pub(crate) fn wavefront_route(&self, context: &EncodeContext<'_>) -> &'static str {
+        if self.wavefront_eligible(context) {
+            "exact"
+        } else if self.quality_wavefront_eligible(context) {
+            "quality"
+        } else if self.quality_bounded_wavefront_eligible(context) {
+            "quality-bounded"
+        } else {
+            "legacy"
         }
     }
 
@@ -1159,58 +1179,11 @@ impl NativeBackend {
         // Flat ids are component -> band -> raster, matching the original T1
         // traversal. Cursors borrow the already-built coefficient planes.
         let geometry = wavefront_band_geometry(&context, tile)?;
-        let block_count: usize = geometry
-            .iter()
-            .flat_map(|bands| bands.iter())
-            .map(|band| band.blocks.len())
-            .sum();
-        let mut seeds = Vec::with_capacity(block_count);
-        for (component, bands) in geometry.iter().enumerate() {
-            for band in bands {
-                for &rect in &band.blocks {
-                    seeds.push((component, rect, band.max_bitplanes));
-                }
-            }
-        }
-        let make_cursor = |&(component, rect, max_bitplanes): &(usize, CodeBlockRect, u8)| {
-            make_wavefront_cursor(&planes[component], rect, max_bitplanes)
-        };
-        // Block seeding is a pure per-block histogram reduction; each cursor
-        // owns its seed, and collecting an indexed parallel iterator keeps the
-        // flat raster order the packet bands require.
-        let seeded =
-            if wavefront_parallel(&context) && block_count >= WAVEFRONT_PARALLEL_BLOCK_THRESHOLD {
-                use rayon::prelude::*;
-                seeds
-                    .par_iter()
-                    .map(make_cursor)
-                    .collect::<Result<Vec<_>>>()?
-            } else {
-                seeds.iter().map(make_cursor).collect::<Result<Vec<_>>>()?
-            };
-
-        let mut cursors = Vec::with_capacity(block_count);
-        let mut weights = Vec::with_capacity(block_count);
-        let mut components: Vec<Vec<t2::FrontierBand>> = Vec::with_capacity(planes.len());
-        let mut seeded = seeded.into_iter();
-        for bands in &geometry {
-            let mut frontier_bands = Vec::with_capacity(bands.len());
-            for band in bands {
-                let mut frontier_blocks = Vec::with_capacity(band.blocks.len());
-                for &rect in &band.blocks {
-                    let cursor = seeded.next().expect("seeded cursor count matches geometry");
-                    frontier_blocks.push((rect.y0 as usize, cursor.zero_bitplanes()));
-                    cursors.push(cursor);
-                    weights.push(band.weight);
-                }
-                frontier_bands.push(t2::FrontierBand {
-                    resolution: band.resolution,
-                    blocks: frontier_blocks,
-                });
-            }
-            components.push(frontier_bands);
-        }
-        debug_assert!(seeded.next().is_none());
+        let WavefrontCursorSet {
+            mut cursors,
+            weights,
+            components,
+        } = build_wavefront_cursors(&planes, &geometry, &context)?;
 
         let mut packets = t2::FrontierPackets::new(components, context.plan.progression_order);
         if packets.payload_len() > cap {
@@ -1220,15 +1193,7 @@ impl NativeBackend {
         }
         wavefront::allocate(&mut cursors, &weights, &mut packets, cap)?;
 
-        let mut bodies = Vec::with_capacity(cursors.len());
-        for cursor in cursors {
-            let body = cursor.finish();
-            #[cfg(feature = "counters")]
-            if !body.is_empty() {
-                crate::encode::counters::record_wavefront_flush();
-            }
-            bodies.push(body);
-        }
+        let bodies = finish_wavefront_cursors(cursors);
         let payload = packets.finish(bodies)?;
         #[cfg(feature = "counters")]
         crate::encode::counters::record_wavefront_packet_finalization();
@@ -1258,6 +1223,271 @@ impl NativeBackend {
             )));
         }
         Ok((parts, emit_plan))
+    }
+
+    /// Encode a true fixed-slope ApproxQuality request with the pre-MQ
+    /// wavefront allocator.
+    ///
+    /// The plan's quantizers and marker signaling are used as-is: no rescale,
+    /// no byte cap, no retry. Every generated pass is committed and the final
+    /// choices are synchronized through one unlimited packet batch.
+    fn prepare_quality_wavefront_codestream(
+        &self,
+        context: &EncodeContext<'_>,
+    ) -> Result<(CodestreamParts, EncodingPlan)> {
+        let _p = crate::encode::profile_enter("native::quality_wavefront");
+        let emit_plan = native_emit_plan(&context.plan);
+        let main_header_segments = build_main_header_segments(&emit_plan)?;
+        let grid = tile_grid(&context.plan);
+        let tile = grid.tile_rect_at(0).ok_or_else(|| {
+            Jp2LamError::EncodeFailed("quality wavefront requires exactly one tile".into())
+        })?;
+
+        let planes = self.prepare_wavefront_coefficient_planes(context, tile)?;
+        let geometry = wavefront_band_geometry(context, tile)?;
+        let component_blocks: Vec<usize> = geometry
+            .iter()
+            .map(|bands| bands.iter().map(|band| band.blocks.len()).sum())
+            .collect();
+        let WavefrontCursorSet {
+            mut cursors,
+            weights,
+            components,
+        } = build_wavefront_cursors(&planes, &geometry, context)?;
+        let mut packets = t2::FrontierPackets::new(components, context.plan.progression_order);
+        let pixel_count = u64::from(context.plan.width) * u64::from(context.plan.height);
+        wavefront::allocate_quality(
+            &mut cursors,
+            &weights,
+            &mut packets,
+            context.plan.quality,
+            pixel_count,
+            &component_blocks,
+        )?;
+
+        let bodies = finish_wavefront_cursors(cursors);
+        let payload = packets.finish(bodies)?;
+        #[cfg(feature = "counters")]
+        crate::encode::counters::record_wavefront_packet_finalization();
+
+        let tile_part_len = 14usize.checked_add(payload.byte_len()).ok_or_else(|| {
+            Jp2LamError::EncodeFailed("quality wavefront tile-part length overflow".into())
+        })?;
+        u32::try_from(tile_part_len).map_err(|_| {
+            Jp2LamError::EncodeFailed(
+                "quality wavefront tile-part length exceeds Psot range".into(),
+            )
+        })?;
+
+        let parts = CodestreamParts {
+            main_header_segments,
+            tile_parts: vec![TilePart {
+                header: TilePartHeader {
+                    tile_index: tile.tile_index,
+                    part_index: 0,
+                    total_parts: 1,
+                },
+                header_segments: Vec::new(),
+                payload,
+            }],
+        };
+        Ok((parts, emit_plan))
+    }
+
+    /// Encode a fixed-slope ApproxQuality request through the bounded
+    /// component visitor.
+    ///
+    /// Each component is prepared alone, calibrated from its own blocks, driven
+    /// one block per worker, flushed once per block into stored Tier-1 metadata,
+    /// and released before the next component. Progressive layers reuse the
+    /// existing stored splitter and packet emitter.
+    fn prepare_quality_bounded_codestream(
+        &self,
+        context: &EncodeContext<'_>,
+    ) -> Result<(CodestreamParts, EncodingPlan)> {
+        let _p = crate::encode::profile_enter("native::quality_bounded_wavefront");
+        let emit_plan = native_emit_plan(&context.plan);
+        let main_header_segments = build_main_header_segments(&emit_plan)?;
+        let grid = tile_grid(&context.plan);
+        let tile = grid.tile_rect_at(0).ok_or_else(|| {
+            Jp2LamError::EncodeFailed("bounded quality wavefront requires exactly one tile".into())
+        })?;
+        let geometry = wavefront_band_geometry(context, tile)?;
+        let pixel_count = u64::from(context.plan.width) * u64::from(context.plan.height);
+        let mut store = EncodedBlockStore::from_resource_limits(&context.plan.resource_limits);
+        let mut layouts = Vec::with_capacity(context.plan.components.len());
+
+        // One component plane is live at a time; the MCT input triple is shared
+        // exactly as in the existing bounded visitor.
+        if native_use_mct(&context.plan) {
+            let inputs =
+                IctTileInputs::load(context, tile.x0, tile.y0, tile.width(), tile.height())?;
+            for component_index in 0..3 {
+                let data = inputs.output_component(component_index)?;
+                let plane = self.prepare_component_coefficients_97_from_input(
+                    context,
+                    component_index,
+                    tile.x0,
+                    tile.y0,
+                    tile.width(),
+                    tile.height(),
+                    data,
+                )?;
+                let layout = self.encode_quality_component_bounded(
+                    context,
+                    tile,
+                    &plane,
+                    &geometry[component_index],
+                    pixel_count,
+                )?;
+                layouts.push(store_tier1_layout(
+                    &mut store,
+                    component_index as u16,
+                    layout,
+                )?);
+            }
+            for (component_index, component) in context.plan.components.iter().enumerate().skip(3) {
+                let tc = tile_component_rect(&tile, component_index as u16, component);
+                if tc.width() == 0 || tc.height() == 0 {
+                    return Err(Jp2LamError::EncodeFailed(format!(
+                        "tile {} component {component_index} has empty tile-component extent",
+                        tile.tile_index
+                    )));
+                }
+                let plane = self.prepare_component_coefficients_97_rect(
+                    context,
+                    component_index,
+                    tc.x0,
+                    tc.y0,
+                    tc.width(),
+                    tc.height(),
+                )?;
+                let layout = self.encode_quality_component_bounded(
+                    context,
+                    tile,
+                    &plane,
+                    &geometry[component_index],
+                    pixel_count,
+                )?;
+                layouts.push(store_tier1_layout(
+                    &mut store,
+                    component_index as u16,
+                    layout,
+                )?);
+            }
+        } else {
+            for (component_index, component) in context.plan.components.iter().enumerate() {
+                let tc = tile_component_rect(&tile, component_index as u16, component);
+                if tc.width() == 0 || tc.height() == 0 {
+                    return Err(Jp2LamError::EncodeFailed(format!(
+                        "tile {} component {component_index} has empty tile-component extent",
+                        tile.tile_index
+                    )));
+                }
+                let plane = self.prepare_component_coefficients_97_rect(
+                    context,
+                    component_index,
+                    tc.x0,
+                    tc.y0,
+                    tc.width(),
+                    tc.height(),
+                )?;
+                let layout = self.encode_quality_component_bounded(
+                    context,
+                    tile,
+                    &plane,
+                    &geometry[component_index],
+                    pixel_count,
+                )?;
+                layouts.push(store_tier1_layout(
+                    &mut store,
+                    component_index as u16,
+                    layout,
+                )?);
+            }
+        }
+
+        let shared_store = store.into_shared();
+        let final_selections = layouts
+            .iter()
+            .map(stored_all_pass_selection)
+            .collect::<Result<Vec<_>>>()?;
+        let tile_parts = build_stored_tile_parts(
+            &[(tile, layouts)],
+            vec![final_selections],
+            shared_store,
+            context,
+        )?;
+        Ok((
+            CodestreamParts {
+                main_header_segments,
+                tile_parts,
+            },
+            emit_plan,
+        ))
+    }
+
+    /// Slope-encode one component plane block by block.
+    ///
+    /// λ is calibrated from this component's own pre-MQ histogram. Up to one
+    /// cursor per worker is live at a time, and each block is flushed once.
+    fn encode_quality_component_bounded(
+        &self,
+        context: &EncodeContext<'_>,
+        tile: TileRect,
+        plane: &NativeComponentCoefficients,
+        bands: &[WavefrontBandGeometry],
+        pixel_count: u64,
+    ) -> Result<t1::NativeEncodedTier1Layout> {
+        let quality_floor = crate::dwt::pcrd::quality_to_lambda(1, pixel_count);
+        let mut max_slope = 0.0f64;
+        'calibrate: for band in bands {
+            for &rect in &band.blocks {
+                let cursor = make_wavefront_cursor(plane, rect, band.max_bitplanes)?;
+                max_slope = max_slope.max(wavefront::block_max_hull_slope(&cursor, band.weight));
+                // Once quality 1 would be a no-op, more blocks cannot change λ.
+                if max_slope > 0.0 && max_slope * 1.2 >= quality_floor {
+                    break 'calibrate;
+                }
+            }
+        }
+        let tuning = wavefront::component_tuning(context.plan.quality, pixel_count, max_slope);
+
+        let mut jobs: Vec<(usize, CodeBlockRect, u8, f64)> = Vec::new();
+        for (band_index, band) in bands.iter().enumerate() {
+            for &rect in &band.blocks {
+                jobs.push((band_index, rect, band.max_bitplanes, band.weight));
+            }
+        }
+        let encode =
+            |&(band_index, rect, max_bitplanes, weight): &(usize, CodeBlockRect, u8, f64)| {
+                let mut cursor = make_wavefront_cursor(plane, rect, max_bitplanes)?;
+                wavefront::drive_quality_block(&mut cursor, weight, tuning, true);
+                layered_code_block(cursor, &bands[band_index], rect, tile.tile_index)
+            };
+        let encoded: Vec<t1::NativeEncodedTier1CodeBlock> = if wavefront_block_parallel(context)
+            && jobs.len() >= WAVEFRONT_PARALLEL_BLOCK_THRESHOLD
+        {
+            use rayon::prelude::*;
+            jobs.par_iter().map(encode).collect::<Result<Vec<_>>>()?
+        } else {
+            jobs.iter().map(encode).collect::<Result<Vec<_>>>()?
+        };
+
+        let mut encoded_bands: Vec<t1::NativeEncodedTier1Band> = bands
+            .iter()
+            .map(|band| t1::NativeEncodedTier1Band {
+                resolution: band.resolution,
+                band: band.band,
+                blocks: Vec::new(),
+            })
+            .collect();
+        for (job, block) in jobs.iter().zip(encoded) {
+            encoded_bands[job.0].blocks.push(block);
+        }
+        Ok(t1::NativeEncodedTier1Layout {
+            bands: encoded_bands,
+        })
     }
 
     /// Build the one tile's quantized coefficient planes, in component order.
@@ -3125,6 +3355,42 @@ fn wavefront_payload_cap(
         })
 }
 
+/// Structural gate shared by the exact-rate and quality-lambda wavefront paths.
+///
+/// Conventional unsigned 8-bit gray or ICT RGB, irreversible scalar-expounded,
+/// one tile, one precinct per subband.
+fn wavefront_geometry_eligible(plan: &EncodingPlan) -> bool {
+    if tile_grid(plan).tile_rects().len() != 1 {
+        return false;
+    }
+    let component_count = usize::from(plan.component_count);
+    if !matches!(component_count, 1 | 3) {
+        return false;
+    }
+    if plan.components.iter().any(|component| {
+        component.precision != 8 || component.signed || component.dx != 1 || component.dy != 1
+    }) {
+        return false;
+    }
+    for component_index in 0..component_count {
+        if !matches!(
+            plan.component_transform(component_index),
+            WaveletTransform::Irreversible97
+        ) || plan.component_quant_style(component_index) != QuantizationStyle::ScalarExpounded
+        {
+            return false;
+        }
+    }
+    match component_count {
+        1 => matches!(plan.extended_color_encoding, ExtendedColorEncoding::Gray),
+        3 => {
+            native_use_mct(plan)
+                && matches!(plan.extended_color_encoding, ExtendedColorEncoding::Srgb)
+        }
+        _ => false,
+    }
+}
+
 /// Restore the finest shared quantizer for the wavefront path.
 ///
 /// `ExplicitTarget`'s derived scale bottoms out at `FINE_TARGET_SCALE`
@@ -3147,6 +3413,16 @@ const WAVEFRONT_PARALLEL_BLOCK_THRESHOLD: usize = 32;
 /// scheduling cost.
 fn wavefront_parallel(context: &EncodeContext<'_>) -> bool {
     context.plan.resource_limits.max_threads != Some(1) && rayon::current_num_threads() > 1
+}
+
+/// Block-level parallelism for the bounded quality path.
+///
+/// A declared working-memory budget allows only one active block: one `Packed`
+/// column set, one flag grid, one MQ coder and one capture history. Without a
+/// declared budget (and with more than one pool thread) independent blocks may
+/// run concurrently. Component preparation itself stays one plane at a time.
+fn wavefront_block_parallel(context: &EncodeContext<'_>) -> bool {
+    context.plan.resource_limits.max_working_memory.is_none() && wavefront_parallel(context)
 }
 
 /// Measured empirical trim for chroma detail in the wavefront allocator.
@@ -3190,7 +3466,6 @@ fn wavefront_detail_weight(
 /// rectangles that will become cursors.
 struct WavefrontBandGeometry {
     resolution: u8,
-    #[cfg(test)]
     band: crate::plan::BandOrientation,
     max_bitplanes: u8,
     weight: f64,
@@ -3245,18 +3520,28 @@ fn wavefront_band_geometry(
                 precision,
                 component_weight,
             );
-            bands.push(WavefrontBandGeometry {
-                resolution: subband.resolution,
-                #[cfg(test)]
-                band: subband.band,
-                max_bitplanes: guard_bits.saturating_sub(1).saturating_add(quant.exponent),
-                weight: wavefront_detail_weight(
+            // The two empirical W9 trims were measured for the exact-rate
+            // allocator only; quality-lambda keeps the plain normalized weight
+            // so its λ units stay consistent.
+            let weight = if matches!(
+                context.plan.rate_mode,
+                crate::plan::RateMode::ExplicitTarget
+            ) {
+                wavefront_detail_weight(
                     base_weight,
                     component_index,
                     subband.resolution,
                     subband.band,
                     context.plan.num_resolutions,
-                ),
+                )
+            } else {
+                base_weight
+            };
+            bands.push(WavefrontBandGeometry {
+                resolution: subband.resolution,
+                band: subband.band,
+                max_bitplanes: guard_bits.saturating_sub(1).saturating_add(quant.exponent),
+                weight,
                 blocks: codeblock_rects_for_subband(
                     &subband,
                     context.plan.code_block_size,
@@ -3314,6 +3599,207 @@ fn make_wavefront_cursor<'a>(
         )));
     }
     Ok(cursor)
+}
+
+/// Seeded cursors plus their flat weights and packet band tree.
+struct WavefrontCursorSet<'a> {
+    cursors: Vec<t1::cursor::BlockCursor<'a>>,
+    weights: Vec<f64>,
+    components: Vec<Vec<t2::FrontierBand>>,
+}
+
+/// Seed one cursor per code block and rebuild the packet band tree.
+///
+/// Block seeding is a pure per-block histogram reduction; each cursor owns its
+/// seed, and collecting an indexed parallel iterator keeps the flat raster
+/// order the packet bands require.
+fn build_wavefront_cursors<'a>(
+    planes: &'a [NativeComponentCoefficients],
+    geometry: &[Vec<WavefrontBandGeometry>],
+    context: &EncodeContext<'_>,
+) -> Result<WavefrontCursorSet<'a>> {
+    let block_count: usize = geometry
+        .iter()
+        .flat_map(|bands| bands.iter())
+        .map(|band| band.blocks.len())
+        .sum();
+    let mut seeds = Vec::with_capacity(block_count);
+    for (component, bands) in geometry.iter().enumerate() {
+        for band in bands {
+            for &rect in &band.blocks {
+                seeds.push((component, rect, band.max_bitplanes));
+            }
+        }
+    }
+    let make_cursor = |&(component, rect, max_bitplanes): &(usize, CodeBlockRect, u8)| {
+        make_wavefront_cursor(&planes[component], rect, max_bitplanes)
+    };
+    let seeded = if wavefront_parallel(context) && block_count >= WAVEFRONT_PARALLEL_BLOCK_THRESHOLD
+    {
+        use rayon::prelude::*;
+        seeds
+            .par_iter()
+            .map(make_cursor)
+            .collect::<Result<Vec<_>>>()?
+    } else {
+        seeds.iter().map(make_cursor).collect::<Result<Vec<_>>>()?
+    };
+
+    let mut cursors = Vec::with_capacity(block_count);
+    let mut weights = Vec::with_capacity(block_count);
+    let mut components: Vec<Vec<t2::FrontierBand>> = Vec::with_capacity(planes.len());
+    let mut seeded = seeded.into_iter();
+    for bands in geometry {
+        let mut frontier_bands = Vec::with_capacity(bands.len());
+        for band in bands {
+            let mut frontier_blocks = Vec::with_capacity(band.blocks.len());
+            for &rect in &band.blocks {
+                let cursor = seeded.next().expect("seeded cursor count matches geometry");
+                frontier_blocks.push((rect.y0 as usize, cursor.zero_bitplanes()));
+                cursors.push(cursor);
+                weights.push(band.weight);
+            }
+            frontier_bands.push(t2::FrontierBand {
+                resolution: band.resolution,
+                blocks: frontier_blocks,
+            });
+        }
+        components.push(frontier_bands);
+    }
+    debug_assert!(seeded.next().is_none());
+    Ok(WavefrontCursorSet {
+        cursors,
+        weights,
+        components,
+    })
+}
+
+/// Terminate every cursor once, counting only bodies that actually emit bytes.
+fn finish_wavefront_cursors(cursors: Vec<t1::cursor::BlockCursor<'_>>) -> Vec<Vec<u8>> {
+    let mut bodies = Vec::with_capacity(cursors.len());
+    for cursor in cursors {
+        let body = cursor.finish();
+        #[cfg(feature = "counters")]
+        if !body.is_empty() {
+            crate::encode::counters::record_wavefront_flush();
+        }
+        bodies.push(body);
+    }
+    bodies
+}
+
+/// Convert one driven cursor into a stored Tier-1 code block.
+///
+/// The cursor is flushed exactly once here, at its selected endpoint.
+fn layered_code_block(
+    mut cursor: t1::cursor::BlockCursor<'_>,
+    band: &WavefrontBandGeometry,
+    rect: CodeBlockRect,
+    tile_index: u16,
+) -> Result<t1::NativeEncodedTier1CodeBlock> {
+    let selected = cursor.selected().passes;
+    let magnitude = cursor.magnitude_bitplanes();
+    let zero = cursor.zero_bitplanes();
+    let captures = cursor.take_capture();
+    if captures.len() != usize::from(selected) {
+        return Err(Jp2LamError::EncodeFailed(format!(
+            "layered slope captured {} passes but committed {selected}",
+            captures.len()
+        )));
+    }
+    let payload = cursor.finish();
+    #[cfg(feature = "counters")]
+    if !payload.is_empty() {
+        crate::encode::counters::record_wavefront_flush();
+    }
+    Ok(t1::NativeEncodedTier1CodeBlock {
+        tile_index,
+        resolution: band.resolution,
+        band: band.band,
+        x0: rect.x0 as usize,
+        y0: rect.y0 as usize,
+        x1: rect.x1 as usize,
+        y1: rect.y1 as usize,
+        magnitude_bitplanes: magnitude,
+        zero_bitplanes: zero,
+        // QualityLambda only (never perceptual): layer splitting calls
+        // `curves_from_stored_layout(..., perceptual=false)`, so `block_class`
+        // and `distortion_hint` are never consulted. `newly_significant` /
+        // `significant_before` are PCRD metadata too; packet headers use only
+        // `length` and `is_terminated`.
+        block_class: crate::profile::BlockClass::Flat,
+        passes: captured_passes(&captures, &payload, magnitude)?,
+        payload,
+    })
+}
+
+/// Turn captured cursor passes into stored Tier-1 pass metadata.
+///
+/// Intermediate lengths are the conservative MQ continuation prefix
+/// (`numbytes + MQ_PASS_PENDING_BYTES`, clipped to the terminated payload),
+/// never the exact flush length. The last retained pass owns the remainder of
+/// the single terminated segment, so the terminal bytes are signaled once.
+fn captured_passes(
+    captures: &[t1::cursor::CapturedPass],
+    payload: &[u8],
+    magnitude_bitplanes: u8,
+) -> Result<Vec<t1::NativeEncodedTier1Pass>> {
+    let total = payload.len();
+    let top = magnitude_bitplanes.saturating_sub(1);
+    let last = captures.len().saturating_sub(1);
+    let mut passes = Vec::with_capacity(captures.len());
+    let mut previous_length = 0usize;
+    let mut previous_distortion = 0.0f64;
+    for (index, captured) in captures.iter().enumerate() {
+        let cumulative_length = if index == last {
+            total
+        } else {
+            captured
+                .conservative_prefix_end(payload, previous_length)
+                .max(previous_length)
+        };
+        if cumulative_length < previous_length || cumulative_length > total {
+            return Err(Jp2LamError::EncodeFailed(format!(
+                "layered pass {index} length {cumulative_length} is outside {previous_length}..={total}"
+            )));
+        }
+        let (kind, bitplane) = pass_kind_and_plane(index, top);
+        let pass_index = u16::try_from(index)
+            .map_err(|_| Jp2LamError::EncodeFailed("pass index exceeds u16".into()))?;
+        passes.push(t1::NativeEncodedTier1Pass {
+            kind,
+            bitplane,
+            pass_index,
+            coding_mode: t1::NativeTier1PassCodingMode::Mq,
+            termination: t1::NativeTier1PassTermination::TermAll,
+            segmark: false,
+            is_terminated: index == last,
+            newly_significant: 0,
+            significant_before: 0,
+            length: cumulative_length - previous_length,
+            cumulative_length,
+            distortion_hint: 0,
+            mse_numerator: (captured.distortion - previous_distortion).max(0.0),
+        });
+        previous_length = cumulative_length;
+        previous_distortion = captured.distortion;
+    }
+    Ok(passes)
+}
+
+/// Annex D pass kind and bit plane for a zero-based pass index.
+fn pass_kind_and_plane(index: usize, top: u8) -> (t1::NativeTier1PassKind, u8) {
+    if index == 0 {
+        return (t1::NativeTier1PassKind::Cleanup, top);
+    }
+    let step = index - 1;
+    let kind = match step % 3 {
+        0 => t1::NativeTier1PassKind::SignificancePropagation,
+        1 => t1::NativeTier1PassKind::MagnitudeRefinement,
+        _ => t1::NativeTier1PassKind::Cleanup,
+    };
+    let drop = u8::try_from(step / 3).unwrap_or(u8::MAX);
+    (kind, top.saturating_sub(1).saturating_sub(drop))
 }
 
 /// Build the packet-frontier component tree from flat cursors and geometry.

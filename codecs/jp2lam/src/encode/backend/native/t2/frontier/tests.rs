@@ -785,3 +785,68 @@ fn near_cap_and_batch_rejections_roll_back_while_dirty() {
     let real = real_payload(&layouts, &selections, ProgressionOrder::Lrcp);
     assert_eq!(frontier.payload_len(), real.byte_len());
 }
+
+fn frontier_with_blocks(count: usize) -> FrontierPackets {
+    let blocks = (0..count)
+        .map(|index| (index / 100, (index % 8) as u8))
+        .collect();
+    FrontierPackets::new(
+        vec![vec![FrontierBand {
+            resolution: 0,
+            blocks,
+        }]],
+        ProgressionOrder::Lrcp,
+    )
+}
+
+#[test]
+fn ordered_large_batch_is_accepted() {
+    let count = 10_000;
+    let mut frontier = frontier_with_blocks(count);
+    let changes = (0..count)
+        .map(|id| {
+            (
+                id,
+                BlockChoice {
+                    passes: 1,
+                    bytes: 1,
+                },
+            )
+        })
+        .collect::<Vec<_>>();
+    assert!(frontier.try_batch(&changes, usize::MAX));
+    assert!(frontier.choices().iter().all(|choice| choice.passes == 1));
+}
+
+#[test]
+fn unordered_small_batch_is_accepted() {
+    let mut frontier = frontier_with_blocks(64);
+    let change = BlockChoice {
+        passes: 1,
+        bytes: 1,
+    };
+    let changes = [(5, change), (0, change), (7, change), (2, change)];
+    assert!(frontier.try_batch(&changes, usize::MAX));
+    for (id, _) in changes {
+        assert_eq!(frontier.choices()[id], change);
+    }
+}
+
+#[test]
+fn duplicate_batches_are_rejected_without_mutation() {
+    let mut frontier = frontier_with_blocks(64);
+    let before = frontier.choices().to_vec();
+    let change = BlockChoice {
+        passes: 1,
+        bytes: 1,
+    };
+    let duplicate_batches = [
+        vec![(3, change), (3, change)],                           // adjacent
+        vec![(0, change), (1, change), (0, change)],              // non-adjacent, unsorted
+        vec![(4, change), (5, change), (6, change), (4, change)], // sorted run then repeat
+    ];
+    for batch in duplicate_batches {
+        assert!(!frontier.try_batch(&batch, usize::MAX));
+        assert_eq!(frontier.choices(), before.as_slice());
+    }
+}

@@ -439,14 +439,38 @@ impl FrontierPackets {
         *total = if failed { usize::MAX } else { sum };
     }
 
-    fn apply_batch(&mut self, changes: &[(usize, BlockChoice)], cap: usize) -> bool {
-        for (position, &(id, choice)) in changes.iter().enumerate() {
+    /// Rejects out-of-range ids, unrepresentable choices and duplicate ids.
+    ///
+    /// The tile-wide allocator feeds strictly increasing ids, so that order is
+    /// checked in one pass with no allocation. Unordered groups (the capped
+    /// path's small batches) retain the pairwise check.
+    fn validate_batch(&self, changes: &[(usize, BlockChoice)]) -> bool {
+        let mut previous = None;
+        let mut sorted = true;
+        for &(id, choice) in changes {
             if id >= self.choices.len() || !choice.is_valid() {
                 return false;
             }
-            if changes[..position].iter().any(|&(other, _)| other == id) {
-                return false;
+            if let Some(previous) = previous {
+                if id == previous {
+                    return false;
+                }
+                sorted &= id > previous;
             }
+            previous = Some(id);
+        }
+        if sorted {
+            return true;
+        }
+        changes
+            .iter()
+            .enumerate()
+            .all(|(position, &(id, _))| changes[..position].iter().all(|&(other, _)| other != id))
+    }
+
+    fn apply_batch(&mut self, changes: &[(usize, BlockChoice)], cap: usize) -> bool {
+        if !self.validate_batch(changes) {
+            return false;
         }
         if changes.is_empty() {
             return self.total <= cap;
