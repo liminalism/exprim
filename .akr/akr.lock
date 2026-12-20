@@ -5,7 +5,7 @@ build {
     tool "akr 0.8.5"
     grammar "0.1"
     vocabulary "0.3"
-    source_graph "sha256:f65e644dd5b8e7f20c56c06686f8bb48897af246ce61ec9595645282adbfd798"
+    source_graph "sha256:527ecd470a216af1bda7f83ec6419b6642be101dd4354e7729bdb137169f8550"
 }
 
 source ".akr/project.akr" {
@@ -29,8 +29,8 @@ source ".akr/records/exprim/observations.akr" {
 }
 
 source ".akr/records/exprim/papercuts.akr" {
-    hash "sha256:293a696bbd76035a52e0b33ded07fe4a394d4c510da70ce3b77114c90f68cd7c"
-    records 55
+    hash "sha256:c14198a5d561044443a18e833a2c96b3c4d4955a2e3afacc22d7d03cdc202d95"
+    records 56
 }
 
 source ".akr/records/exprim/policies.akr" {
@@ -44,8 +44,8 @@ source ".akr/records/exprim/questions.akr" {
 }
 
 source ".akr/records/exprim/work.akr" {
-    hash "sha256:c3acb5cf7bcff5a70896c76fc2c4bc177bb59e34902c1aeabc8bff37114472c4"
-    records 46
+    hash "sha256:de4355bf98b7a0890ddf64f336451222b01a3569e12649ee59f71b04781f530e"
+    records 47
 }
 
 resolution @exprim.jbig2.ffi-facade/1 {
@@ -118,6 +118,12 @@ resolution @exprim.jp2.plane-pool/2 {
     slot supported_by
     to @exprim.jp2.buffer-pool-20261127/3
     hash "sha256:db9151514b9fd4fcbf32235995d220ada971622617828b3a7c91b49e57966e1a"
+}
+
+resolution @exprim.jp2.prepare-050/1 {
+    slot derived_from
+    to @exprim.jp2.lossy-encoder-parity/1
+    hash "sha256:8befd0ebd6318cff11cb12347771190e84dbf147dddf817b181cbce6b6a2207e"
 }
 
 resolution @exprim.jp2.progressive-rate-frontier/1 {
@@ -804,6 +810,11 @@ seal @exprim.papercut.a-targeted-rustfmt-check-on-the-encoder-changes/1 {
 seal @exprim.papercut.a-worker-request-returned-provider-error-with/1 {
     state verified
     hash "sha256:184189031c53dc81c79d6f7e5a15be2bdc1e678576bb2f2f4daca09f02f29f15"
+}
+
+seal @exprim.papercut.after-the-runtime-completed-a-long-benchmark/1 {
+    state verified
+    hash "sha256:86f572b56153b5bcfa4b7a13de0fb53f021dafff7c0e633cef213e09a27cd577"
 }
 
 seal @exprim.papercut.akr-build-cannot-refresh-jp2lam-evidence/1 {

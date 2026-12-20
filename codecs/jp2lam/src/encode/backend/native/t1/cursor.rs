@@ -59,13 +59,12 @@ impl LayerProjection<'_> {
 /// A committed pass endpoint captured for layered emission.
 ///
 /// `position` is the MQ write position at the pass boundary (no termination),
-/// and `distortion` is the cursor's cumulative raw distortion. Only layered
-/// QualityLambda encodes enable capture; single-layer encodes keep `None` and
-/// allocate nothing.
+/// and `distortion` is the cursor's cumulative raw distortion. Slope presets
+/// and geometric splits use this history for progressive output only.
 #[derive(Copy, Clone, Debug, Default, PartialEq)]
 pub(crate) struct CapturedPass {
     pub(crate) passes: u16,
-    pub(crate) position: usize,
+    pub(crate) position: u32,
     pub(crate) distortion: f64,
 }
 
@@ -77,7 +76,7 @@ impl CapturedPass {
     /// past a trailing `0xff` so the prefix ends on a byte the decoder's fill
     /// can follow. The final pass must use the terminated payload length.
     pub(crate) fn conservative_prefix_end(self, payload: &[u8], previous: usize) -> usize {
-        let mut end = (self.position + MQ_PASS_PENDING_BYTES)
+        let mut end = (self.position as usize + MQ_PASS_PENDING_BYTES)
             .min(payload.len())
             .max(previous);
         while end < payload.len() && payload[end - 1] == 0xff {
@@ -191,7 +190,6 @@ pub(crate) struct BlockCursor<'a> {
 
     /// Layered QualityLambda only: every pass included by a commit, in order.
     capture: Option<Vec<CapturedPass>>,
-    captured_passes: u16,
 }
 
 impl<'a> BlockCursor<'a> {
@@ -318,7 +316,6 @@ impl<'a> BlockCursor<'a> {
             pending_checkpoints: [None, None, None],
             pending_positions: [0; 3],
             capture: None,
-            captured_passes: 0,
         }
     }
 
@@ -403,7 +400,6 @@ impl<'a> BlockCursor<'a> {
         let magnitude = u64::from(self.magnitude_bitplanes);
         let full = if magnitude == 0 { 0 } else { 3 * magnitude - 2 };
         self.capture = Some(Vec::with_capacity(full as usize));
-        self.captured_passes = 0;
     }
 
     /// Take the captured pass endpoints, leaving the cursor uncaptured.
@@ -706,23 +702,19 @@ impl<'a> BlockCursor<'a> {
         // Layered mode records every pass the commit includes, not just the
         // accepted endpoint: committing the plane tail carries the earlier
         // MR/CL passes too. Positions are the untruncated MQ write positions.
-        // Single-layer commits skip this entirely, including the array copies.
+        // A commit consumes the entire pending prefix exactly once.
         if let Some(capture) = self.capture.as_mut() {
-            let endpoints = self.pending;
-            let positions = self.pending_positions;
-            let mut captured = self.captured_passes;
             for slot in 0..=index {
-                let point = endpoints[slot];
-                if point.passes > captured {
-                    capture.push(CapturedPass {
-                        passes: point.passes,
-                        position: positions[slot],
-                        distortion: point.distortion,
-                    });
-                    captured = point.passes;
-                }
+                let point = self.pending[slot];
+                debug_assert_eq!(capture.len() + 1, usize::from(point.passes));
+                // A Part 1 block has at most 4096 samples. Even at 32
+                // planes its MQ byte count fits comfortably in 32 bits.
+                capture.push(CapturedPass {
+                    passes: point.passes,
+                    position: self.pending_positions[slot] as u32,
+                    distortion: point.distortion,
+                });
             }
-            self.captured_passes = captured;
         }
 
         let remaining = self.pending_len - index - 1;

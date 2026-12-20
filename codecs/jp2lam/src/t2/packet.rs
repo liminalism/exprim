@@ -159,6 +159,11 @@ impl PacketSequence {
         self.packets.len()
     }
 
+    #[cfg(test)]
+    pub(crate) fn packet_lengths(&self) -> impl Iterator<Item = usize> + '_ {
+        self.packets.iter().map(Packet::byte_len)
+    }
+
     pub(crate) fn write_to(&self, out: &mut Vec<u8>) {
         for packet in &self.packets {
             packet.write_to(out);

@@ -1232,8 +1232,26 @@ impl NativeBackend {
             packets.finish(finish_wavefront_cursors(cursors))?
         } else {
             let mut packets = t2::LayeredPackets::new(components, order, layers.count());
+            let geometric = matches!(layers, LayerPlan::Geometric(_));
+            if geometric {
+                for cursor in &mut cursors {
+                    cursor.enable_layered_capture();
+                }
+            }
             wavefront::allocate_layers(&mut cursors, &weights, &mut packets, layers, cap, target)?;
-            packets.finish(finish_wavefront_cursors(cursors))?
+            if geometric && packets.needs_body_split(cap) {
+                let header_bytes = main_header_segments.iter().map(Vec::len).sum();
+                finish_captured_layers(
+                    &context,
+                    &geometry,
+                    packets,
+                    cursors,
+                    header_bytes,
+                    Some(cap),
+                )?
+            } else {
+                packets.finish(finish_wavefront_cursors(cursors))?
+            }
         };
         #[cfg(feature = "counters")]
         crate::encode::counters::record_wavefront_packet_finalization();
@@ -1440,8 +1458,13 @@ impl NativeBackend {
         }
         if context.plan.layer_plan.count() > 1 {
             wavefront::commit_quality(&mut cursors, &weights, target, &component_blocks, true)?;
+            let packets = t2::LayeredPackets::new(
+                components,
+                context.plan.progression_order,
+                context.plan.layer_plan.count(),
+            );
             let payload =
-                finish_quality_layers(context, &geometry, components, cursors, header_bytes)?;
+                finish_captured_layers(context, &geometry, packets, cursors, header_bytes, None)?;
             return wavefront_tile_part(tile.tile_index, payload);
         }
         let mut packets = t2::FrontierPackets::new(components, context.plan.progression_order);
@@ -4236,18 +4259,17 @@ fn scale_ll_weight(band: crate::plan::BandOrientation, weight: f64, ll_scale: f6
     f64::from((weight as f32) * (ll_scale as f32))
 }
 
-/// Group an already committed quality selection into nested prefixes. Only
+/// Group an already committed selection into nested prefixes. Only
 /// pass positions and cumulative distortion survive alongside the codewords.
-fn finish_quality_layers(
+fn finish_captured_layers(
     context: &EncodeContext<'_>,
     geometry: &[Vec<WavefrontBandGeometry>],
-    components: Vec<Vec<t2::FrontierBand>>,
+    mut packets: t2::LayeredPackets,
     mut cursors: Vec<t1::cursor::BlockCursor<'_>>,
     header_bytes: usize,
+    cap: Option<usize>,
 ) -> Result<crate::t2::TilePartPayload> {
     let plan = &context.plan;
-    let mut packets =
-        t2::LayeredPackets::new(components, plan.progression_order, plan.layer_plan.count());
     let mut captures = Vec::with_capacity(cursors.len());
     let mut counts = Vec::with_capacity(cursors.len());
     for cursor in &mut cursors {
@@ -4295,7 +4317,7 @@ fn finish_quality_layers(
         }
     }
     let layers = nested_layer_counts(&curves, counts, &targets)?;
-    packets.finish_captured(&layers, &captures, bodies)
+    packets.finish_captured(&layers, &captures, bodies, cap)
 }
 
 /// Terminate every cursor once, counting only bodies that actually emit bytes.
@@ -5811,6 +5833,45 @@ mod tests {
 
         assert_eq!(weight, 1.0);
         assert_eq!(weight_without_tile_origin, 0.25);
+    }
+
+    #[test]
+    fn underfilled_geometric_layers_follow_actual_codewords() {
+        use crate::model::{CodingOptions, QualityLayers, RateControl};
+        use crate::t2::TilePartPayload;
+
+        // The complete staircase costs less than one eighth of the cap.
+        // Scheduling every layer against that cap puts most of the image
+        // in layer zero, leaving too little for subsequent refinements.
+        let data: Vec<u8> = (0..512 * 512)
+            .map(|i| ((i % 512 / 64) * 25 + (i / 512 / 64) * 4) as u8)
+            .collect();
+        let image = Image::from_gray_bytes(512, 512, &data).unwrap();
+        let options = EncodeOptions {
+            rate_control: Some(RateControl::TargetBytes(131_072)),
+            coding: CodingOptions {
+                layers: QualityLayers::Count(4),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let context = EncodeContext::new(&image, &options).unwrap();
+        let (parts, _) = NativeBackend
+            .prepare_wavefront_codestream(&context)
+            .unwrap();
+        let TilePartPayload::PacketSequence(sequence) = &parts.tile_parts[0].payload else {
+            panic!("expected direct packets");
+        };
+        let bytes = sequence.byte_len();
+        assert!(bytes < 131_072 / 8);
+        let packets = usize::from(context.plan.num_resolutions);
+        assert_eq!(sequence.packet_count(), packets * 4);
+        for (index, fraction) in [0.125, 0.25, 0.5].into_iter().enumerate() {
+            let upto = packets * (index + 1);
+            let earlier: usize = sequence.packet_lengths().take(upto).sum();
+            let share = earlier as f64 / bytes as f64;
+            assert!((share - fraction).abs() < 0.06, "{share} vs {fraction}");
+        }
     }
 
     /// The layers below the final one must nest and sit near the geometric

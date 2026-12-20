@@ -82,6 +82,18 @@ record exprim.papercut.a-worker-request-returned-provider-error-with/1 : papercu
     created_at 2026-12-19
 }
 
+record exprim.papercut.after-the-runtime-completed-a-long-benchmark/1 : papercut {
+    title "After the runtime completed a long benchmark, exec hung beyond its…"
+    state verified
+    statement """
+        After the runtime completed a long benchmark, exec hung beyond its timeout while status showed IDLE and file downloads worked. Restarting the dedicated idle kernel restored execution without changing files on the VM.
+        """
+    observed_at git:9fc289589c801f64f6bb9f9730be115ad25cddc4
+    about "colab-cli"
+    author "codex"
+    created_at 2026-12-20
+}
+
 record exprim.papercut.akr-build-cannot-refresh-jp2lam-evidence/1 : papercut {
     title "AKR build cannot refresh jp2lam evidence because the furniture-outline…"
     state verified

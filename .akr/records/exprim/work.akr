@@ -415,6 +415,49 @@ record exprim.jp2.plane-pool/2 : work {
     author "dk"
 }
 
+record exprim.jp2.prepare-050/1 : work {
+    title "Prepare the jp2lam 0.5.0 minor release for the new lossy allocator"
+    state proposed
+    scope [
+        path "CHANGELOG.md",
+        path "CLAUDE.md",
+        path "Cargo.lock",
+        path "Cargo.toml",
+        path "agent/Cargo.lock",
+        path "apps/exprim-review/Cargo.lock",
+        path "cli/Cargo.toml",
+        path "codecs/jp2lam/CHANGELOG.md",
+        path "codecs/jp2lam/Cargo.toml",
+        path "codecs/jp2lam/README.md",
+        path "crates/exprim-core/Cargo.toml",
+        path "crates/exprim-prepress/Cargo.toml",
+        path "scripts/publish-0.5.0.ps1",
+        path "tools/pdfium-diff/Cargo.lock",
+        path "tools/pdfium-text-diff/Cargo.lock",
+        path "tools/render-bench/exprim/Cargo.lock",
+        path "tools/render-probe/probe/Cargo.lock"
+    ]
+    intent """
+        After the high-memory benchmark, bump jp2lam from 0.4.2 to 0.5.0. Align local consumers, publishing checks and documentation. Record rejected experiments, measurement boundaries and outstanding release gates. Keep registry publication and the wider engine release separate.
+        """
+    acceptance {
+        check report {
+            statement """
+                Preserve measurements from an isolated high-memory CPU runtime with reproducible tooling, failed approaches and known limitations.
+                """
+            method observation
+        }
+        check versions {
+            statement """
+                Confirm all jp2lam path constraints, tracked locks and packaging checks identify the new version. Verify the packaged crate, explicit memory limits and downstream compatibility.
+                """
+            method observation
+        }
+    }
+    derived_from [ @exprim.jp2.lossy-encoder-parity ]
+    author "dk"
+}
+
 record exprim.jp2.progressive-rate-frontier/1 : work {
     title "Continue exact-rate cursors across progressive quality layers"
     state proposed
@@ -432,7 +475,10 @@ record exprim.jp2.progressive-rate-frontier/1 : work {
         "Recounting all affected layers on every change doubled four-layer time versus a single layer. Bound tag-tree costs and segment fields, reserving exact recounts for tight budgets.",
         "The conservative reserve changed speculation on 24 of 30 fixtures. Recount only when a scheduling threshold is ambiguous. This restored all exact-pricing hashes.",
         "Across 360 capped four-layer encodes both workers agreed, no store was used and at most three passes remained pending. OpenJPEG decoded 7,110 progressive prefixes without warnings.",
-        "The smallest requested ratio prefixes can be below mandatory headers. Distinguish unchanged output there from a decoder warning and retain the empty layer."
+        "The smallest requested ratio prefixes can be below mandatory headers. Distinguish unchanged output there from a decoder warning and retain the empty layer.",
+        "A staircase used 79.6% of actual bytes in the first of four layers because its complete stream fit the first scheduled cap. Counted layers promise geometric spacing.",
+        "If spare bytes exceed one eighth of the body, split the retained passes by actual size and price the new headers before emission. Keep the original cuts if necessary.",
+        "Across 180 OpenJPEG prefixes on ramps and patterns, repeated reconstructions fell from 115 to 70. All remaining repeats came after pixel-exact reconstruction, without decoder warnings."
     ]
     acceptance {
         check prefix {

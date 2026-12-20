@@ -348,18 +348,27 @@ impl LayeredPackets {
         self.packets.iter_mut().map(|p| p.price(&self.cuts)).sum()
     }
 
-    /// The slope decision already committed every pass. Only split the
-    /// retained codewords at nested pass counts, with no rate transactions.
+    /// Geometric layers aim at fractions of the actual body. Scheduling
+    /// against the requested cap can miss the halfway point by more than
+    /// 1/16 of the body once the unused budget exceeds 1/8 of that body.
+    pub(crate) fn needs_body_split(&mut self, cap: usize) -> bool {
+        self.price.body != 0 && cap.saturating_sub(self.payload_len()) > self.price.body / 8
+    }
+
+    /// Split the retained codewords at nested pass counts. When the
+    /// selection has a hard cap, keep the original cuts until the new
+    /// headers are priced. Neither alternative changes the final bodies.
     pub(crate) fn finish_captured(
         mut self,
         counts: &[Vec<u16>],
         captures: &[Vec<CapturedPass>],
         bodies: Vec<Vec<u8>>,
+        cap: Option<usize>,
     ) -> Result<TilePartPayload> {
+        let original = cap.map(|limit| (limit, self.payload_len(), std::mem::take(&mut self.cuts)));
+        self.cuts
+            .resize_with(self.layers + 1, || vec![Cut::default(); bodies.len()]);
         for (layer, selected) in counts.iter().enumerate() {
-            if layer != 0 {
-                self.next_layer();
-            }
             for (id, &passes) in selected.iter().enumerate() {
                 let cut = if passes == 0 {
                     Cut::default()
@@ -369,13 +378,23 @@ impl LayeredPackets {
                     Cut {
                         passes,
                         bytes: pass.conservative_prefix_end(&bodies[id], previous),
-                        continuation: (pass.position + MQ_PASS_PENDING_BYTES) as u32,
+                        continuation: pass.position + MQ_PASS_PENDING_BYTES as u32,
                     }
                 };
                 self.cuts[layer + 1][id] = cut;
             }
         }
-        self.emit(bodies, None)
+        let price = original.map(|(limit, previous, cuts)| {
+            let headers: usize = self.packets.iter_mut().map(|p| p.price(&self.cuts)).sum();
+            let total = headers + self.price.body;
+            if total <= limit {
+                total
+            } else {
+                self.cuts = cuts;
+                previous
+            }
+        });
+        self.emit(bodies, price)
     }
 
     pub(crate) fn finish(mut self, bodies: Vec<Vec<u8>>) -> Result<TilePartPayload> {
