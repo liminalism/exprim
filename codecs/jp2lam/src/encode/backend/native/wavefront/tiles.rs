@@ -20,9 +20,16 @@ mod tests;
 /// Conservative ceiling on the aggregate working set of one multi-tile
 /// wavefront allocation.
 ///
-/// 512 MiB matches the order of the crate's working-memory floors and leaves
-/// room outside the estimate for rayon stacks and the caller's image buffers.
+/// 2 GiB on 64-bit hosts keeps 48–96 MP tiled RGB images (whose conservative
+/// `[u32; 4]` estimate reaches ~0.95–1.9 GiB even though compact `u16` columns
+/// halve live storage) on the single-pass wavefront instead of falling back to
+/// the much slower stored allocator, while still rejecting pathological
+/// tiny-tile explosions and gigapixel frames. 32-bit targets stay at 512 MiB.
+/// Callers needing a strict bound pass `ResourceLimits::max_working_memory`.
 /// It is an internal guard, not a public knob.
+#[cfg(target_pointer_width = "64")]
+pub(crate) const MULTI_TILE_WORKING_SET_CEILING: usize = 2 * 1024 * 1024 * 1024;
+#[cfg(not(target_pointer_width = "64"))]
 pub(crate) const MULTI_TILE_WORKING_SET_CEILING: usize = 512 * 1024 * 1024;
 
 /// Fixed per-cursor state.

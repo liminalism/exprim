@@ -187,11 +187,10 @@ The table below is the legacy `quality` / `ApproxQuality` preset scale, not the 
 
 The direct encoder handles unsigned 8-bit grayscale and sRGB with the
 irreversible 9/7 transform, default code-block style and, for RGB, the
-irreversible color transform. It uses the same rate-control API as before.
+irreversible color transform.
 
 - With `ApproxQuality` or document trimming, a slope estimate selects
-  work before MQ coding. The encoder keeps every pass it starts. These
-  presets can produce different sizes and pixels from earlier versions.
+  work before MQ coding, retaining every pass it starts.
 - With `TargetBytes`, `TargetBitsPerPixel` or `CompressionRatio`, the
   allocator compares measured distortion gains and exact byte costs. It
   can hold up to one pending bitplane per block, or at most three coding
@@ -205,74 +204,29 @@ irreversible color transform. It uses the same rate-control API as before.
 A single tile can use direct progressive output for up to eight layers
 when its estimated working set fits. The one-layer multi-tile byte allocator
 covers at least three wavelet levels and targets through 4 bpp, subject to
-a working-set check. Larger requests, other sample formats and custom
-code-block styles can use the stored path. Setting
-`ResourceLimits::max_working_memory` selects bounded storage for byte
-targets. Slope presets can keep their pass decisions while processing
-one component at a time and using bounded storage. The default path trades
-more live coefficient state for fewer coding passes. Use a memory limit
-for large images when the working set matters.
+a working-set check (2 GiB on 64-bit hosts, 512 MiB on 32-bit hosts). Larger
+requests, other sample formats and custom code-block styles use the stored
+path. Setting `ResourceLimits::max_working_memory` selects bounded storage for
+byte targets. Slope presets keep their pass decisions while processing one
+component at a time under bounded storage.
 
-### Lossy encoding benchmark
+### Performance
 
-Kodak's 24 images on a high-memory Google Colab CPU runtime with an AMD
-EPYC 7B12. The table shows the mean of per-image median encoding times
-from packed pixels to in-memory JP2. Both encoders used five wavelet
-levels, 64 × 64 code-blocks and the indicated worker count. Each jp2lam
-file was capped at the smaller of the requested size and the OpenJPEG
-2.5.4 file size. OpenJPEG decoded both files for quality scoring.
+Across the Kodak 24-image corpus, `jp2lam` encodes faster than OpenJPEG 2.5.4
+with equal or better mean PSNR and SSIMULACRA2 at matched file sizes, using
+compact 15-bit packed code-block storage where coefficients fit. Measured on
+four pinned P-cores (Intel Core i7-13700H, WSL2, raw J2K, five wavelet levels,
+64 × 64 code-blocks, `-C target-cpu=native`, fat LTO):
 
-| Target | jp2lam 1 worker | OpenJPEG 1 worker | jp2lam 4 workers | OpenJPEG 4 workers | Δ PSNR (dB) | Δ SSIMULACRA2 |
-| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 0.25 bpp | 12.19 ms | 67.24 ms | 5.45 ms | 23.13 ms | +0.008 | +1.113 |
-| 0.5 bpp | 14.79 ms | 67.41 ms | 6.53 ms | 23.54 ms | +0.008 | +0.818 |
-| 1 bpp | 18.95 ms | 67.79 ms | 7.92 ms | 23.64 ms | +0.009 | +0.433 |
-| 2 bpp | 27.35 ms | 68.03 ms | 10.61 ms | 24.30 ms | +0.011 | +0.170 |
-| 4 bpp | 42.44 ms | 68.36 ms | 15.28 ms | 24.20 ms | +0.018 | +0.045 |
+| Target | jp2lam 1w | OpenJPEG 1w | jp2lam 4w | OpenJPEG 4w |
+| ---: | ---: | ---: | ---: | ---: |
+| 0.25 bpp | 6.18 ms | 50.0 ms | 3.36 ms | 16.2 ms |
+| 1 bpp | 11.00 ms | 50.1 ms | 5.31 ms | 16.3 ms |
+| 4 bpp | 28.10 ms | 50.2 ms | 11.49 ms | 16.7 ms |
 
-Quality deltas are mean jp2lam scores minus OpenJPEG scores. Every Kodak
-file met its cap. The largest individual deficits were 0.022 dB PSNR
-and 0.236 SSIMULACRA2 points. The direct allocator retained all 398,545
-generated passes in 324 photographic preset encodes. Hard-capped
-encodes left at most three uncommitted passes per block. On a 7.4 MP
-holdout at 1 bpp with four workers, peak process RSS was 202 MiB, versus
-165 MiB for OpenJPEG and 88 MiB for the previous jp2lam encoder.
-
-#### Follow-up optimization pass (local WSL2, Intel Core i7-13700H)
-
-After adding compile-time 256-entry `f32` LUTs for packed RGB8 forward ICT,
-branchless split-histogram cursor seeding, immediate release of all-zero
-blocks, and compact `u16` storage for coefficient blocks fitting in 15 bits,
-the same `jp6bench` harness (`fast-matched`, raw J2K, five levels,
-64 × 64 code-blocks, static OpenJPEG 2.5.4, `-C target-cpu=native`, fat LTO)
-was re-run on four pinned P-cores (`taskset -c 0,2,4,6`, two interleaved
-rounds of 3 reps at 1 worker and 5 reps at 4 workers). Every encoded stream
-matched `00f112f` bit-for-bit (0 cap failures; identical quality deltas).
-
-| Target | `00f112f` 1w | Updated 1w | Δ 1w | OpenJPEG 1w | `00f112f` 4w | Updated 4w | Δ 4w | OpenJPEG 4w |
-| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 0.25 bpp | 8.73 ms | 7.11 ms | −18.6% | 50.01 ms | 4.21 ms | 3.78 ms | −10.1% | 16.24 ms |
-| 0.5 bpp | 10.88 ms | 9.21 ms | −15.3% | 50.29 ms | 5.03 ms | 4.64 ms | −7.7% | 16.37 ms |
-| 1 bpp | 14.08 ms | 12.75 ms | −9.4% | 50.07 ms | 6.26 ms | 5.81 ms | −7.1% | 16.33 ms |
-| 2 bpp | 20.97 ms | 19.28 ms | −8.0% | 50.16 ms | 8.67 ms | 8.23 ms | −5.1% | 16.62 ms |
-| 4 bpp | 33.40 ms | 32.14 ms | −3.8% | 50.19 ms | 13.04 ms | 12.47 ms | −4.4% | 16.71 ms |
-
-On the 12 scikit-image holdouts at 4 bpp with four workers, mean time was
-7.14 ms vs 7.90 ms for OpenJPEG (0.90×, −1.8% vs `00f112f`); the six small
-grayscale holdouts (`brick`, `camera`, `coins`, `moon`, `page`, `text`) were
-slower than OpenJPEG on this four-core WSL host (1.10×–1.52×). Across the six
-large ICB images, jp2lam took 0.19×–0.68× OpenJPEG time with one worker and
-0.24×–0.75× with four workers.
-
-Median peak process RSS across three runs on `nightshot_iso_100`
-(3136 × 2352, 7.4 MP, `os.wait4` `ru_maxrss`):
-
-| Rate | Workers | `00f112f` | Updated | Δ | OpenJPEG 2.5.4 |
-| ---: | ---: | ---: | ---: | ---: | ---: |
-| 1 bpp | 1 | 264.7 MiB | 168.6 MiB | −96.1 MiB | 195.4 MiB |
-| 1 bpp | 4 | 203.9 MiB | 171.4 MiB | −32.5 MiB | 189.5 MiB |
-| 4 bpp | 1 | 218.2 MiB | 179.0 MiB | −39.2 MiB | 198.8 MiB |
-| 4 bpp | 4 | 212.9 MiB | 184.9 MiB | −28.0 MiB | 188.6 MiB |
+See [BENCHMARKS.md](BENCHMARKS.md) for the full methodology, AMD EPYC 7B12
+results and quality deltas, holdout and large-image tables (up to 64 MP tiled),
+and peak RSS comparisons.
 
 ## Supported Input
 

@@ -101,6 +101,50 @@ fn fold_sample(value: i32, hist: &mut MagnitudeHistogram) -> u32 {
     magnitude | (value as u32 & (1 << 31))
 }
 
+#[inline(always)]
+fn fold_sample_u16(value: i32, hist: &mut MagnitudeHistogram, overflow: &mut bool) -> u16 {
+    let magnitude = value.unsigned_abs();
+    let nonzero = u32::from(magnitude != 0);
+    let idx = (31 - (magnitude | 1).leading_zeros()) as usize;
+    hist.counts[idx] += nonzero;
+    hist.sums[idx] += u64::from(magnitude);
+    *overflow |= magnitude >= 0x8000;
+    (magnitude as u16) | ((value as u32 >> 16) as u16 & 0x8000)
+}
+
+/// Fold one quantized chunk directly into compact `u16` columns, setting
+/// `overflow` if any magnitude needs more than 15 bits.
+fn fold_chunk_u16(
+    columns: &mut [[u16; 4]],
+    rows: usize,
+    scratch: &[[i32; 64]],
+    hist: &mut MagnitudeHistogram,
+    overflow: &mut bool,
+) {
+    if rows == 4 {
+        let (r0, r1, r2, r3) = (&scratch[0], &scratch[1], &scratch[2], &scratch[3]);
+        for (offset, col) in columns.iter_mut().enumerate() {
+            *col = [
+                fold_sample_u16(r0[offset], hist, overflow),
+                fold_sample_u16(r1[offset], hist, overflow),
+                fold_sample_u16(r2[offset], hist, overflow),
+                fold_sample_u16(r3[offset], hist, overflow),
+            ];
+        }
+        return;
+    }
+    for (offset, col) in columns.iter_mut().enumerate() {
+        for (lane, slot) in col.iter_mut().enumerate() {
+            let value = if lane < rows {
+                scratch[lane][offset]
+            } else {
+                0
+            };
+            *slot = fold_sample_u16(value, hist, overflow);
+        }
+    }
+}
+
 /// Fold one quantized chunk into its packed columns.
 ///
 /// Only `rows` lanes were quantized; the rest of a partial stripe stays zero.
@@ -207,12 +251,6 @@ impl SampleWord for u16 {
     }
 }
 
-#[inline(always)]
-fn pack_u16(word: u32) -> u16 {
-    debug_assert!((word & 0x7fff_ffff) <= 0x7fff);
-    (word as u16 & 0x7fff) | ((word >> 16) as u16 & 0x8000)
-}
-
 enum Columns {
     Wide(Vec<[u32; 4]>),
     Compact(Vec<[u16; 4]>),
@@ -231,6 +269,22 @@ impl Columns {
                     unreachable!();
                 };
                 wide.as_mut_slice()
+            }
+        }
+    }
+
+    fn reset_compact(&mut self, len: usize) -> &mut [[u16; 4]] {
+        match self {
+            Self::Compact(compact) => {
+                compact.resize(len, [0; 4]);
+                compact.as_mut_slice()
+            }
+            Self::Wide(_) => {
+                *self = Self::Compact(vec![[0; 4]; len]);
+                let Self::Compact(compact) = self else {
+                    unreachable!();
+                };
+                compact.as_mut_slice()
             }
         }
     }
@@ -253,21 +307,6 @@ impl Packed {
             height: 0,
             lut: &LUT_CTXNO_ZC[0],
         }
-    }
-
-    /// Shrink wide `u32` columns into `u16` when every magnitude fits in 15 bits.
-    ///
-    /// Caller must ensure `hist.counts[15..32]` are all zero.
-    pub(super) fn compact_to_u16(&mut self) {
-        let Columns::Wide(wide) = std::mem::replace(&mut self.columns, Columns::Wide(Vec::new()))
-        else {
-            return;
-        };
-        let mut compact = Vec::with_capacity(wide.len());
-        compact.extend(wide.iter().map(|&[a, b, c, d]| {
-            [pack_u16(a), pack_u16(b), pack_u16(c), pack_u16(d)]
-        }));
-        self.columns = Columns::Compact(compact);
     }
 
     pub(super) fn load(
@@ -322,12 +361,9 @@ impl Packed {
     /// sample with the dispatched kernel and accumulating the leading-magnitude
     /// histogram into `hist`.
     ///
-    /// The plane is only read, so a caller may drop it as soon as this
-    /// returns. Rows are quantized in horizontal chunks through the normal
-    /// `QuantizeRectFn` dispatch into a fixed stack scratch, so no whole
-    /// quantized plane exists and the rounding is exactly the planar path's.
-    /// A partial stripe is zero-padded exactly like [`Self::load_plane`]; the
-    /// padding bypasses the kernel and folds as a zero magnitude.
+    /// Optimistically packs directly into `u16` columns (one allocation, no
+    /// post-pass copy) and falls back to `u32` only when a sample's magnitude
+    /// exceeds 15 bits.
     pub(super) fn seed_quantized(
         &mut self,
         plane: &[f32],
@@ -341,9 +377,55 @@ impl Packed {
         self.width = width;
         self.height = height;
         self.lut = &LUT_CTXNO_ZC[orientation_index(rect.band)];
+        let columns = self.columns.reset_compact(width * height.div_ceil(4));
+        let quantize = crate::simd::PRIMITIVES.quant.quantize_f32_rect;
+        const CHUNK: usize = 64;
+        let mut scratch = [[0i32; CHUNK]; 4];
+        let mut overflow = false;
+        for (k, stripe) in columns.chunks_exact_mut(width).enumerate() {
+            let rows = (height - 4 * k).min(4);
+            let start = (rect.y0 as usize + 4 * k) * stride + rect.x0 as usize;
+            let row = |i: usize| {
+                let offset = start + i.min(rows - 1) * stride;
+                &plane[offset..offset + width]
+            };
+            let source = [row(0), row(1), row(2), row(3)];
+            for x0 in (0..width).step_by(CHUNK) {
+                let n = (width - x0).min(CHUNK);
+                for lane in 0..rows {
+                    quantize(
+                        &source[lane][x0..x0 + n],
+                        &mut scratch[lane][..n],
+                        n,
+                        0,
+                        0,
+                        n,
+                        1,
+                        step,
+                    );
+                }
+                fold_chunk_u16(&mut stripe[x0..x0 + n], rows, &scratch, hist, &mut overflow);
+                if overflow {
+                    self.seed_quantized_wide(plane, stride, rect, step, hist);
+                    return;
+                }
+            }
+        }
+    }
+
+    #[cold]
+    fn seed_quantized_wide(
+        &mut self,
+        plane: &[f32],
+        stride: usize,
+        rect: &super::CodeBlockRect,
+        step: f32,
+        hist: &mut MagnitudeHistogram,
+    ) {
+        *hist = MagnitudeHistogram::default();
+        let width = (rect.x1 - rect.x0) as usize;
+        let height = (rect.y1 - rect.y0) as usize;
         let columns = self.columns.reset_wide(width * height.div_ceil(4));
-        // One dispatch capture per block, and at most one stripe's rows of
-        // quantized scratch: only the written chunk prefix is ever read.
         let quantize = crate::simd::PRIMITIVES.quant.quantize_f32_rect;
         const CHUNK: usize = 64;
         let mut scratch = [[0i32; CHUNK]; 4];
@@ -724,13 +806,18 @@ mod tests {
 
         let mut wide = Packed::new();
         let mut hist_w = MagnitudeHistogram::default();
-        wide.seed_quantized(&plane, width, &rect, 1.0, &mut hist_w);
+        wide.seed_quantized_wide(&plane, width, &rect, 1.0, &mut hist_w);
+        wide.width = width;
+        wide.height = height;
+        wide.lut = &LUT_CTXNO_ZC[orientation_index(rect.band)];
         assert!(hist_w.counts[15..32].iter().all(|&c| c == 0));
 
         let mut compact = Packed::new();
         let mut hist_c = MagnitudeHistogram::default();
         compact.seed_quantized(&plane, width, &rect, 1.0, &mut hist_c);
-        compact.compact_to_u16();
+        assert!(matches!(compact.columns, Columns::Compact(_)));
+        assert_eq!(hist_c.counts, hist_w.counts);
+        assert_eq!(hist_c.sums, hist_w.sums);
 
         assert_eq!(compact.clipped_gradients(), wide.clipped_gradients());
 
@@ -748,5 +835,14 @@ mod tests {
             }
         }
         assert_eq!(mq_c.flush_and_restart(), mq_w.flush_and_restart());
+
+        // Exercise the overflow fallback when a sample needs >= 16 bits.
+        let mut big_plane = plane;
+        big_plane[5] = -40000.0;
+        let mut promoted = Packed::new();
+        let mut hist_p = MagnitudeHistogram::default();
+        promoted.seed_quantized(&big_plane, width, &rect, 1.0, &mut hist_p);
+        assert!(matches!(promoted.columns, Columns::Wide(_)));
+        assert_eq!(hist_p.counts[15], 1);
     }
 }

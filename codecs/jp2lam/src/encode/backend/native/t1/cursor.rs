@@ -264,21 +264,15 @@ impl<'a> BlockCursor<'a> {
                 Some(end) if stride >= rect.x1 as usize && plane.len() >= end => {
                     let mut hist = super::packed::MagnitudeHistogram::default();
                     packed.seed_quantized(plane, stride, &rect, step, &mut hist);
-                    let mut highest = None;
+                    let mut any_nonzero = hist.counts[31] != 0;
                     for i in 0..31 {
                         bins[i].count = hist.counts[i];
                         bins[i].sum = hist.sums[i];
-                        if hist.counts[i] != 0 {
-                            highest = Some(i + 1);
-                        }
+                        any_nonzero |= hist.counts[i] != 0;
                     }
                     unavailable = hist.counts[31] != 0;
-                    if !unavailable {
-                        match highest {
-                            None => packed = Packed::new(),
-                            Some(bits) if bits <= 15 => packed.compact_to_u16(),
-                            Some(_) => {}
-                        }
+                    if !any_nonzero {
+                        packed = Packed::new();
                     }
                 }
                 _ => invalid = true,

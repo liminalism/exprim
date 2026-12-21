@@ -112,3 +112,19 @@ fn minimum_packet_bytes_counts_empty_headers() {
     assert_eq!(minimum_packet_bytes(1, 1, 0), Some(1));
     assert_eq!(minimum_packet_bytes(usize::MAX, 2, 0), None);
 }
+
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn tiled_48mp_fits_multi_tile_ceiling() {
+    // 8000x6000 RGB in 2048x2048 tiles (12 tiles, ~35,865 64x64 code blocks)
+    // at 1 bpp (~6 MiB payload) should stay on the single-pass multi-tile path.
+    let mut summary = GeometrySummary::default();
+    for _ in 0..35_865 {
+        summary.add_block(64, 64).expect("block");
+    }
+    let estimate = summary.estimate(12, 6 * 1024 * 1024).expect("estimate");
+    assert!(
+        estimate <= MULTI_TILE_WORKING_SET_CEILING,
+        "48 MP tiled estimate {estimate} exceeded ceiling {MULTI_TILE_WORKING_SET_CEILING}"
+    );
+}

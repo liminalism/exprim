@@ -10,9 +10,10 @@ pub(super) fn transform<T: Copy + Default>(
     lift: impl Fn(&mut [T], &mut [T], usize, bool),
 ) {
     // Reuse one buffer for a band of columns or one row. Bound the band
-    // to 256 KiB for 32-bit samples, except when a single line is longer.
+    // to 1 MiB for 32-bit samples (so tall images keep cache-line-wide strips
+    // instead of 10-column slivers), except when a single line is longer.
     let height = steps[0].1;
-    let columns = (65536 / height).clamp(1, 128).min(stride.div_ceil(2));
+    let columns = (262_144 / height).clamp(16, 128).min(stride.div_ceil(2));
     let mut scratch = vec![T::default(); (height * columns).max(stride)];
     crate::encode::counters::record_dwt_scratch(std::mem::size_of_val(&scratch[..]));
 
@@ -36,8 +37,7 @@ pub(super) fn transform<T: Copy + Default>(
         let line = &mut scratch[..w];
         for row in data.chunks_exact_mut(stride).take(h) {
             let (low, high) = line.split_at_mut((w + usize::from(x_even)) / 2);
-            gather_samples(&row[..w], low, !x_even);
-            gather_samples(&row[..w], high, x_even);
+            split_samples(&row[..w], low, high, x_even);
             lift(low, high, 1, x_even);
             row[..w].copy_from_slice(line);
         }
@@ -53,12 +53,26 @@ fn gather_rows<T: Copy>(data: &[T], stride: usize, rows: &mut [T], pitch: usize,
 }
 
 #[inline]
-fn gather_samples<T: Copy>(row: &[T], dst: &mut [T], odd: bool) {
-    for (v, &sample) in dst
-        .iter_mut()
-        .zip(row[usize::from(odd)..].iter().step_by(2))
-    {
-        *v = sample;
+fn split_samples<T: Copy>(row: &[T], low: &mut [T], high: &mut [T], x_even: bool) {
+    if x_even {
+        let (pairs, rem) = row.as_chunks::<2>();
+        for ((&[l, h], lo), hi) in pairs.iter().zip(low.iter_mut()).zip(high.iter_mut()) {
+            *lo = l;
+            *hi = h;
+        }
+        if let Some(&l) = rem.first() {
+            low[pairs.len()] = l;
+        }
+    } else {
+        high[0] = row[0];
+        let (pairs, rem) = row[1..].as_chunks::<2>();
+        for ((&[l, h], lo), hi) in pairs.iter().zip(low.iter_mut()).zip(high[1..].iter_mut()) {
+            *lo = l;
+            *hi = h;
+        }
+        if let Some(&l) = rem.first() {
+            low[pairs.len()] = l;
+        }
     }
 }
 
@@ -108,11 +122,26 @@ pub(super) fn lift_97(low: &mut [f32], high: &mut [f32], pitch: usize, even: boo
             super::stream97::lift_row(out, left, right, update, kernel);
         });
     }
-    for x in low {
-        *x *= INV_K;
+    scale_f32(low, INV_K);
+    scale_f32(high, K);
+}
+
+#[inline]
+fn scale_f32(slice: &mut [f32], factor: f32) {
+    #[cfg(feature = "simd")]
+    {
+        let factor_v = wide::f32x8::splat(factor);
+        let (chunks, rem) = slice.as_chunks_mut::<8>();
+        for chunk in chunks {
+            *chunk = (wide::f32x8::new(*chunk) * factor_v).to_array();
+        }
+        for x in rem {
+            *x *= factor;
+        }
     }
-    for x in high {
-        *x *= K;
+    #[cfg(not(feature = "simd"))]
+    for x in slice {
+        *x *= factor;
     }
 }
 
