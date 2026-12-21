@@ -119,6 +119,8 @@ Kodak one-worker means were 12.19, 14.79, 18.95, 27.35 and 42.44 ms at 0.25, 0.5
 
 **supported_by** `@exprim.evidence.jp2lam-colab-rdo/1` · **derived_from** `@exprim.jp2.lossy-encoder-parity/1`
 
+> **Stale** — `watches "codecs/jp2lam/src/encode/**"` was matched by `54b480d6`, which touched `codecs/jp2lam/src/encode/backend/native/t1/cursor.rs`. See [REVIEW-REQUIRED.md](REVIEW-REQUIRED.md#matched-lossy-encoding-throughput-and-quality-on-colab).
+
 ### Tier-1 and MQ dominate the remaining Kodak encoder work
 
 `verified` · `@exprim.jp2.kodak-encoder-hotspots/2` · scope `path "codecs/jp2lam/src/**"`
@@ -156,6 +158,8 @@ A terminal MQ flush can shrink by a byte. Earlier layer cuts require continuatio
 A fused three-plane input transform spent more time initializing and synchronizing planes. Retaining both planar and packed coefficients raised memory. Grouping work by estimated MQ cost, alternate shift or exchange selection, split byte-out and stripe candidate masks had mixed results. Pulling midpoint distances out of the inner loop kept 4,032 files identical but slowed four-worker 4 bpp by 5%. Re-evaluate only against a new CPU profile and full matched-size checks.
 
 **derived_from** `@exprim.jp2.single-pass-rdo/1`
+
+> **Stale** — `watches "codecs/jp2lam/src/encode/backend/native/**"` was matched by `54b480d6`, which touched `codecs/jp2lam/src/encode/backend/native/t1/cursor.rs`. See [REVIEW-REQUIRED.md](REVIEW-REQUIRED.md#rejected-lossy-jpeg-2000-rate-allocation-and-tier-1-experiments).
 
 ### Peak memory after the 2026-11-20 fixes, same fixtures and method as the audit
 

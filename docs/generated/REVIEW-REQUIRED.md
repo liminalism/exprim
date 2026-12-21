@@ -7,7 +7,7 @@
 
 What should not be trusted without re-checking: records the build flagged `stale` or `at_risk`. Neither flag means a record is wrong (D-003); both mean look at it. This view is generated on every successful build, including one that exits 0 with a long queue (D-024). An empty file on an active project is more often a sign the `watches` globs are wrong than a sign the knowledge is perfect.
 
-## Stale (11)
+## Stale (13)
 
 ### Tier-1 and MQ dominate the remaining Kodak encoder work
 
@@ -32,6 +32,18 @@ What should not be trusted without re-checking: records the build flagged `stale
 `verified` · `@exprim.renderer.attribution-20261110/4` · observation · **stale** · [Where CPU render time goes on dense vectors, tables and text (G0)](CURRENT-STATE.md#where-cpu-render-time-goes-on-dense-vectors-tables-and-text-g0)
 
 **Cause** — `watches "crates/exprim-core/src/render_cpu/**"` was matched by `315f99aa`, which touched `crates/exprim-core/src/render_cpu/kernels.rs`.
+
+### Matched lossy encoding throughput and quality on Colab
+
+`verified` · `@exprim.jp2.colab-rdo-throughput/1` · observation · **stale** · [Matched lossy encoding throughput and quality on Colab](CURRENT-STATE.md#matched-lossy-encoding-throughput-and-quality-on-colab)
+
+**Cause** — `watches "codecs/jp2lam/src/encode/**"` was matched by `54b480d6`, which touched `codecs/jp2lam/src/encode/backend/native/t1/cursor.rs`.
+
+### Rejected lossy JPEG 2000 rate allocation and Tier-1 experiments
+
+`verified` · `@exprim.jp2.rdo-rejected-optimizations/1` · observation · **stale** · [Rejected lossy JPEG 2000 rate allocation and Tier-1 experiments](CURRENT-STATE.md#rejected-lossy-jpeg-2000-rate-allocation-and-tier-1-experiments)
+
+**Cause** — `watches "codecs/jp2lam/src/encode/backend/native/**"` was matched by `54b480d6`, which touched `codecs/jp2lam/src/encode/backend/native/t1/cursor.rs`.
 
 ### Peak memory after the 2026-11-20 fixes, same fixtures and method as the audit
 
