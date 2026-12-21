@@ -238,6 +238,42 @@ encodes left at most three uncommitted passes per block. On a 7.4 MP
 holdout at 1 bpp with four workers, peak process RSS was 202 MiB, versus
 165 MiB for OpenJPEG and 88 MiB for the previous jp2lam encoder.
 
+#### Follow-up optimization pass (local WSL2, Intel Core i7-13700H)
+
+After adding compile-time 256-entry `f32` LUTs for packed RGB8 forward ICT,
+branchless split-histogram cursor seeding, immediate release of all-zero
+blocks, and compact `u16` storage for coefficient blocks fitting in 15 bits,
+the same `jp6bench` harness (`fast-matched`, raw J2K, five levels,
+64 × 64 code-blocks, static OpenJPEG 2.5.4, `-C target-cpu=native`, fat LTO)
+was re-run on four pinned P-cores (`taskset -c 0,2,4,6`, two interleaved
+rounds of 3 reps at 1 worker and 5 reps at 4 workers). Every encoded stream
+matched `00f112f` bit-for-bit (0 cap failures; identical quality deltas).
+
+| Target | `00f112f` 1w | Updated 1w | Δ 1w | OpenJPEG 1w | `00f112f` 4w | Updated 4w | Δ 4w | OpenJPEG 4w |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0.25 bpp | 8.73 ms | 7.11 ms | −18.6% | 50.01 ms | 4.21 ms | 3.78 ms | −10.1% | 16.24 ms |
+| 0.5 bpp | 10.88 ms | 9.21 ms | −15.3% | 50.29 ms | 5.03 ms | 4.64 ms | −7.7% | 16.37 ms |
+| 1 bpp | 14.08 ms | 12.75 ms | −9.4% | 50.07 ms | 6.26 ms | 5.81 ms | −7.1% | 16.33 ms |
+| 2 bpp | 20.97 ms | 19.28 ms | −8.0% | 50.16 ms | 8.67 ms | 8.23 ms | −5.1% | 16.62 ms |
+| 4 bpp | 33.40 ms | 32.14 ms | −3.8% | 50.19 ms | 13.04 ms | 12.47 ms | −4.4% | 16.71 ms |
+
+On the 12 scikit-image holdouts at 4 bpp with four workers, mean time was
+7.14 ms vs 7.90 ms for OpenJPEG (0.90×, −1.8% vs `00f112f`); the six small
+grayscale holdouts (`brick`, `camera`, `coins`, `moon`, `page`, `text`) were
+slower than OpenJPEG on this four-core WSL host (1.10×–1.52×). Across the six
+large ICB images, jp2lam took 0.19×–0.68× OpenJPEG time with one worker and
+0.24×–0.75× with four workers.
+
+Median peak process RSS across three runs on `nightshot_iso_100`
+(3136 × 2352, 7.4 MP, `os.wait4` `ru_maxrss`):
+
+| Rate | Workers | `00f112f` | Updated | Δ | OpenJPEG 2.5.4 |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 bpp | 1 | 264.7 MiB | 168.6 MiB | −96.1 MiB | 195.4 MiB |
+| 1 bpp | 4 | 203.9 MiB | 171.4 MiB | −32.5 MiB | 189.5 MiB |
+| 4 bpp | 1 | 218.2 MiB | 179.0 MiB | −39.2 MiB | 198.8 MiB |
+| 4 bpp | 4 | 212.9 MiB | 184.9 MiB | −28.0 MiB | 188.6 MiB |
+
 ## Supported Input
 
 Encoder input:

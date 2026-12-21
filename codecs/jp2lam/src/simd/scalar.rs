@@ -171,6 +171,66 @@ pub(crate) fn level_shift_i32(input: &[i32], shift: i32, out: &mut [i32]) {
     }
 }
 
+const fn build_ict_lut(coeff: f32) -> [f32; 256] {
+    let mut lut = [0.0f32; 256];
+    let mut i = 0;
+    while i < 256 {
+        lut[i] = coeff * ((i as i32 - 128) as f32);
+        i += 1;
+    }
+    lut
+}
+
+const fn build_neg_ict_lut(coeff: f32) -> [f32; 256] {
+    let mut lut = [0.0f32; 256];
+    let mut i = 0;
+    while i < 256 {
+        lut[i] = -(coeff * ((i as i32 - 128) as f32));
+        i += 1;
+    }
+    lut
+}
+
+const ICT_Y_R: [f32; 256] = build_ict_lut(0.299f32);
+const ICT_Y_G: [f32; 256] = build_ict_lut(0.587f32);
+const ICT_Y_B: [f32; 256] = build_ict_lut(0.114f32);
+const ICT_CB_R: [f32; 256] = build_ict_lut(-0.168_75f32);
+const ICT_CB_G: [f32; 256] = build_ict_lut(-0.331_26f32);
+const ICT_CB_B: [f32; 256] = build_ict_lut(0.5f32);
+const ICT_CR_R: [f32; 256] = build_ict_lut(0.5f32);
+const ICT_CR_G: [f32; 256] = build_neg_ict_lut(0.418_69f32);
+const ICT_CR_B: [f32; 256] = build_neg_ict_lut(0.081_31f32);
+
+/// Forward ICT for packed 8-bit RGB rows (Annex G.1 + G.3).
+///
+/// Uses compile-time 256-entry `f32` tables so each pixel avoids `u8 -> i32 -> f32`
+/// conversions, multiplies, and component branches while preserving the exact
+/// IEEE-754 rounding of [`forward_ict_sample`].
+pub(crate) fn forward_ict_packed_rgb8(
+    bytes: &[u8],
+    pitch: usize,
+    row_len: usize,
+    height: usize,
+    component_index: usize,
+) -> Vec<f32> {
+    let (lr, lg, lb) = match component_index {
+        0 => (&ICT_Y_R, &ICT_Y_G, &ICT_Y_B),
+        1 => (&ICT_CB_R, &ICT_CB_G, &ICT_CB_B),
+        2 => (&ICT_CR_R, &ICT_CR_G, &ICT_CR_B),
+        _ => unreachable!("ICT only has components 0..2"),
+    };
+    let mut out = Vec::with_capacity(row_len / 3 * height);
+    for row in bytes.chunks(pitch) {
+        let (pixels, _) = row[..row_len].as_chunks::<3>();
+        out.extend(
+            pixels
+                .iter()
+                .map(|&[r, g, b]| (lr[usize::from(r)] + lg[usize::from(g)]) + lb[usize::from(b)]),
+        );
+    }
+    out
+}
+
 #[inline]
 pub(crate) fn forward_ict_sample(rf: f32, gf: f32, bf: f32, component_index: usize) -> f32 {
     match component_index {
@@ -283,5 +343,43 @@ mod tests {
         let mut out = [0.0; 5];
         dequantize_i32_rect(&input, &mut out, 5, 0, 0, 5, 1, 0.5);
         assert_eq!(out, [-1.25, -0.75, 0.0, 0.75, 1.25]);
+    }
+
+    #[test]
+    fn packed_rgb8_forward_ict_matches_scalar_bits() {
+        // Cover every byte value in every channel plus odd-pitch rows.
+        let width = 256usize;
+        let height = 3usize;
+        let row_len = width * 3;
+        let pitch = row_len + 5;
+        let mut bytes = vec![0xaa; pitch * height];
+        for y in 0..height {
+            for x in 0..width {
+                let offset = y * pitch + x * 3;
+                bytes[offset] = x as u8;
+                bytes[offset + 1] = ((x * 7 + y * 53) & 0xff) as u8;
+                bytes[offset + 2] = ((255 - x + y * 97) & 0xff) as u8;
+            }
+        }
+        for component in 0..3 {
+            let actual = forward_ict_packed_rgb8(&bytes, pitch, row_len, height, component);
+            assert_eq!(actual.len(), width * height);
+            for y in 0..height {
+                for x in 0..width {
+                    let offset = y * pitch + x * 3;
+                    let expected = forward_ict_sample(
+                        (i32::from(bytes[offset]) - 128) as f32,
+                        (i32::from(bytes[offset + 1]) - 128) as f32,
+                        (i32::from(bytes[offset + 2]) - 128) as f32,
+                        component,
+                    );
+                    assert_eq!(
+                        actual[y * width + x].to_bits(),
+                        expected.to_bits(),
+                        "component={component} x={x} y={y}"
+                    );
+                }
+            }
+        }
     }
 }

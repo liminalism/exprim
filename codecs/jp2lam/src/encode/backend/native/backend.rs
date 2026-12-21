@@ -2325,14 +2325,7 @@ impl<'a> IctTileInputs<'a> {
             )));
         }
         match self {
-            Self::Packed(rgb) => Ok(rgb.transform(|r, g, b| {
-                crate::simd::scalar::forward_ict_sample(
-                    r as f32,
-                    g as f32,
-                    b as f32,
-                    component_index,
-                )
-            })),
+            Self::Packed(rgb) => Ok(rgb.forward_ict(component_index)),
             Self::Planar {
                 r,
                 g,

@@ -262,9 +262,24 @@ impl<'a> BlockCursor<'a> {
             let end = (rect.y1 as usize).checked_mul(stride);
             match end {
                 Some(end) if stride >= rect.x1 as usize && plane.len() >= end => {
-                    packed.seed_quantized(plane, stride, &rect, step, |magnitude| {
-                        accumulate_magnitude(&mut bins, magnitude, &mut unavailable);
-                    });
+                    let mut hist = super::packed::MagnitudeHistogram::default();
+                    packed.seed_quantized(plane, stride, &rect, step, &mut hist);
+                    let mut highest = None;
+                    for i in 0..31 {
+                        bins[i].count = hist.counts[i];
+                        bins[i].sum = hist.sums[i];
+                        if hist.counts[i] != 0 {
+                            highest = Some(i + 1);
+                        }
+                    }
+                    unavailable = hist.counts[31] != 0;
+                    if !unavailable {
+                        match highest {
+                            None => packed = Packed::new(),
+                            Some(bits) if bits <= 15 => packed.compact_to_u16(),
+                            Some(_) => {}
+                        }
+                    }
                 }
                 _ => invalid = true,
             }

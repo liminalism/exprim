@@ -72,6 +72,35 @@ fn gather_samples<const STATS: bool>(
     }
 }
 
+/// Split leading-magnitude histogram accumulated during [`Packed::seed_quantized`].
+///
+/// Separate `counts` and `sums` avoid the 16-byte `MagnitudeBin` stride in the
+/// inner loop. Index `31` records `|i32::MIN|` so the branchless update needs
+/// neither a zero check nor a 32-bit overflow check per sample.
+pub(super) struct MagnitudeHistogram {
+    pub(super) counts: [u32; 32],
+    pub(super) sums: [u64; 32],
+}
+
+impl Default for MagnitudeHistogram {
+    fn default() -> Self {
+        Self {
+            counts: [0; 32],
+            sums: [0; 32],
+        }
+    }
+}
+
+#[inline(always)]
+fn fold_sample(value: i32, hist: &mut MagnitudeHistogram) -> u32 {
+    let magnitude = value.unsigned_abs();
+    let nonzero = u32::from(magnitude != 0);
+    let idx = (31 - (magnitude | 1).leading_zeros()) as usize;
+    hist.counts[idx] += nonzero;
+    hist.sums[idx] += u64::from(magnitude);
+    magnitude | (value as u32 & (1 << 31))
+}
+
 /// Fold one quantized chunk into its packed columns.
 ///
 /// Only `rows` lanes were quantized; the rest of a partial stripe stays zero.
@@ -79,8 +108,20 @@ fn fold_chunk(
     columns: &mut [[u32; 4]],
     rows: usize,
     scratch: &[[i32; 64]],
-    fold: &mut impl FnMut(u32),
+    hist: &mut MagnitudeHistogram,
 ) {
+    if rows == 4 {
+        let (r0, r1, r2, r3) = (&scratch[0], &scratch[1], &scratch[2], &scratch[3]);
+        for (offset, col) in columns.iter_mut().enumerate() {
+            *col = [
+                fold_sample(r0[offset], hist),
+                fold_sample(r1[offset], hist),
+                fold_sample(r2[offset], hist),
+                fold_sample(r3[offset], hist),
+            ];
+        }
+        return;
+    }
     for (offset, col) in columns.iter_mut().enumerate() {
         for (lane, slot) in col.iter_mut().enumerate() {
             let value = if lane < rows {
@@ -88,9 +129,7 @@ fn fold_chunk(
             } else {
                 0
             };
-            let magnitude = value.unsigned_abs();
-            fold(magnitude);
-            *slot = magnitude | (value as u32 & (1 << 31));
+            *slot = fold_sample(value, hist);
         }
     }
 }
@@ -105,8 +144,100 @@ fn signed_coefficient(lane: u32) -> i32 {
     }
 }
 
+/// Sign-magnitude column word stored by [`Packed`].
+///
+/// Most lossy 8-bit blocks have magnitudes well below `2^15`, so packing
+/// them into `u16` (sign in bit 15, magnitude in bits `0..=14`) halves live
+/// cursor coefficient storage and Tier-1 cache pressure. Blocks with any
+/// magnitude `>= 2^15` stay in `u32` (sign in bit 31).
+trait SampleWord: Copy {
+    fn mag(self) -> u32;
+    fn sign(self) -> u32;
+    fn bit_set(self, one: u32) -> bool;
+    fn any_bit_set(col: &[Self; 4], one: u32) -> bool;
+    fn signed(self) -> i32;
+}
+
+impl SampleWord for u32 {
+    #[inline(always)]
+    fn mag(self) -> u32 {
+        self & 0x7fff_ffff
+    }
+    #[inline(always)]
+    fn sign(self) -> u32 {
+        self >> 31
+    }
+    #[inline(always)]
+    fn bit_set(self, one: u32) -> bool {
+        self & one != 0
+    }
+    #[inline(always)]
+    fn any_bit_set(col: &[Self; 4], one: u32) -> bool {
+        (col[0] | col[1] | col[2] | col[3]) & one != 0
+    }
+    #[inline(always)]
+    fn signed(self) -> i32 {
+        signed_coefficient(self)
+    }
+}
+
+impl SampleWord for u16 {
+    #[inline(always)]
+    fn mag(self) -> u32 {
+        u32::from(self & 0x7fff)
+    }
+    #[inline(always)]
+    fn sign(self) -> u32 {
+        u32::from(self >> 15)
+    }
+    #[inline(always)]
+    fn bit_set(self, one: u32) -> bool {
+        debug_assert!(one <= (1 << 14));
+        (u32::from(self) & one) != 0
+    }
+    #[inline(always)]
+    fn any_bit_set(col: &[Self; 4], one: u32) -> bool {
+        debug_assert!(one <= (1 << 14));
+        (u32::from(col[0] | col[1] | col[2] | col[3]) & one) != 0
+    }
+    #[inline(always)]
+    fn signed(self) -> i32 {
+        let mag = (self & 0x7fff) as i32;
+        if self & 0x8000 != 0 { -mag } else { mag }
+    }
+}
+
+#[inline(always)]
+fn pack_u16(word: u32) -> u16 {
+    debug_assert!((word & 0x7fff_ffff) <= 0x7fff);
+    (word as u16 & 0x7fff) | ((word >> 16) as u16 & 0x8000)
+}
+
+enum Columns {
+    Wide(Vec<[u32; 4]>),
+    Compact(Vec<[u16; 4]>),
+}
+
+impl Columns {
+    fn reset_wide(&mut self, len: usize) -> &mut [[u32; 4]] {
+        match self {
+            Self::Wide(wide) => {
+                wide.resize(len, [0; 4]);
+                wide.as_mut_slice()
+            }
+            Self::Compact(_) => {
+                *self = Self::Wide(vec![[0; 4]; len]);
+                let Self::Wide(wide) = self else {
+                    unreachable!();
+                };
+                wide.as_mut_slice()
+            }
+        }
+    }
+}
+
 pub(super) struct Packed {
-    columns: Vec<[u32; 4]>,
+    columns: Columns,
     flags: StripeFlags,
     width: usize,
     height: usize,
@@ -116,12 +247,27 @@ pub(super) struct Packed {
 impl Packed {
     pub(super) fn new() -> Self {
         Self {
-            columns: Vec::new(),
+            columns: Columns::Wide(Vec::new()),
             flags: StripeFlags::new(),
             width: 0,
             height: 0,
             lut: &LUT_CTXNO_ZC[0],
         }
+    }
+
+    /// Shrink wide `u32` columns into `u16` when every magnitude fits in 15 bits.
+    ///
+    /// Caller must ensure `hist.counts[15..32]` are all zero.
+    pub(super) fn compact_to_u16(&mut self) {
+        let Columns::Wide(wide) = std::mem::replace(&mut self.columns, Columns::Wide(Vec::new()))
+        else {
+            return;
+        };
+        let mut compact = Vec::with_capacity(wide.len());
+        compact.extend(wide.iter().map(|&[a, b, c, d]| {
+            [pack_u16(a), pack_u16(b), pack_u16(c), pack_u16(d)]
+        }));
+        self.columns = Columns::Compact(compact);
     }
 
     pub(super) fn load(
@@ -148,10 +294,10 @@ impl Packed {
         self.width = width;
         self.height = height;
         self.lut = &LUT_CTXNO_ZC[orientation_index(rect.band)];
-        self.columns.resize(width * height.div_ceil(4), [0; 4]);
+        let columns = self.columns.reset_wide(width * height.div_ceil(4));
         let mut max = [0u32; 4];
         let mut nnz = [0usize; 4];
-        for (k, stripe) in self.columns.chunks_exact_mut(width).enumerate() {
+        for (k, stripe) in columns.chunks_exact_mut(width).enumerate() {
             let rows = (height - 4 * k).min(4);
             let start = (rect.y0 as usize + 4 * k) * stride + rect.x0 as usize;
             let row = |i: usize| {
@@ -173,8 +319,8 @@ impl Packed {
     }
 
     /// Fill the packed columns from a floating-point plane, quantizing every
-    /// sample with the dispatched kernel and folding each magnitude into
-    /// `fold`.
+    /// sample with the dispatched kernel and accumulating the leading-magnitude
+    /// histogram into `hist`.
     ///
     /// The plane is only read, so a caller may drop it as soon as this
     /// returns. Rows are quantized in horizontal chunks through the normal
@@ -188,20 +334,20 @@ impl Packed {
         stride: usize,
         rect: &super::CodeBlockRect,
         step: f32,
-        mut fold: impl FnMut(u32),
+        hist: &mut MagnitudeHistogram,
     ) {
         let width = (rect.x1 - rect.x0) as usize;
         let height = (rect.y1 - rect.y0) as usize;
         self.width = width;
         self.height = height;
         self.lut = &LUT_CTXNO_ZC[orientation_index(rect.band)];
-        self.columns.resize(width * height.div_ceil(4), [0; 4]);
+        let columns = self.columns.reset_wide(width * height.div_ceil(4));
         // One dispatch capture per block, and at most one stripe's rows of
         // quantized scratch: only the written chunk prefix is ever read.
         let quantize = crate::simd::PRIMITIVES.quant.quantize_f32_rect;
         const CHUNK: usize = 64;
         let mut scratch = [[0i32; CHUNK]; 4];
-        for (k, stripe) in self.columns.chunks_exact_mut(width).enumerate() {
+        for (k, stripe) in columns.chunks_exact_mut(width).enumerate() {
             let rows = (height - 4 * k).min(4);
             let start = (rect.y0 as usize + 4 * k) * stride + rect.x0 as usize;
             let row = |i: usize| {
@@ -223,7 +369,7 @@ impl Packed {
                         step,
                     );
                 }
-                fold_chunk(&mut stripe[x0..x0 + n], rows, &scratch, &mut fold);
+                fold_chunk(&mut stripe[x0..x0 + n], rows, &scratch, hist);
             }
         }
     }
@@ -232,9 +378,14 @@ impl Packed {
     /// neighbors. A gradient contributes its exact magnitude once its bit
     /// length is <= bp. The remaining gradients each contribute one.
     pub(super) fn clipped_gradients(&self) -> [f64; 32] {
-        Self::gradient_ratios(self.width, self.height, |x, y| {
-            signed_coefficient(self.columns[(y / 4) * self.width + x][y % 4])
-        })
+        match &self.columns {
+            Columns::Wide(cols) => Self::gradient_ratios(self.width, self.height, |x, y| {
+                cols[(y / 4) * self.width + x][y % 4].signed()
+            }),
+            Columns::Compact(cols) => Self::gradient_ratios(self.width, self.height, |x, y| {
+                cols[(y / 4) * self.width + x][y % 4].signed()
+            }),
+        }
     }
 
     /// Shared with a borrowed coefficient plane. The memory-limited visitor
@@ -289,9 +440,8 @@ impl Packed {
         self.height = height;
         self.lut = &LUT_CTXNO_ZC[orientation_index(block.band)];
 
-        let columns = &mut self.columns;
         // Unused rows of a partial stripe are masked in every pass.
-        columns.resize(width * height.div_ceil(4), [0; 4]);
+        let columns = self.columns.reset_wide(width * height.div_ceil(4));
         for (y, row) in block.coefficients.chunks_exact(width).enumerate() {
             let start = y / 4 * width;
             for (col, &sample) in columns[start..start + width].iter_mut().zip(row) {
@@ -320,35 +470,27 @@ impl Packed {
         mq: &mut MqCoder,
         bp: u8,
     ) -> (usize, f64) {
-        let mut pass = Pass {
-            mq,
-            one: 1 << bp,
-            lut: self.lut,
-            count: 0,
-            mse: Distortion::<WIDE>::default(),
-        };
-        let stride = self.flags.stride();
-        let flags = self.flags.words_mut();
-        for (k, columns) in self.columns.chunks_exact(self.width).enumerate() {
-            let (north, rest) = flags[k * stride..].split_at_mut(stride);
-            let (mid, rest) = rest.split_at_mut(stride);
-            let mut stripe = Stripe {
-                north,
-                mid,
-                south: &mut rest[..stride],
-                rows: (self.height - 4 * k).min(4),
-            };
-            if stripe.rows == 4 {
-                for (x, col) in columns.iter().enumerate() {
-                    pass.column::<M, SP, true>(&mut stripe, x, col);
-                }
-            } else {
-                for (x, col) in columns.iter().enumerate() {
-                    pass.column::<M, SP, false>(&mut stripe, x, col);
-                }
-            }
+        let one = 1 << bp;
+        match &self.columns {
+            Columns::Wide(cols) => scan_words::<u32, M, SP, WIDE>(
+                cols,
+                self.width,
+                self.height,
+                self.lut,
+                &mut self.flags,
+                mq,
+                one,
+            ),
+            Columns::Compact(cols) => scan_words::<u16, M, SP, WIDE>(
+                cols,
+                self.width,
+                self.height,
+                self.lut,
+                &mut self.flags,
+                mq,
+                one,
+            ),
         }
-        (pass.count, pass.mse.total())
     }
 
     pub(super) fn refine<const M: bool>(&mut self, mq: &mut MqCoder, bp: u8) -> f64 {
@@ -360,32 +502,89 @@ impl Packed {
     }
 
     fn refine_impl<const M: bool, const WIDE: bool>(&mut self, mq: &mut MqCoder, bp: u8) -> f64 {
-        let mut mse = Distortion::<WIDE>::default();
         let one = 1 << bp;
-        let stride = self.flags.stride();
-        let words = self.flags.words_mut()[stride..].chunks_exact_mut(stride);
-        for (columns, row) in self.columns.chunks_exact(self.width).zip(words) {
-            for (col, word) in columns.iter().zip(&mut row[1..]) {
-                let active = refinement_samples(*word);
-                if active == 0 {
-                    continue;
-                }
-                refine_row::<M, WIDE, 0>(mq, *word, col, active, one, &mut mse);
-                refine_row::<M, WIDE, 1>(mq, *word, col, active, one, &mut mse);
-                refine_row::<M, WIDE, 2>(mq, *word, col, active, one, &mut mse);
-                refine_row::<M, WIDE, 3>(mq, *word, col, active, one, &mut mse);
-                *word |= active * T1_MU_0;
+        match &self.columns {
+            Columns::Wide(cols) => {
+                refine_words::<u32, M, WIDE>(cols, self.width, &mut self.flags, mq, one)
+            }
+            Columns::Compact(cols) => {
+                refine_words::<u16, M, WIDE>(cols, self.width, &mut self.flags, mq, one)
             }
         }
-        mse.total()
     }
 }
 
+fn scan_words<W: SampleWord, const M: bool, const SP: bool, const WIDE: bool>(
+    cols: &[[W; 4]],
+    width: usize,
+    height: usize,
+    lut: &'static [u8; 512],
+    flags: &mut StripeFlags,
+    mq: &mut MqCoder,
+    one: u32,
+) -> (usize, f64) {
+    let mut pass = Pass {
+        mq,
+        one,
+        lut,
+        count: 0,
+        mse: Distortion::<WIDE>::default(),
+    };
+    let stride = flags.stride();
+    let words = flags.words_mut();
+    for (k, columns) in cols.chunks_exact(width).enumerate() {
+        let (north, rest) = words[k * stride..].split_at_mut(stride);
+        let (mid, rest) = rest.split_at_mut(stride);
+        let mut stripe = Stripe {
+            north,
+            mid,
+            south: &mut rest[..stride],
+            rows: (height - 4 * k).min(4),
+        };
+        if stripe.rows == 4 {
+            for (x, col) in columns.iter().enumerate() {
+                pass.column::<W, M, SP, true>(&mut stripe, x, col);
+            }
+        } else {
+            for (x, col) in columns.iter().enumerate() {
+                pass.column::<W, M, SP, false>(&mut stripe, x, col);
+            }
+        }
+    }
+    (pass.count, pass.mse.total())
+}
+
+fn refine_words<W: SampleWord, const M: bool, const WIDE: bool>(
+    cols: &[[W; 4]],
+    width: usize,
+    flags: &mut StripeFlags,
+    mq: &mut MqCoder,
+    one: u32,
+) -> f64 {
+    let mut mse = Distortion::<WIDE>::default();
+    let stride = flags.stride();
+    let words = flags.words_mut()[stride..].chunks_exact_mut(stride);
+    for (columns, row) in cols.chunks_exact(width).zip(words) {
+        for (col, word) in columns.iter().zip(&mut row[1..]) {
+            let active = refinement_samples(*word);
+            if active == 0 {
+                continue;
+            }
+            refine_row::<W, M, WIDE, 0>(mq, *word, col, active, one, &mut mse);
+            refine_row::<W, M, WIDE, 1>(mq, *word, col, active, one, &mut mse);
+            refine_row::<W, M, WIDE, 2>(mq, *word, col, active, one, &mut mse);
+            refine_row::<W, M, WIDE, 3>(mq, *word, col, active, one, &mut mse);
+            *word |= active * T1_MU_0;
+        }
+    }
+    mse.total()
+}
+
 #[inline(always)]
-fn refine_row<const M: bool, const WIDE: bool, const ROW: usize>(
+fn refine_row<W: SampleWord, const M: bool, const WIDE: bool, const ROW: usize>(
     mq: &mut MqCoder,
     word: u32,
-    col: &[u32; 4],
+    col: &[W; 4],
     active: u32,
     one: u32,
     mse: &mut Distortion<WIDE>,
@@ -396,9 +595,9 @@ fn refine_row<const M: bool, const WIDE: bool, const ROW: usize>(
     }
     let local = word >> shift;
     let ctx = magnitude_context(local & T1_SIGMA_NEIGHBOURS != 0, local & T1_MU_0 != 0);
-    encode::<M>(mq, ctx, u8::from(col[ROW] & one != 0));
+    encode::<M>(mq, ctx, u8::from(col[ROW].bit_set(one)));
     if M {
-        mse.add::<true>(col[ROW] & 0x7fff_ffff, one);
+        mse.add::<true>(col[ROW].mag(), one);
     }
 }
 
@@ -419,11 +618,11 @@ struct Pass<'a, const WIDE: bool> {
 
 impl<const WIDE: bool> Pass<'_, WIDE> {
     #[inline(always)]
-    fn column<const M: bool, const SP: bool, const FULL: bool>(
+    fn column<W: SampleWord, const M: bool, const SP: bool, const FULL: bool>(
         &mut self,
         s: &mut Stripe<'_>,
         x: usize,
-        col: &[u32; 4],
+        col: &[W; 4],
     ) {
         let mut word = s.mid[x + 1];
         if SP && significance_candidates(word) == 0 {
@@ -432,30 +631,30 @@ impl<const WIDE: bool> Pass<'_, WIDE> {
         // D.3.4 aggregation is available only for a full inactive column.
         let mut run = None;
         if !SP && word == 0 && FULL {
-            let any = (col[0] | col[1] | col[2] | col[3]) & self.one != 0;
+            let any = W::any_bit_set(col, self.one);
             encode::<M>(self.mq, T1_CTXNO_AGG, u8::from(any));
             if !any {
                 return;
             }
-            let first = col.iter().take_while(|v| **v & self.one == 0).count();
+            let first = col.iter().take_while(|v| !v.bit_set(self.one)).count();
             encode::<M>(self.mq, T1_CTXNO_UNI, (first >> 1) as u8);
             encode::<M>(self.mq, T1_CTXNO_UNI, (first & 1) as u8);
             run = Some(first);
         }
-        self.row::<M, SP, FULL, 0>(s, x, &mut word, col[0], run);
-        self.row::<M, SP, FULL, 1>(s, x, &mut word, col[1], run);
-        self.row::<M, SP, FULL, 2>(s, x, &mut word, col[2], run);
-        self.row::<M, SP, FULL, 3>(s, x, &mut word, col[3], run);
+        self.row::<W, M, SP, FULL, 0>(s, x, &mut word, col[0], run);
+        self.row::<W, M, SP, FULL, 1>(s, x, &mut word, col[1], run);
+        self.row::<W, M, SP, FULL, 2>(s, x, &mut word, col[2], run);
+        self.row::<W, M, SP, FULL, 3>(s, x, &mut word, col[3], run);
         s.mid[x + 1] = if SP { word } else { word & !T1_PI_ALL };
     }
 
     #[inline(always)]
-    fn row<const M: bool, const SP: bool, const FULL: bool, const ROW: usize>(
+    fn row<W: SampleWord, const M: bool, const SP: bool, const FULL: bool, const ROW: usize>(
         &mut self,
         s: &mut Stripe<'_>,
         x: usize,
         word: &mut u32,
-        sample: u32,
+        sample: W,
         run: Option<usize>,
     ) {
         if (!FULL && ROW >= s.rows) || run.is_some_and(|first| ROW < first) {
@@ -472,20 +671,82 @@ impl<const WIDE: bool> Pass<'_, WIDE> {
             *word |= T1_PI_0 << (3 * ROW);
         }
         if run != Some(ROW) {
-            let bit = u8::from(sample & self.one != 0);
+            let bit = u8::from(sample.bit_set(self.one));
             encode::<M>(self.mq, self.lut[neighbours as usize], bit);
             if bit == 0 {
                 return;
             }
         }
-        let sign = sample >> 31;
+        let sign = sample.sign();
         let index = sign_lut_index_const::<ROW>(*word, s.mid[x], s.mid[x + 2]);
         let entry = LUT_SC_CTX_SPB[index];
         encode::<M>(self.mq, entry >> 1, sign as u8 ^ (entry & 1));
         mark_significant_const::<false, ROW>(s.north, s.mid, s.south, x, word, sign);
         self.count += 1;
         if M {
-            self.mse.add::<false>(sample & 0x7fff_ffff, self.one);
+            self.mse.add::<false>(sample.mag(), self.one);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::plan::BandOrientation;
+    use crate::tiling::CodeBlockRect;
+
+    #[test]
+    fn compact_u16_matches_wide_u32_across_passes_and_gradients() {
+        let width = 7usize;
+        let height = 9usize; // exercises partial bottom stripe
+        let plane: Vec<f32> = (0..width * height)
+            .map(|i| match i {
+                0 => 32767.0,
+                1 => -32767.0,
+                2 => 0.0,
+                3 => -1.0,
+                4 => 1.0,
+                _ => ((i as i32 * 973) % 4000 - 2000) as f32,
+            })
+            .collect();
+        let rect = CodeBlockRect {
+            block_id: 0,
+            tile_index: 0,
+            component: 0,
+            resolution: 0,
+            band: BandOrientation::Ll,
+            precinct_index: 0,
+            x0: 0,
+            y0: 0,
+            x1: width as u32,
+            y1: height as u32,
+        };
+
+        let mut wide = Packed::new();
+        let mut hist_w = MagnitudeHistogram::default();
+        wide.seed_quantized(&plane, width, &rect, 1.0, &mut hist_w);
+        assert!(hist_w.counts[15..32].iter().all(|&c| c == 0));
+
+        let mut compact = Packed::new();
+        let mut hist_c = MagnitudeHistogram::default();
+        compact.seed_quantized(&plane, width, &rect, 1.0, &mut hist_c);
+        compact.compact_to_u16();
+
+        assert_eq!(compact.clipped_gradients(), wide.clipped_gradients());
+
+        wide.reset_flags();
+        compact.reset_flags();
+        let mut mq_w = MqCoder::with_capacity(256);
+        let mut mq_c = MqCoder::with_capacity(256);
+        for bp in (0..15).rev() {
+            if bp == 14 {
+                assert_eq!(compact.cleanup::<true>(&mut mq_c, bp), wide.cleanup::<true>(&mut mq_w, bp));
+            } else {
+                assert_eq!(compact.propagate::<true>(&mut mq_c, bp), wide.propagate::<true>(&mut mq_w, bp));
+                assert_eq!(compact.refine::<true>(&mut mq_c, bp), wide.refine::<true>(&mut mq_w, bp));
+                assert_eq!(compact.cleanup::<true>(&mut mq_c, bp), wide.cleanup::<true>(&mut mq_w, bp));
+            }
+        }
+        assert_eq!(mq_c.flush_and_restart(), mq_w.flush_and_restart());
     }
 }

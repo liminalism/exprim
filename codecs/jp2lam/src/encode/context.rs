@@ -327,6 +327,17 @@ impl PackedRgb8<'_> {
         }
         out
     }
+
+    /// Annex G.1 + G.3 forward ICT for one output plane directly from packed RGB8.
+    pub(crate) fn forward_ict(&self, component_index: usize) -> Vec<f32> {
+        crate::simd::scalar::forward_ict_packed_rgb8(
+            self.bytes,
+            self.pitch,
+            self.row_len,
+            self.height,
+            component_index,
+        )
+    }
 }
 
 fn validate_component_rect(
