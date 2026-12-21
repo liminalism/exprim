@@ -224,7 +224,7 @@ four pinned P-cores (Intel Core i7-13700H, WSL2, raw J2K, five wavelet levels,
 | 1 bpp | 11.00 ms | 50.1 ms | 5.31 ms | 16.3 ms |
 | 4 bpp | 28.10 ms | 50.2 ms | 11.49 ms | 16.7 ms |
 
-See [BENCHMARKS.md](BENCHMARKS.md) for the full methodology, AMD EPYC 7B12
+See [BENCHMARKS.md](https://github.com/liminalism/exprim/blob/main/codecs/jp2lam/BENCHMARKS.md) for the full methodology, AMD EPYC 7B12
 results and quality deltas, holdout and large-image tables (up to 64 MP tiled),
 and peak RSS comparisons.
 
