@@ -21,6 +21,7 @@ import argparse
 import hashlib
 import json
 import os
+import shlex
 import shutil
 import signal
 import subprocess
@@ -124,7 +125,7 @@ def setup_environment(repo_dir: Path, env: Dict[str, str], install_mupdf: bool, 
             env=env,
             dry_run=dry_run,
         )
-    run_cmd(["rustup", "toolchain", "install", "nightly", "--profile", "minimal"], cwd=repo_dir, env=env, dry_run=dry_run)
+    run_cmd(["rustup", "toolchain", "install", "nightly", "--profile", "minimal", "--no-self-update"], cwd=repo_dir, env=env, dry_run=dry_run)
     run_cmd(["rustup", "component", "add", "llvm-tools-preview", "--toolchain", "nightly"], cwd=repo_dir, env=env, dry_run=dry_run, check=False)
 
     if not shutil.which("cargo-fuzz", path=env.get("PATH")):
@@ -468,9 +469,43 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     p.add_argument("--timeout", type=int, default=10, help="libFuzzer per-input timeout in seconds.")
     p.add_argument("--tmin-secs", type=int, default=60, help="Max seconds to auto-minimize each newly discovered crash.")
     p.add_argument("--diff-mupdf", action="store_true", help="Run Stage 2 PyMuPDF differential sweep after fuzzing.")
+    p.add_argument("--wsl", action="store_true", help="When invoked from Windows, re-exec inside WSL Linux automatically.")
     p.add_argument("--smoke", action="store_true", help="Quick 15s/target single-pass smoke run on all Tier-1 targets.")
     p.add_argument("--dry-run", action="store_true", help="Print planned commands without executing.")
     return p.parse_args(argv)
+
+
+def windows_path_to_wsl(path: Path) -> str:
+    s = str(path.resolve())
+    if len(s) >= 2 and s[1] == ":":
+        drive = s[0].lower()
+        rest = s[2:].replace("\\", "/")
+        return f"/mnt/{drive}{rest}"
+    return s.replace("\\", "/")
+
+
+def reexec_in_wsl(repo_dir: Path, raw_argv: List[str]) -> int:
+    wsl_repo = windows_path_to_wsl(repo_dir)
+    filtered = [a for a in raw_argv if a != "--wsl"]
+    quoted = " ".join(shlex.quote(a) for a in filtered)
+    script = (
+        f'export PATH="$HOME/.cargo/bin:$PATH"; '
+        f'export CARGO_TARGET_DIR="${{CARGO_TARGET_DIR:-$HOME/.cache/exprim-fuzz-target}}"; '
+        f"cd {shlex.quote(wsl_repo)} && python3 fuzz/colab/run_fuzz.py {quoted}"
+    )
+    print(f"[wsl] delegating to WSL Linux in {wsl_repo}...", flush=True)
+    proc = subprocess.run(["wsl", "bash", "-lc", script], check=False)
+    return proc.returncode
+
+
+def running_in_wsl_on_windows_mount(repo_dir: Path) -> bool:
+    if sys.platform != "linux":
+        return False
+    try:
+        version = Path("/proc/version").read_text(encoding="utf-8", errors="ignore").lower()
+    except OSError:
+        return False
+    return "microsoft" in version and str(repo_dir).startswith("/mnt/")
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -478,7 +513,25 @@ def main(argv: Optional[List[str]] = None) -> int:
     signal.signal(signal.SIGINT, handle_signal)
     signal.signal(signal.SIGTERM, handle_signal)
 
-    args = parse_args(argv)
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    args = parse_args(raw_argv)
+
+    if sys.platform == "win32":
+        if args.wsl:
+            return reexec_in_wsl(args.repo_dir, raw_argv)
+        if not args.dry_run:
+            print(
+                "[run_fuzz] ERROR: cargo-fuzz / libFuzzer cannot link or run on native Windows MSVC.\n"
+                "  - To run locally from Windows via WSL Linux, pass --wsl:\n"
+                "      python3 fuzz/colab/run_fuzz.py --wsl --setup --smoke --drive-dir /tmp/exprim-fuzz\n"
+                "  - To run on Google Colab, run this script inside a Colab Linux shell/notebook\n"
+                "    (see fuzz/colab/exprim_fuzz.ipynb).\n"
+                "  - To run stable-Rust oracle checks natively on Windows without libFuzzer:\n"
+                "      cargo test --manifest-path fuzz/Cargo.toml --no-default-features --lib",
+                file=sys.stderr,
+            )
+            return 2
+
     if args.smoke:
         args.targets = "tier1"
         args.round_secs = 15
@@ -493,6 +546,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     env.setdefault("ASAN_OPTIONS", "detect_leaks=0:abort_on_error=1:symbolize=1")
     if args.drive_dir is not None and args.cache_target_on_drive:
         env["CARGO_TARGET_DIR"] = str((args.drive_dir / "cargo-target").resolve())
+    elif running_in_wsl_on_windows_mount(repo_dir):
+        env.setdefault("CARGO_TARGET_DIR", str(Path.home() / ".cache" / "exprim-fuzz-target"))
 
     if args.setup:
         setup_environment(repo_dir, env, install_mupdf=args.diff_mupdf, dry_run=args.dry_run)
