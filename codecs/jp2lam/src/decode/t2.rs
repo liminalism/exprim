@@ -49,6 +49,18 @@ pub(crate) struct DecodedTilePackets<'a> {
     pub(crate) absent_blocks: Vec<AbsentCodeBlock>,
 }
 
+impl DecodedTilePackets<'_> {
+    /// Heap bytes this parsed packet state keeps.
+    pub(crate) fn retained_bytes(&self) -> u64 {
+        fn heap<T>(items: &Vec<T>) -> u64 {
+            (items.capacity() as u64).saturating_mul(std::mem::size_of::<T>() as u64)
+        }
+        heap(&self.codeblocks)
+            .saturating_add(heap(&self.segments))
+            .saturating_add(heap(&self.absent_blocks))
+    }
+}
+
 impl<'a> DecodedTilePackets<'a> {
     #[inline]
     pub(crate) fn block_segments(&self, block: &DecodedCodeBlock) -> &[DecodedCodewordSegment<'a>] {
@@ -648,7 +660,7 @@ impl<'a> TilePacketDecoder<'a> {
         let precinct_grids = build_precinct_grids(header)?;
         let precinct_count = precinct_position_count(header, &precinct_grids)?;
         if precinct_count > limits.max_precincts {
-            return Err(invalid(format!(
+            return Err(limit_exceeded(format!(
                 "tile precinct count {precinct_count} exceeds decode limit {}",
                 limits.max_precincts
             )));
@@ -657,7 +669,7 @@ impl<'a> TilePacketDecoder<'a> {
             .checked_mul(usize::from(header.cod.layers))
             .ok_or_else(|| invalid("packet-position count overflow"))?;
         if packet_count > limits.max_packets {
-            return Err(invalid(format!(
+            return Err(limit_exceeded(format!(
                 "tile packet count {packet_count} exceeds decode limit {}",
                 limits.max_packets
             )));
@@ -1997,7 +2009,7 @@ fn push_precinct_blocks(
         .checked_mul(rows)
         .ok_or_else(|| invalid("code-block count overflow"))?;
     if new_blocks > *remaining_code_blocks {
-        return Err(invalid(format!(
+        return Err(limit_exceeded(format!(
             "tile code-block count exceeds remaining decode budget {}",
             *remaining_code_blocks
         )));
@@ -2879,6 +2891,10 @@ fn link_row(nodes: &mut [TgtNode], node_idx: &mut usize, l_parent_idx: &mut usiz
         }
         *l_parent_idx += 1;
     }
+}
+
+fn limit_exceeded(message: impl Into<String>) -> Jp2LamError {
+    Jp2LamError::LimitExceeded(message.into())
 }
 
 fn invalid(message: impl Into<String>) -> Jp2LamError {

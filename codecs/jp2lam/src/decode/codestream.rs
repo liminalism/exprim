@@ -183,7 +183,7 @@ impl<'a> Cursor<'a> {
                 .checked_add(additional_bytes)
                 .ok_or_else(|| invalid("codestream structural metadata size overflow"))?;
             if new_total > self.max_structural_bytes {
-                return Err(invalid(format!(
+                return Err(crate::Jp2LamError::LimitExceeded(format!(
                     "codestream structural metadata working set requires more than {} bytes",
                     self.max_structural_bytes
                 )));
@@ -204,7 +204,7 @@ impl<'a> Cursor<'a> {
                 .checked_add(actual_additional_bytes)
                 .ok_or_else(|| invalid("codestream structural metadata size overflow"))?;
             if actual_total > self.max_structural_bytes {
-                return Err(invalid(format!(
+                return Err(crate::Jp2LamError::LimitExceeded(format!(
                     "codestream structural metadata working set requires more than {} bytes",
                     self.max_structural_bytes
                 )));

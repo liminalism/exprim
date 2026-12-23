@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+
+- Charge `DecodeLimits::max_working_bytes` for what a request decodes, not
+  for the full-size image. The old estimate, 20 bytes for every sample at
+  full resolution, refused RGB images above about 18 megapixels under the
+  default 1 GiB limit even when the request reduced them, cropped them or
+  read them tile by tile. The new per-sample costs are checked against
+  allocator peaks in `tests/working_set_limit.rs`.
+- Decode fewer tiles at once when the full worker budget would exceed the
+  limit. The output is unchanged.
+- `inspect_*` and `prepare_jp2` check only the memory parsing needs.
+- Add `Jp2LamError::LimitExceeded` and `is_limit_exceeded`. Requests over a
+  `DecodeLimits` ceiling returned `DecodeFailed` before, so a valid stream
+  looked corrupt. `is_decode_failure` still covers both.
+
 ## 0.5.0 — 2026-12-20
 
 ### Single-pass lossy encoding

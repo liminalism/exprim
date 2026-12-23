@@ -1254,6 +1254,36 @@ mod tests {
         assert_eq!(mapped.max_working_bytes, 3072);
     }
 
+    /// A limit the full-size image exceeds still serves a decode at the size
+    /// a page draws it, and the refusal says a limit was hit.
+    #[test]
+    fn working_limit_follows_the_decoded_resolution() {
+        let side = 512u32;
+        let rgb: Vec<u8> = (0..side * side * 3).map(|i| (i * 31 % 251) as u8).collect();
+        let image = jp2lam::Image::from_rgb_bytes(side, side, &rgb).expect("rgb image");
+        let encoded = jp2lam::encode(&image, &jp2lam::EncodeOptions::default()).expect("encode");
+        let descriptor = base_descriptor(side, side, 8, None);
+        let limits = DecodeLimits {
+            max_working_bytes: 6 << 20,
+            ..DecodeLimits::default()
+        };
+        let codec = JpxCodec::default();
+        let refused = codec
+            .decode(&encoded, &descriptor, &DecodeParameters::default(), &limits)
+            .expect_err("full size exceeds the limit")
+            .to_string();
+        assert!(refused.contains("limit exceeded"), "{refused}");
+
+        let drawn = DecodeParameters {
+            target_size: Some((side / 4, side / 4)),
+            ..DecodeParameters::default()
+        };
+        let decoded = codec
+            .decode(&encoded, &descriptor, &drawn, &limits)
+            .expect("the drawn size fits");
+        assert!(decoded.width < side, "decoded at {}", decoded.width);
+    }
+
     fn base_descriptor(
         width: u32,
         height: u32,

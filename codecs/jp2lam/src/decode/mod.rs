@@ -13,6 +13,7 @@ pub(crate) mod t1;
 #[cfg(test)]
 mod t1_reference;
 pub(crate) mod t2;
+mod working_set;
 
 use crate::error::Result;
 use crate::model::{
@@ -251,7 +252,15 @@ pub struct DecodeLimits {
     pub max_packets: usize,
     /// Maximum code-block states across all subbands of one tile.
     pub max_code_blocks: usize,
-    /// Conservative ceiling for decoded planes and transform working storage.
+    /// Ceiling on the memory one decode request may hold: its output, the
+    /// coefficient planes and transform scratch of the tiles in flight, and
+    /// the parsed codestream structure. Only what the request decodes counts,
+    /// so a reduced resolution, a region or a tiled stream needs less than
+    /// the image's full size suggests. A multi-tile decode lowers its
+    /// parallelism to fit before it fails with
+    /// [`Jp2LamError::LimitExceeded`](crate::Jp2LamError::LimitExceeded).
+    /// Inspecting or preparing a stream checks the structure alone. Code-block
+    /// state is bounded separately, by `max_code_blocks`.
     pub max_working_bytes: usize,
 }
 
@@ -488,7 +497,7 @@ pub fn inspect_jp2_header_for_reduction(
         .checked_mul(u64::from(codestream.siz.height))
         .ok_or_else(|| crate::Jp2LamError::DecodeFailed("image pixel count overflow".into()))?;
     if pixels > limits.max_pixels {
-        return Err(crate::Jp2LamError::DecodeFailed(format!(
+        return Err(crate::Jp2LamError::LimitExceeded(format!(
             "image pixel count {pixels} exceeds decode limit {}",
             limits.max_pixels
         )));
@@ -973,7 +982,7 @@ fn validate_decode_request(request: &DecodeRequest) -> Result<()> {
 
 fn validate_input_bytes(length: usize, limits: &DecodeLimits) -> Result<()> {
     if length > limits.max_input_bytes {
-        return Err(crate::Jp2LamError::DecodeFailed(format!(
+        return Err(crate::Jp2LamError::LimitExceeded(format!(
             "JP2/J2K input length {length} exceeds decode limit {}",
             limits.max_input_bytes
         )));
@@ -1165,6 +1174,17 @@ fn decode_packed_direct_core(
     let total = stride
         .checked_mul(out_height)
         .ok_or_else(|| crate::Jp2LamError::DecodeFailed("packed output size overflow".into()))?;
+    let active_tiles =
+        collect_active_packed_tiles(core, region, parameters.reduce_levels, canvas_x0, canvas_y0)?;
+    let tiles_in_flight = working_set::plan_packed_tiles(
+        core,
+        &active_tiles,
+        &parameters,
+        region,
+        (out_width, out_height),
+        scratch.workers,
+        limits,
+    )?;
     let mut data = vec![0u8; total];
     decode_packed_direct_to_target(
         core,
@@ -1173,8 +1193,8 @@ fn decode_packed_direct_core(
         scratch,
         limits,
         &parameters,
-        canvas_x0,
-        canvas_y0,
+        &active_tiles,
+        tiles_in_flight,
         &mut data,
         stride,
         cancel,
@@ -1242,6 +1262,17 @@ fn decode_packed_direct_core_into(
             target.width, target.height, out_width, out_height
         )));
     }
+    let active_tiles =
+        collect_active_packed_tiles(core, region, parameters.reduce_levels, canvas_x0, canvas_y0)?;
+    let tiles_in_flight = working_set::plan_packed_tiles(
+        core,
+        &active_tiles,
+        &parameters,
+        region,
+        (out_width, out_height),
+        scratch.workers,
+        &request.limits,
+    )?;
     decode_packed_direct_to_target(
         core,
         ignore_container_palette,
@@ -1249,8 +1280,8 @@ fn decode_packed_direct_core_into(
         scratch,
         &request.limits,
         &parameters,
-        canvas_x0,
-        canvas_y0,
+        &active_tiles,
+        tiles_in_flight,
         target.data,
         target.stride,
         cancel,
@@ -1554,6 +1585,23 @@ fn collect_active_packed_tiles<'a>(
     Ok(active)
 }
 
+/// Whether a packed tile decode finishes each component before it starts the
+/// next, so only one component's planes are held at a time.
+fn decodes_components_in_turn(
+    header: &CodestreamHeader,
+    parameters: &PackedDirectParameters,
+) -> bool {
+    parameters.active_components >= 2
+        && parameters.expected_space != ColorSpace::YCbCr
+        && !header.cod.use_mct
+        && header
+            .siz
+            .components
+            .iter()
+            .take(parameters.active_components)
+            .all(|c| (1..=31).contains(&c.precision) && c.dx == 1 && c.dy == 1)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn decode_single_packed_tile(
     core: &ParsedJp2Core<'_>,
@@ -1657,17 +1705,7 @@ fn decode_single_packed_tile(
         return Ok(());
     }
 
-    let sequential_non_mct = parameters.active_components >= 2
-        && parameters.expected_space != ColorSpace::YCbCr
-        && !header.cod.use_mct
-        && header
-            .siz
-            .components
-            .iter()
-            .take(parameters.active_components)
-            .all(|c| (1..=31).contains(&c.precision) && c.dx == 1 && c.dy == 1);
-
-    if sequential_non_mct {
+    if decodes_components_in_turn(&header, parameters) {
         for c in 0..parameters.active_components {
             let tier1_start = stats.start();
             let mut one = decode_range_maybe_windowed(
@@ -1897,6 +1935,7 @@ fn decode_packed_tiles_parallel(
     palette: Option<&jp2_parse::Palette>,
     region: Option<RegionSpatial>,
     active_tiles: &[ActivePackedTile<'_>],
+    tiles_in_flight: usize,
     scratch: &DecodeScratch,
     limits: &DecodeLimits,
     parameters: &PackedDirectParameters,
@@ -1908,8 +1947,8 @@ fn decode_packed_tiles_parallel(
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-    let task_count = scratch.workers.min(active_tiles.len());
-    let inner_workers = (scratch.workers / active_tiles.len()).max(1);
+    let task_count = scratch.workers.min(active_tiles.len()).min(tiles_in_flight);
+    let inner_workers = (scratch.workers / task_count).max(1);
     let cursor = CacheAlignedDecode(AtomicUsize::new(0));
     let cancelled = CacheAlignedDecode(AtomicBool::new(false));
     let first_err: Mutex<Option<crate::Jp2LamError>> = Mutex::new(None);
@@ -1953,27 +1992,21 @@ fn decode_packed_direct_to_target(
     scratch: &mut DecodeScratch,
     limits: &DecodeLimits,
     parameters: &PackedDirectParameters,
-    canvas_x0: u32,
-    canvas_y0: u32,
+    active_tiles: &[ActivePackedTile<'_>],
+    tiles_in_flight: usize,
     data: &mut [u8],
     stride: usize,
     cancel: Option<&(dyn Fn() -> bool + Sync)>,
     stats: &mut StatsSink<'_>,
 ) -> Result<()> {
     let (palette, _) = effective_header_palette(&core.header, ignore_container_palette);
-    let active_tiles = collect_active_packed_tiles(
-        core,
-        region,
-        parameters.reduce_levels,
-        canvas_x0,
-        canvas_y0,
-    )?;
-    if active_tiles.len() >= 2 && scratch.workers > 1 && !stats.is_enabled() {
+    if active_tiles.len() >= 2 && tiles_in_flight > 1 && !stats.is_enabled() {
         return decode_packed_tiles_parallel(
             core,
             palette,
             region,
-            &active_tiles,
+            active_tiles,
+            tiles_in_flight,
             scratch,
             limits,
             parameters,
@@ -1982,7 +2015,7 @@ fn decode_packed_direct_to_target(
             cancel,
         );
     }
-    for tile in &active_tiles {
+    for tile in active_tiles {
         if cancel.is_some_and(|f| f()) {
             return Err(crate::Jp2LamError::Cancelled);
         }
@@ -2242,6 +2275,14 @@ fn decode_jp2_core_impl(
     } else {
         effective_colorspace
     };
+    working_set::check_native(
+        core,
+        reduce_levels,
+        region,
+        effective_palette.map_or(0, |palette| palette.output_columns.len()),
+        scratch.workers,
+        limits,
+    )?;
     let tile_parts = &core.tile_parts_by_tile;
 
     if tile_parts.len() == 1 {
@@ -2449,6 +2490,31 @@ fn reconstruct_independent_components_with_pool(
     })
 }
 
+/// A tile's header with its own marker overrides applied, in tile-local
+/// coordinates: at full resolution, and as reconstructed after reduction.
+fn tile_headers(
+    core: &ParsedJp2Core<'_>,
+    tile_index: u16,
+    part_indices: &[usize],
+    reduce_levels: u8,
+) -> Result<(CodestreamHeader, CodestreamHeader)> {
+    let (x0, y0, width, height) = tile_rect(&core.codestream, tile_index)?;
+    let overridden = core.codestream.with_tile_overrides(
+        part_indices
+            .iter()
+            .flat_map(|&i| core.parts.tile_parts[i].header_segments.iter().copied()),
+    )?;
+    let full = tile_local_header(&overridden, x0, y0, width, height);
+    if full.cod.decomposition_levels < reduce_levels {
+        return Err(crate::Jp2LamError::InvalidInput(format!(
+            "requested {reduce_levels} reduction levels, but COD defines only {}",
+            full.cod.decomposition_levels
+        )));
+    }
+    let reduced = reduced_tile_header(&full, reduce_levels);
+    Ok((full, reduced))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn decode_tile_packets_filtered<'a>(
     core: &ParsedJp2Core<'a>,
@@ -2462,24 +2528,9 @@ fn decode_tile_packets_filtered<'a>(
     limits: &DecodeLimits,
     cancel: Option<&(dyn Fn() -> bool + Sync)>,
 ) -> Result<(CodestreamHeader, t2::DecodedTilePackets<'a>)> {
-    let (x0, y0, width, height) = tile_rect(&core.codestream, tile_index)?;
-    let overridden = core.codestream.with_tile_overrides(
-        part_indices
-            .iter()
-            .flat_map(|&i| core.parts.tile_parts[i].header_segments.iter().copied()),
-    )?;
-    let full_tile_header = tile_local_header(&overridden, x0, y0, width, height);
-    let highest_resolution = full_tile_header
-        .cod
-        .decomposition_levels
-        .checked_sub(reduce_levels)
-        .ok_or_else(|| {
-            crate::Jp2LamError::InvalidInput(format!(
-                "requested {reduce_levels} reduction levels, but COD defines only {}",
-                full_tile_header.cod.decomposition_levels
-            ))
-        })?;
-    let reconstruction_header = reduced_tile_header(&full_tile_header, reduce_levels);
+    let (full_tile_header, reconstruction_header) =
+        tile_headers(core, tile_index, part_indices, reduce_levels)?;
+    let highest_resolution = reconstruction_header.cod.decomposition_levels;
     let roi_windows = if let Some(region) = region {
         if reconstruction_header
             .siz
@@ -2826,6 +2877,8 @@ fn parse_jp2_core_with_options<'a>(
     })
 }
 
+/// Check what parsing alone commits to. The planes depend on the request, so
+/// [`working_set`] checks those when one is made.
 fn validate_codestream_resource_limits(
     codestream: &CodestreamHeader,
     structural_bytes: usize,
@@ -2837,66 +2890,45 @@ fn validate_codestream_resource_limits(
         .checked_mul(u64::from(siz.height))
         .ok_or_else(|| crate::Jp2LamError::DecodeFailed("image pixel count overflow".into()))?;
     if pixels > limits.max_pixels {
-        return Err(crate::Jp2LamError::DecodeFailed(format!(
+        return Err(crate::Jp2LamError::LimitExceeded(format!(
             "image pixel count {pixels} exceeds decode limit {}",
             limits.max_pixels
         )));
     }
 
-    let x1 = siz
-        .x_origin
+    siz.x_origin
         .checked_add(siz.width)
         .ok_or_else(|| crate::Jp2LamError::DecodeFailed("image x extent overflow".into()))?;
-    let y1 = siz
-        .y_origin
+    siz.y_origin
         .checked_add(siz.height)
         .ok_or_else(|| crate::Jp2LamError::DecodeFailed("image y extent overflow".into()))?;
-    let component_samples = siz.components.iter().try_fold(0u64, |total, component| {
-        let dx = u32::from(component.dx.max(1));
-        let dy = u32::from(component.dy.max(1));
-        let width = u64::from(x1.div_ceil(dx) - siz.x_origin.div_ceil(dx));
-        let height = u64::from(y1.div_ceil(dy) - siz.y_origin.div_ceil(dy));
-        total
-            .checked_add(width.checked_mul(height).ok_or_else(|| {
-                crate::Jp2LamError::DecodeFailed("component sample count overflow".into())
-            })?)
-            .ok_or_else(|| {
-                crate::Jp2LamError::DecodeFailed("component sample count overflow".into())
-            })
-    })?;
-    // The native pipeline can concurrently hold the destination plane, Tier-1
-    // coefficient plane, inverse-DWT scratch/fallback, and packed/canvas output.
-    let pixel_working = component_samples
-        .checked_mul(20)
-        .ok_or_else(|| crate::Jp2LamError::DecodeFailed("working-set estimate overflow".into()))?;
     let tiles_x = siz.width.div_ceil(siz.tile_width);
     let tiles_y = siz.height.div_ceil(siz.tile_height);
     let tile_count = u64::from(tiles_x)
         .checked_mul(u64::from(tiles_y))
         .ok_or_else(|| crate::Jp2LamError::DecodeFailed("SIZ tile count overflow".into()))?;
-    let tile_plan_bytes = tile_count
-        .checked_mul((std::mem::size_of::<Vec<usize>>() + std::mem::size_of::<u16>()) as u64)
-        .and_then(|bytes| {
-            bytes.checked_add(
-                u64::try_from(tile_part_count)
-                    .ok()?
-                    .checked_mul(std::mem::size_of::<usize>() as u64)?,
-            )
-        })
-        .ok_or_else(|| crate::Jp2LamError::DecodeFailed("tile-plan size overflow".into()))?;
-    let structural_bytes_u64 = u64::try_from(structural_bytes)
-        .map_err(|_| crate::Jp2LamError::DecodeFailed("working-set estimate overflow".into()))?;
-    let estimated_working = pixel_working
-        .checked_add(structural_bytes_u64)
-        .and_then(|bytes| bytes.checked_add(tile_plan_bytes))
-        .ok_or_else(|| crate::Jp2LamError::DecodeFailed("working-set estimate overflow".into()))?;
-    if estimated_working > limits.max_working_bytes as u64 {
-        return Err(crate::Jp2LamError::DecodeFailed(format!(
-            "estimated decode working set {estimated_working} bytes (including {structural_bytes} bytes of codestream structure and {tile_plan_bytes} bytes of tile planning) exceeds limit {}",
+    let retained = retained_structure_bytes(structural_bytes, tile_count, tile_part_count);
+    if retained > limits.max_working_bytes as u64 {
+        return Err(crate::Jp2LamError::LimitExceeded(format!(
+            "decode working set of {retained} bytes for codestream structure alone exceeds limit {}",
             limits.max_working_bytes,
         )));
     }
     Ok(())
+}
+
+/// Bytes kept for the parsed codestream view and the per-tile plan, whatever
+/// the request decodes.
+fn retained_structure_bytes(
+    structural_bytes: usize,
+    tile_count: u64,
+    tile_part_count: usize,
+) -> u64 {
+    let per_tile = (std::mem::size_of::<Vec<usize>>() + std::mem::size_of::<u16>()) as u64;
+    let per_part = std::mem::size_of::<usize>() as u64;
+    (structural_bytes as u64)
+        .saturating_add(tile_count.saturating_mul(per_tile))
+        .saturating_add((tile_part_count as u64).saturating_mul(per_part))
 }
 
 /// Build a JP2 container header from a bare codestream's SIZ: dimensions and
@@ -4527,6 +4559,27 @@ mod strip {
                 }
             }
             tile_rows.sort_by_key(|row| row.y0);
+            let mut widest_row = 0u64;
+            let mut packet_bytes = 0u64;
+            for row in &tile_rows {
+                let mut row_bytes = 0u64;
+                for tile in &row.tiles {
+                    packet_bytes = packet_bytes.saturating_add(tile.packets.retained_bytes());
+                    row_bytes = row_bytes.saturating_add(working_set::strip_tile_bytes(
+                        &tile.header,
+                        params.active_components,
+                        can_stream_tile(&tile.header, params.active_components),
+                    )?);
+                }
+                widest_row = widest_row.max(row_bytes);
+            }
+            working_set::check_strips(
+                &prepared.core,
+                widest_row,
+                packet_bytes,
+                workers,
+                &request.limits,
+            )?;
             Ok(Self {
                 core: &prepared.core,
                 ignore_container_palette: request.ignore_container_palette,
@@ -6841,19 +6894,28 @@ mod tests {
     #[test]
     fn working_set_limit_combines_pixels_and_retained_codestream_structure() {
         let (bytes, _) = gray_ramp_jp2(32, 32);
-        let pixel_working_bytes = 32 * 32 * 20;
-        let error = inspect_jp2_with_limits(
-            &bytes,
-            &DecodeLimits {
-                // Pixel storage alone exactly fits; the borrowed marker/tile
-                // view capacities must still be included in the same budget.
-                max_working_bytes: pixel_working_bytes,
-                ..DecodeLimits::default()
-            },
-        )
-        .unwrap_err();
+        let decode_within = |max_working_bytes| {
+            decode_jp2_request(
+                &bytes,
+                &DecodeRequest {
+                    limits: DecodeLimits {
+                        max_working_bytes,
+                        ..DecodeLimits::default()
+                    },
+                    ..DecodeRequest::default()
+                },
+            )
+        };
+        let error = decode_within(4096).unwrap_err();
+        assert!(error.is_limit_exceeded(), "{error:?}");
         assert!(error.to_string().contains("including"));
         assert!(error.to_string().contains("codestream structure"));
+        // Inspecting allocates no planes, so only the structure counts.
+        let limits = DecodeLimits {
+            max_working_bytes: 4096,
+            ..DecodeLimits::default()
+        };
+        inspect_jp2_with_limits(&bytes, &limits).expect("inspect needs no plane memory");
     }
 
     fn maybe_read_archive_org_sample() -> Option<Vec<u8>> {

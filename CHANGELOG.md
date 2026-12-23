@@ -12,6 +12,10 @@ were internal and never published.
   repeatedly against the decoder's 256 MiB retained-bytes limit.
 - Raised the decoded-globals cache ceiling from 32 to 64 MiB, so such globals
   are decoded once per document instead of once per page.
+- Fixed blank pages for large JPEG 2000 images, such as a 600 dpi colour A4
+  scan. The memory check now follows the resolution, region and tiles being
+  decoded instead of the full-size image. A decode that is still refused
+  reports a decode limit rather than a corrupt stream.
 
 ## 0.5.0 — 2026-12-14
 
