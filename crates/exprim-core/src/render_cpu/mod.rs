@@ -81,6 +81,20 @@ fn image_decode_limits(limits: &RenderLimits) -> crate::image::DecodeLimits {
     }
 }
 
+/// What [`CpuBackend::check_images`] found.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ImageCheck {
+    /// Distinct images and image masks looked at.
+    pub images: u32,
+    /// How many of them do not decode at full size.
+    pub undecodable: u32,
+    /// A resource limit, not damaged data, stopped one of those decodes. Such
+    /// an image may still render at a smaller size.
+    pub limit_reached: bool,
+    /// Why; a bounded sample.
+    pub notes: Vec<String>,
+}
+
 /// One image draw lowered to RGB8 plus optional independent opacity for a
 /// non-CPU raster backend.
 ///
@@ -2447,11 +2461,18 @@ impl CpuBackend {
                 page_surface = Some(strip);
             }
             // A dropped draw is noted by every strip it touches; report the
-            // strip that saw the most rather than the sum.
-            if kept.as_ref().is_none_or(|best| {
-                prepared.diagnostics.degraded_draws() > best.diagnostics.degraded_draws()
-            }) {
-                kept = Some(prepared);
+            // strip that saw the most rather than the sum. Dropped images are
+            // matched up by draw, so each counts once.
+            match kept.as_mut() {
+                None => kept = Some(prepared),
+                Some(best)
+                    if prepared.diagnostics.degraded_draws()
+                        > best.diagnostics.degraded_draws() =>
+                {
+                    prepared.diagnostics.merge_strip(&best.diagnostics);
+                    *best = prepared;
+                }
+                Some(best) => best.diagnostics.merge_strip(&prepared.diagnostics),
             }
         }
         stats.ops_total = request.page.operations.len() as u32;
@@ -2622,6 +2643,24 @@ impl CpuBackend {
         Ok((prepared, profile))
     }
 
+    /// Decode every distinct image of a compiled page at full size, drawing
+    /// nothing, and report the ones that fail.
+    pub fn check_images(&self, page: &crate::page_ir::CompiledPage) -> ImageCheck {
+        let decode_limits = image_decode_limits(&crate::render_api::RenderLimits::default());
+        let (decoded, images) = prepared::decode_page(
+            page,
+            &self.options.codecs,
+            &decode_limits,
+            self.options.hinting,
+        );
+        ImageCheck {
+            images,
+            undecodable: decoded.diagnostics.dropped_images(),
+            limit_reached: decoded.diagnostics.limit_reached(),
+            notes: decoded.diagnostics.notes().clone(),
+        }
+    }
+
     /// Decode the compiled page's unique embedded codec payloads without
     /// lowering geometry or rasterizing.
     #[cfg(feature = "profiling")]
@@ -2629,8 +2668,9 @@ impl CpuBackend {
         &self,
         request: &RenderRequest,
     ) -> Result<crate::profiling::ProfileReport, RenderError> {
+        let start = std::time::Instant::now();
         let decode_limits = image_decode_limits(&request.limits);
-        let profile = prepared::decode_page(
+        let (decoded, unique) = prepared::decode_page(
             &request.page,
             &self.options.codecs,
             &decode_limits,
@@ -2639,6 +2679,9 @@ impl CpuBackend {
         if decode_limits.is_cancelled() {
             return Err(RenderError::Cancelled);
         }
+        let mut profile = decoded.profile_report();
+        profile.add_duration("codec.decode_only.total", start.elapsed());
+        profile.increment("codec.decode_only.unique_payloads", u64::from(unique));
         Ok(profile)
     }
 

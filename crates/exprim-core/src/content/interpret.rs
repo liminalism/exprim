@@ -682,7 +682,7 @@ impl<'a> Interpreter<'a> {
                         return Err(e);
                     }
                     self.ctx
-                        .note_recovery(format!("content token skipped ({e})"));
+                        .note_dropped(format!("content token skipped ({e})"), e.is_limit());
                     // Guarantee forward progress. Most malformations leave the
                     // cursor past the offending token (e.g. a keyword where an
                     // operand was expected), so we simply continue. But a
@@ -753,10 +753,11 @@ impl<'a> Interpreter<'a> {
             }
             // Drop the bad operator and reset the operand stack,
             // then continue at the next lexeme.
-            self.ctx.note_recovery(format!(
+            let message = format!(
                 "content operator {} dropped ({e})",
                 String::from_utf8_lossy(&op)
-            ));
+            );
+            self.ctx.note_dropped(message, e.is_limit());
         }
         self.operands.clear();
         Ok(())
@@ -809,6 +810,7 @@ impl<'a> Interpreter<'a> {
             tilings: self.tilings.into(),
             uses_icc_color: self.uses_icc_color,
             uses_overprint: self.uses_overprint,
+            drops: crate::document::ContentDrops::default(),
         }
     }
 
@@ -3012,15 +3014,19 @@ impl<'a> Interpreter<'a> {
         resources: Option<Arc<PdfObject>>,
     ) -> Option<f64> {
         if self.invoke_depth >= self.limits.max_invoke_depth {
-            self.ctx
-                .note_recovery("Type 3 glyph exceeded recursion depth; glyph skipped".to_string());
+            self.ctx.note_dropped(
+                "Type 3 glyph exceeded recursion depth; glyph skipped".to_string(),
+                true,
+            );
             return None;
         }
         let content = match self.snapshot.decode_stream_data(stream, self.ctx) {
             Ok(c) => c,
-            Err(_) => {
-                self.ctx
-                    .note_recovery("Type 3 CharProc stream undecodable; glyph skipped".to_string());
+            Err(e) => {
+                self.ctx.note_dropped(
+                    format!("Type 3 CharProc stream undecodable; glyph skipped ({e})"),
+                    e.is_limit(),
+                );
                 return None;
             }
         };
@@ -3034,7 +3040,7 @@ impl<'a> Interpreter<'a> {
         self.emit(SemanticOp::BeginPaintOrigin(PaintOrigin::Type3Glyph));
         if let Err(e) = self.run(&content) {
             self.ctx
-                .note_recovery(format!("Type 3 CharProc aborted: {e}"));
+                .note_dropped(format!("Type 3 CharProc aborted: {e}"), e.is_limit());
         }
         self.emit(SemanticOp::EndPaintOrigin);
         self.trace_exit(trace_saved);
@@ -4168,7 +4174,11 @@ impl<'a> Interpreter<'a> {
             }
             // `decode_image_data` resolves it to `CodecShared`.
             Ok(SharedDecoded::CodecUnfiltered(_)) => (None, None, None),
-            Err(_) => (None, None, None),
+            Err(e) => {
+                self.ctx
+                    .note_lost_data(format!("image stream filters failed: {e}"), e.is_limit());
+                (None, None, None)
+            }
         };
         let smask = self.build_image_smask(dict);
         // `/SMaskInData` (§7.4.7): a JPXDecode image's own opacity channel acts
@@ -4938,7 +4948,14 @@ impl<'a> Interpreter<'a> {
                 codec_kind(name.as_bytes()),
                 Some(bytes),
             ),
-            Ok(SharedDecoded::CodecUnfiltered(_)) | Err(_) => return None,
+            Ok(SharedDecoded::CodecUnfiltered(_)) => return None,
+            Err(e) => {
+                self.ctx.note_dropped(
+                    format!("soft mask undecodable, image drawn without it: {e}"),
+                    e.is_limit(),
+                );
+                return None;
+            }
         };
         Some(Arc::new(ImageSMask {
             width,
@@ -5036,7 +5053,14 @@ impl<'a> Interpreter<'a> {
                         codec_kind(name.as_bytes()),
                         Some(bytes),
                     ),
-                    Ok(SharedDecoded::CodecUnfiltered(_)) | Err(_) => return None,
+                    Ok(SharedDecoded::CodecUnfiltered(_)) => return None,
+                    Err(e) => {
+                        self.ctx.note_dropped(
+                            format!("stencil mask undecodable, image drawn without it: {e}"),
+                            e.is_limit(),
+                        );
+                        return None;
+                    }
                 };
                 Some(crate::page_ir::ImageMask::Stencil(Arc::new(ImageSMask {
                     width,
@@ -5080,9 +5104,14 @@ impl<'a> Interpreter<'a> {
             if let Some(reference) = d.get(self.intern(b"JBIG2Globals")).cloned()
                 && let Some(resolved) = self.resolve_obj(&reference)
                 && let PdfObject::Stream(stream) = &*resolved
-                && let Ok(bytes) = self.snapshot.decode_stream_data(stream, self.ctx)
             {
-                out.jbig2_globals = Some(Arc::from(bytes));
+                match self.snapshot.decode_stream_data(stream, self.ctx) {
+                    Ok(bytes) => out.jbig2_globals = Some(Arc::from(bytes)),
+                    Err(e) => self.ctx.note_lost_data(
+                        format!("/JBIG2Globals stream undecodable: {e}"),
+                        e.is_limit(),
+                    ),
+                }
             }
             let int = |this: &mut Self, key: &[u8]| -> Option<i64> {
                 let value = d.get(this.intern(key))?.clone();
@@ -5256,7 +5285,7 @@ impl<'a> Interpreter<'a> {
                     return Err(e);
                 }
                 self.ctx
-                    .note_recovery(format!("annotation appearance dropped ({e})"));
+                    .note_dropped(format!("annotation appearance dropped ({e})"), e.is_limit());
             }
         }
         Ok(())
@@ -5678,7 +5707,11 @@ impl<'a> Interpreter<'a> {
             }
             // `decode_image_data` resolves it to `CodecShared`.
             Ok(SharedDecoded::CodecUnfiltered(_)) => (None, None, None),
-            Err(_) => (None, None, None),
+            Err(e) => {
+                self.ctx
+                    .note_lost_data(format!("image stream filters failed: {e}"), e.is_limit());
+                (None, None, None)
+            }
         }
     }
 
@@ -6388,8 +6421,15 @@ impl<'a> Interpreter<'a> {
     ) -> SemShadingKind {
         let background = self.read_background(dict);
         let unsupported = SemShadingKind::Unsupported { background };
-        let Ok(data) = self.snapshot.decode_stream_data(stream, self.ctx) else {
-            return unsupported;
+        let data = match self.snapshot.decode_stream_data(stream, self.ctx) {
+            Ok(data) => data,
+            Err(e) => {
+                self.ctx.note_dropped(
+                    format!("shading mesh stream undecodable, shading skipped: {e}"),
+                    e.is_limit(),
+                );
+                return unsupported;
+            }
         };
         let funcs = dict
             .get(self.intern(b"Function"))
@@ -6725,7 +6765,16 @@ impl<'a> Interpreter<'a> {
         let x_step = dict_num(dict, self.intern(b"XStep")).unwrap_or(bbox[2] - bbox[0]);
         let y_step = dict_num(dict, self.intern(b"YStep")).unwrap_or(bbox[3] - bbox[1]);
         let under_color = under_rgba(under);
-        let content = self.snapshot.decode_stream_data(stream, self.ctx).ok()?;
+        let content = match self.snapshot.decode_stream_data(stream, self.ctx) {
+            Ok(content) => content,
+            Err(e) => {
+                self.ctx.note_dropped(
+                    format!("tiling pattern cell undecodable, pattern skipped: {e}"),
+                    e.is_limit(),
+                );
+                return None;
+            }
+        };
         let pattern_res = match stream.dict.get(self.names.known.resources).cloned() {
             Some(res) => self.resolve_obj(&res),
             None => self.resources.clone(),
@@ -6766,7 +6815,11 @@ impl<'a> Interpreter<'a> {
         } else {
             Vec::new()
         };
-        if result.is_err() {
+        if let Err(e) = result {
+            self.ctx.note_dropped(
+                format!("tiling pattern cell aborted, pattern skipped: {e}"),
+                e.is_limit(),
+            );
             return None;
         }
         let cell = sub.finish(PageBounds {
@@ -7735,7 +7788,10 @@ fn append_content(
                 Ok(resolved) => {
                     append_content(snapshot, &resolved, ctx, sink, Some(*id), depth + 1, limits)?
                 }
-                Err(e) => ctx.note_recovery(format!("page content object {id} unresolved: {e}")),
+                Err(e) => ctx.note_dropped(
+                    format!("page content object {id} unresolved: {e}"),
+                    e.is_limit(),
+                ),
             }
         }
         PdfObject::Array(items) => {
@@ -7766,7 +7822,10 @@ fn append_content(
                         });
                     }
                 }
-                Err(e) => ctx.note_recovery(format!("content stream decode failed, skipped: {e}")),
+                Err(e) => ctx.note_dropped(
+                    format!("content stream decode failed, skipped: {e}"),
+                    e.is_limit(),
+                ),
             }
         }
         _ => {}

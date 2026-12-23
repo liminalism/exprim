@@ -1854,6 +1854,9 @@ impl<'a> PlanBuilder<'a> {
             crate::image::ImageError::TooLarge { .. } => {
                 CoverageError::Limit("codec image exceeds pixel or scratch limit")
             }
+            crate::image::ImageError::LimitExceeded(_) => {
+                CoverageError::Limit("codec image needs more working memory than the scratch limit")
+            }
             other => CoverageError::ImageDecode(other.to_string()),
         })?;
         decoded.validate(&decode_limits).map_err(|err| match err {

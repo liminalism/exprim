@@ -2,10 +2,12 @@
 //!
 //! Subcommands:
 //!   info <file.pdf>                     structural summary + recovery log
-//!   doctor <file.pdf>                   read-only document health report (exprim::doctor)
+//!   doctor <file.pdf>                   read-only document health report (exprim::doctor);
+//!                                       --decode-images also decodes every image
 //!   dump <file.pdf> <page>              semantic display-list dump (Phase 2)
 //!   text <file.pdf> <page>              extracted text and optional geometry
-//!   render <file.pdf> <page> <out.ppm>  render one page via the selected backend
+//!   render <file.pdf> <page> <out.ppm>  render one page via the selected backend; fails
+//!                                       when content was lost and nothing was painted
 //!   attribute <file.pdf> <page> <prefix> diagnostic leaf/origin planes
 //!
 //! An encrypted document's open password comes from `EXPRIM_PASSWORD`, or
@@ -19,6 +21,7 @@
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
+use exprim::RenderReport;
 use exprim::content::PageCompiler;
 use exprim::document::{DocumentLimits, DocumentSnapshot, PageIndex, ParseContext};
 use exprim::page_ir::{DeviceSize, Matrix};
@@ -66,6 +69,7 @@ fn main() -> Result<()> {
     let password = open_password(&mut args);
     let password = password.as_deref();
     let system_fonts = take_flag(&mut args, "--system-fonts");
+    let decode_images = take_flag(&mut args, "--decode-images");
     let text_chars = take_flag(&mut args, "--chars");
     let text_rects = take_flag(&mut args, "--rects");
     let text_words = take_flag(&mut args, "--words");
@@ -83,7 +87,7 @@ fn main() -> Result<()> {
     }
     match args.first().map(String::as_str) {
         Some("info") if args.len() == 2 => info(&args[1], password),
-        Some("doctor") if args.len() == 2 => doctor(&args[1], password),
+        Some("doctor") if args.len() == 2 => doctor(&args[1], decode_images, password),
         Some("dump") if args.len() == 3 => {
             let page: u32 = args[2].parse().context("page must be an integer")?;
             dump(&args[1], page, password)
@@ -121,7 +125,7 @@ fn main() -> Result<()> {
         _ => {
             eprintln!(
                 "usage:\n  pdfr info <file.pdf> [--password <pw>]\n  \
-                 pdfr doctor <file.pdf> [--password <pw>]\n  \
+                 pdfr doctor <file.pdf> [--decode-images] [--password <pw>]\n  \
                  pdfr dump <file.pdf> <page> [--password <pw>]\n  \
                  pdfr text <file.pdf> <page> [--chars] [--rects] [--words] [--rtl] [--no-normalize] [--password <pw>]\n  \
                  pdfr render <file.pdf> <page> <out.ppm> [--system-fonts] [--password <pw>]\n  \
@@ -225,11 +229,19 @@ fn open(path: &str, password: Option<&str>) -> Result<DocumentSnapshot> {
 
 /// qpdf-style read-only document doctor (`exprim::doctor`): structure, xref
 /// health, encryption, per-page compile status, annotations, features.
-fn doctor(path: &str, password: Option<&str>) -> Result<()> {
+fn doctor(path: &str, decode_images: bool, password: Option<&str>) -> Result<()> {
     let bytes = std::fs::read(path).with_context(|| format!("reading {path}"))?;
     let source = Arc::new(OwnedBytesSource::new(bytes));
-    let report = exprim::doctor::examine_with_password(source, DocumentLimits::default(), password);
+    let report = exprim::doctor::examine_with_options(
+        source,
+        DocumentLimits::default(),
+        password,
+        exprim::doctor::ExamineOptions { decode_images },
+    );
     print!("{}", report.summary());
+    if !decode_images {
+        println!("(--decode-images also decodes every image; slow on scans)");
+    }
     Ok(())
 }
 
@@ -286,7 +298,8 @@ fn render(
     let mut ctx = ParseContext::new();
     let annotations = AnnotationMode::default();
     let compiler = compiler(system_fonts, annotations);
-    let page = Arc::new(compiler.compile(&snapshot, PageIndex(page_number), &mut ctx)?);
+    let artifacts = compiler.compile_artifacts(&snapshot, PageIndex(page_number), &mut ctx)?;
+    let page = artifacts.compiled;
 
     // 150 DPI initial default; PDF user space is 72 units/inch.
     let scale = 150.0 / 72.0;
@@ -365,22 +378,32 @@ fn render(
     write_ppm(out, &host)?;
     println!("wrote {out} ({}x{})", host.width, host.height);
     println!("renderer: cpu");
-    if stats.degraded_draws > 0 {
-        // A dropped codec draw is content PDFium would paint that we could not.
-        // Flag it — loudly if it left the page blank (Workstream B3).
-        let tag = if stats.is_silent_blank() {
-            "SILENT BLANK"
+    warn_about_losses(&RenderReport::new(&artifacts.semantic.drops, &stats))
+}
+
+/// Print what a render could not draw. Losing everything is an error, so a
+/// script cannot take a blank file for a rendered page.
+fn warn_about_losses(report: &RenderReport) -> Result<()> {
+    if report.has_dropped_content() {
+        let cause = if report.limit_reached {
+            " (a resource limit was reached)"
         } else {
-            "degraded"
+            ""
         };
         eprintln!(
-            "warning: {tag}: {} image draw(s) dropped (undecodable codec)",
-            stats.degraded_draws
+            "warning: {} image(s) and {} operation(s) dropped{cause}",
+            report.dropped_images, report.dropped_operations,
         );
-        for note in &stats.recovery_notes {
-            eprintln!("  - {note}");
-        }
+    } else if !report.notes.is_empty() {
+        eprintln!("warning: some content was approximated");
     }
+    for note in &report.notes {
+        eprintln!("  - {note}");
+    }
+    anyhow::ensure!(
+        !report.blank,
+        "the page came out blank: none of its content could be drawn"
+    );
     Ok(())
 }
 

@@ -10,7 +10,9 @@
 use std::fmt;
 use std::sync::Arc;
 
-use crate::print::spool::{DeviceCapabilities, JobId, PrinterId, SpoolJob, SpoolPayload, Spooler};
+use crate::print::spool::{
+    DeviceCapabilities, JobId, PrinterId, SheetReportFn, SpoolJob, SpoolPayload, Spooler,
+};
 use crate::print::{ComposeOptions, PrintError, PrintJob, PrintOptions};
 
 /// The lowest composition resolution worth allowing.
@@ -198,6 +200,37 @@ pub fn print_document_with(
     spooler: &dyn Spooler,
     request: &PrintRequest<'_>,
 ) -> Result<SubmittedJob, PrintError> {
+    print_document_with_reports(spooler, request, &mut |_, _| Ok(()))
+}
+
+/// [`print_document_with`], reporting what could not be drawn on each sheet.
+///
+/// `on_sheet` gets the sheet's index and its report as each sheet is composed;
+/// returning an error stops the job. The sheets print whatever the report
+/// says otherwise. See [`Spooler::submit_with_reports`] for the pass-through
+/// route and for custom spoolers, neither of which reports.
+///
+/// # Examples
+///
+/// Refuse to print a sheet that lost a whole page:
+///
+/// ```no_run
+/// # extern crate exprim_core as exprim;
+/// # use exprim::print::{PrintError, PrintRequest, Spooler, SubmittedJob};
+/// # fn print(spooler: &dyn Spooler, request: &PrintRequest<'_>) -> Result<SubmittedJob, PrintError> {
+/// exprim::print::print_document_with_reports(spooler, request, &mut |sheet, report| {
+///     if report.blank {
+///         return Err(PrintError::Spool(format!("sheet {} is blank", sheet + 1)));
+///     }
+///     Ok(())
+/// })
+/// # }
+/// ```
+pub fn print_document_with_reports(
+    spooler: &dyn Spooler,
+    request: &PrintRequest<'_>,
+    on_sheet: SheetReportFn<'_>,
+) -> Result<SubmittedJob, PrintError> {
     request.options.validate()?;
     let capabilities = spooler.capabilities(request.printer)?;
 
@@ -233,7 +266,7 @@ pub fn print_document_with(
             let compose = request
                 .compose
                 .unwrap_or_else(|| compose_options_for(request.options, &capabilities));
-            let id = spooler.submit(SpoolJob {
+            let composed = SpoolJob {
                 printer: request.printer.clone(),
                 title: request.title.to_owned(),
                 options: request.options,
@@ -242,7 +275,8 @@ pub fn print_document_with(
                     sheets: &sheets,
                     compose,
                 },
-            })?;
+            };
+            let id = spooler.submit_with_reports(composed, on_sheet)?;
             Ok(SubmittedJob {
                 id,
                 route: PrintRoute::Composed {

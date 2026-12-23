@@ -54,6 +54,13 @@ pub struct RenderStats {
     /// genuinely empty page. Surfaced so differential tooling can flag it
     /// instead of scoring it clean (Workstream B3 / DEFERRED.md corpus item 1).
     pub degraded_draws: u32,
+    /// Images and image masks that could not be decoded: `degraded_draws`
+    /// without the draws that painted an approximation. In a page rendered in
+    /// strips a draw counts once; an image inside a pattern cell counts for
+    /// every cell painted.
+    pub dropped_images: u32,
+    /// A resource limit, not damaged data, stopped one of those decodes.
+    pub limit_reached: bool,
     /// A bounded, human-readable sample of the degradations (codec + reason).
     pub recovery_notes: Vec<String>,
     /// Fine-grained feature-only lowering/codec attribution.
@@ -189,6 +196,8 @@ impl RenderStats {
         diag: &crate::render_cpu::prepared::RenderDiagnostics,
     ) {
         self.degraded_draws += diag.degraded_draws();
+        self.dropped_images = self.dropped_images.saturating_add(diag.dropped_images());
+        self.limit_reached |= diag.limit_reached();
         let room = 32usize.saturating_sub(self.recovery_notes.len());
         if room > 0 {
             self.recovery_notes

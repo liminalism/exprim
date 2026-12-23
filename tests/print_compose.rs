@@ -633,3 +633,101 @@ fn a_300_dpi_a4_sheet_bands_without_holding_the_whole_raster() {
     assert_eq!(widest_band, 3508 * 128 * 3);
     assert!(painted, "neither page painted anything");
 }
+
+// ---------------------------------------------------------------------------
+// Reports
+// ---------------------------------------------------------------------------
+
+/// Two pages: the quadrant, and a page whose only image is not a JPEG.
+fn half_broken_session() -> RenderSession {
+    let quadrant = "0 0 0 rg\n0 100 100 100 re\nf\n";
+    let image = "q 200 0 0 200 0 0 cm /Im Do Q";
+    let page = |contents: u32| {
+        format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] \
+             /Resources << /XObject << /Im 7 0 R >> >> /Contents {contents} 0 R >>"
+        )
+    };
+    let stream = |dict: &str, data: &str| {
+        format!(
+            "<< {dict} /Length {} >>\nstream\n{data}\nendstream",
+            data.len()
+        )
+    };
+    let bytes = build_pdf(&[
+        "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+        "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>".to_string(),
+        page(5),
+        page(6),
+        stream("", quadrant),
+        stream("", image),
+        stream(
+            "/Type /XObject /Subtype /Image /Width 8 /Height 8 /ColorSpace /DeviceGray \
+             /BitsPerComponent 8 /Filter /DCTDecode",
+            "not a jpeg",
+        ),
+    ]);
+    RenderSession::open(bytes.into(), None).expect("open")
+}
+
+#[test]
+fn sheets_report_the_pages_they_lost() {
+    use exprim::print::spool::{SpoolPayload, file::FILE_PRINTER};
+    use exprim::print::{
+        FileSpooler, PrintJob, PrintOptions, PrinterId, SpoolJob, Spooler,
+        compose_sheet_with_report, impose,
+    };
+
+    let session = half_broken_session();
+    let job = PrintJob::from_session(&session, PrintOptions::default()).unwrap();
+    let sheets = impose(&job, Margins::ZERO).unwrap();
+    assert_eq!(sheets.len(), 2);
+    let compose = options();
+
+    let (raster, clean) = compose_sheet_with_report(&session, &sheets[0], &compose).unwrap();
+    assert!(!clean.has_dropped_content(), "{clean:?}");
+    assert_eq!(
+        raster.pixels,
+        compose_sheet(&session, &sheets[0], &compose)
+            .unwrap()
+            .pixels
+    );
+    let (_, lost) = compose_sheet_with_report(&session, &sheets[1], &compose).unwrap();
+    assert_eq!(lost.dropped_images, 1);
+    assert!(lost.blank);
+
+    // Through a spooler: every sheet reports, and an error stops the job.
+    let dir = std::env::temp_dir().join(format!("exprim-sheet-reports-{}", std::process::id()));
+    let spooler = FileSpooler::new(&dir);
+    let print_options = PrintOptions::default();
+    let spool_job = || SpoolJob {
+        printer: PrinterId::new(FILE_PRINTER),
+        title: "reports".into(),
+        options: &print_options,
+        payload: SpoolPayload::Sheets {
+            session: &session,
+            sheets: &sheets,
+            compose,
+        },
+    };
+    let mut seen = Vec::new();
+    spooler
+        .submit_with_reports(spool_job(), &mut |sheet, report| {
+            seen.push((sheet, report.blank));
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(seen, [(0, false), (1, true)]);
+
+    let before = std::fs::read_dir(&dir).unwrap().count();
+    let stopped = spooler.submit_with_reports(spool_job(), &mut |_, report| {
+        if report.blank {
+            return Err(PrintError::Spool("blank sheet".into()));
+        }
+        Ok(())
+    });
+    assert!(matches!(stopped, Err(PrintError::Spool(_))), "{stopped:?}");
+    let after = std::fs::read_dir(&dir).unwrap().count();
+    assert_eq!(before, after, "a stopped job leaves no sheets behind");
+    std::fs::remove_dir_all(&dir).unwrap();
+}

@@ -13,6 +13,7 @@ pub mod windows;
 
 use crate::print::paper::Margins;
 use crate::print::{ComposeOptions, PrintError, PrintOptions, Sheet};
+use crate::reader::RenderReport;
 
 /// A printer's opaque system identifier — a CUPS queue name, a Windows
 /// printer name.
@@ -171,6 +172,9 @@ pub enum JobStatus {
     Unknown,
 }
 
+/// Receives a sheet's index in the job, from zero, and what is missing from it.
+pub type SheetReportFn<'a> = &'a mut dyn FnMut(u32, &RenderReport) -> Result<(), PrintError>;
+
 /// The platform seam.
 pub trait Spooler: Send + Sync {
     /// Every print queue the system knows.
@@ -199,6 +203,21 @@ pub trait Spooler: Send + Sync {
     }
     /// Send a job to its printer and return the id the system gave it.
     fn submit(&self, job: SpoolJob<'_>) -> Result<JobId, PrintError>;
+    /// [`submit`](Self::submit), calling `on_sheet` with what could not be
+    /// drawn on each sheet once it is composed and before it is printed.
+    ///
+    /// An error from `on_sheet` stops the job and is returned; whether sheets
+    /// before it were already printed is up to the backend. A job passed
+    /// through as PDF composes nothing and reports nothing. The backends in
+    /// this crate all report. The default for others only submits.
+    fn submit_with_reports(
+        &self,
+        job: SpoolJob<'_>,
+        on_sheet: SheetReportFn<'_>,
+    ) -> Result<JobId, PrintError> {
+        let _ = on_sheet;
+        self.submit(job)
+    }
     /// Ask the system where a submitted job stands.
     fn status(&self, job: &JobId) -> Result<JobStatus, PrintError>;
     /// Ask the system to cancel a submitted job.

@@ -32,7 +32,9 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use crate::reader::{DeviceCrop, RasterFormat, RasterPlane, RasterProduct, RenderSession};
+use crate::reader::{
+    DeviceCrop, RasterFormat, RasterPlane, RasterProduct, RenderReport, RenderSession,
+};
 
 use crate::print::paper::Rect;
 use crate::print::{Matrix, PrintError, Sheet};
@@ -199,8 +201,25 @@ pub fn compose_sheet_banded(
     session: &RenderSession,
     sheet: &Sheet,
     options: &ComposeOptions,
-    mut f: impl FnMut(&Band) -> Result<(), PrintError>,
+    f: impl FnMut(&Band) -> Result<(), PrintError>,
 ) -> Result<(), PrintError> {
+    compose_sheet_banded_with_report(session, sheet, options, f).map(|_| ())
+}
+
+/// [`compose_sheet_banded`], and a report of what could not be drawn.
+///
+/// Composition is as tolerant as rendering: a page whose only image cannot be
+/// decoded composes to white paper. The report covers every page on the
+/// sheet; its `blank` is set when any of them came out blank. It is complete
+/// only once the last band has been delivered, so a caller that would rather
+/// not print the sheet has to hold the bands back until then.
+pub fn compose_sheet_banded_with_report(
+    session: &RenderSession,
+    sheet: &Sheet,
+    options: &ComposeOptions,
+    mut f: impl FnMut(&Band) -> Result<(), PrintError>,
+) -> Result<RenderReport, PrintError> {
+    let mut report = RenderReport::default();
     let (width, height) = sheet_pixel_size(sheet, options)?;
     let channels = options.channels();
     let channel_count = channels as usize;
@@ -231,7 +250,9 @@ pub fn compose_sheet_banded(
                 continue;
             }
             if rendered[slot].is_none() {
-                rendered[slot] = Some(render_placement(session, plan, options)?);
+                let (raster, placed) = render_placement(session, plan, options)?;
+                report.absorb(&placed);
+                rendered[slot] = Some(raster);
             }
             let Some(source) = rendered[slot].as_ref() else {
                 continue;
@@ -258,7 +279,7 @@ pub fn compose_sheet_banded(
             }
         }
     }
-    Ok(())
+    Ok(report)
 }
 
 /// Compose one sheet into a single raster.
@@ -272,6 +293,16 @@ pub fn compose_sheet(
     sheet: &Sheet,
     options: &ComposeOptions,
 ) -> Result<SheetRaster, PrintError> {
+    compose_sheet_with_report(session, sheet, options).map(|(raster, _)| raster)
+}
+
+/// [`compose_sheet`], and a report of what could not be drawn on the sheet
+/// (see [`compose_sheet_banded_with_report`]).
+pub fn compose_sheet_with_report(
+    session: &RenderSession,
+    sheet: &Sheet,
+    options: &ComposeOptions,
+) -> Result<(SheetRaster, RenderReport), PrintError> {
     let (width, height) = sheet_pixel_size(sheet, options)?;
     let channels = options.channels();
     let capacity = (width as usize)
@@ -284,16 +315,17 @@ pub fn compose_sheet(
         })?;
 
     let mut pixels = Vec::with_capacity(capacity);
-    compose_sheet_banded(session, sheet, options, |band| {
+    let report = compose_sheet_banded_with_report(session, sheet, options, |band| {
         pixels.extend_from_slice(&band.pixels);
         Ok(())
     })?;
-    Ok(SheetRaster {
+    let raster = SheetRaster {
         width,
         height,
         channels,
         pixels,
-    })
+    };
+    Ok((raster, report))
 }
 
 // ---------------------------------------------------------------------------
@@ -637,7 +669,7 @@ fn render_placement(
     session: &RenderSession,
     plan: &PlacementPlan,
     options: &ComposeOptions,
-) -> Result<PageRaster, PrintError> {
+) -> Result<(PageRaster, RenderReport), PrintError> {
     let page = session.compile(plan.source_page)?;
 
     let crop = plan.source_crop;
@@ -662,8 +694,8 @@ fn render_placement(
     }
 
     // Copied into bands and dropped: no second plane for the RGB packing.
-    let plane = session.render_in_place(&page, &product)?;
-    let (width, height, stride, channels, pixels) = match plane {
+    let rendered = session.render_reported(&page, &product, None, true)?;
+    let (width, height, stride, channels, pixels) = match rendered.plane {
         RasterPlane::Rgb8(surface) => (
             surface.width,
             surface.height,
@@ -679,7 +711,7 @@ fn render_placement(
             surface.pixels,
         ),
     };
-    Ok(PageRaster {
+    let raster = PageRaster {
         origin_x: crop.x0,
         origin_y: crop.y0,
         width,
@@ -687,7 +719,8 @@ fn render_placement(
         stride,
         channels,
         pixels,
-    })
+    };
+    Ok((raster, rendered.report))
 }
 
 /// Copy the part of `source` that falls inside this band.

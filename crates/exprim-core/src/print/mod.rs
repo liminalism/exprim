@@ -104,17 +104,18 @@ pub mod preview;
 pub mod spool;
 
 pub use compose::{
-    Band, ComposeOptions, SheetRaster, compose_sheet, compose_sheet_banded, sheet_pixel_size,
+    Band, ComposeOptions, SheetRaster, compose_sheet, compose_sheet_banded,
+    compose_sheet_banded_with_report, compose_sheet_with_report, sheet_pixel_size,
 };
 pub use job::{
     PrintRequest, PrintRoute, RouteKind, SubmittedJob, compose_options_for, plan_sheets,
-    print_document, print_document_with, route_for, source_pages,
+    print_document, print_document_with, print_document_with_reports, route_for, source_pages,
 };
 pub use layout::{Placement, Sheet, Side, expand_copies, impose, impose_uniform};
 pub use paper::{Margins, Orientation, PaperSize, Rect};
 pub use preview::{PreviewOptions, preview_sheets, render_preview_png};
 pub use spool::{
-    DeviceCapabilities, JobId, JobStatus, PrinterId, PrinterInfo, SpoolJob, Spooler,
+    DeviceCapabilities, JobId, JobStatus, PrinterId, PrinterInfo, SheetReportFn, SpoolJob, Spooler,
     file::FileSpooler,
 };
 

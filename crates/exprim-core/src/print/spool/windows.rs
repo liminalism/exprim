@@ -38,7 +38,8 @@ use windows::Win32::Storage::Xps::{
 use windows::core::{PCWSTR, PWSTR};
 
 use super::{
-    DeviceCapabilities, JobId, JobStatus, PrinterId, PrinterInfo, SpoolJob, SpoolPayload, Spooler,
+    DeviceCapabilities, JobId, JobStatus, PrinterId, PrinterInfo, SheetReportFn, SpoolJob,
+    SpoolPayload, Spooler,
 };
 use crate::print::paper::{Margins, POINTS_PER_INCH, PaperSize};
 use crate::print::{Duplex, Orientation, PrintError, PrintJob, PrintOptions, Sheet};
@@ -168,6 +169,14 @@ impl Spooler for WindowsSpooler {
     }
 
     fn submit(&self, job: SpoolJob<'_>) -> Result<JobId, PrintError> {
+        self.submit_with_reports(job, &mut |_, _| Ok(()))
+    }
+
+    fn submit_with_reports(
+        &self,
+        job: SpoolJob<'_>,
+        on_sheet: SheetReportFn<'_>,
+    ) -> Result<JobId, PrintError> {
         job.options.validate()?;
         match job.payload {
             SpoolPayload::PassThroughPdf(_) => Err(PrintError::Unsupported(
@@ -187,19 +196,20 @@ impl Spooler for WindowsSpooler {
                 let geometry = dc.metrics();
                 geometry.validate_paper(job.options.paper, landscape)?;
                 let job_id = dc.start_doc(&job.title)?;
-                for sheet in sheets {
+                for (index, sheet) in sheets.iter().enumerate() {
                     // Compose straight into the DIB, band by band: GDI gets
                     // the same bytes as before without the composed RGB
                     // sheet existing next to its BGR copy (about 100 MB
                     // each for a 600 dpi Letter colour sheet).
                     let (width, height) = crate::print::compose::sheet_pixel_size(sheet, &compose)?;
                     let mut dib = Dib::blank(width, height)?;
-                    crate::print::compose::compose_sheet_banded(
+                    let report = crate::print::compose::compose_sheet_banded_with_report(
                         session,
                         sheet,
                         &compose,
                         |band| dib.write_band(band),
                     )?;
+                    on_sheet(u32::try_from(index).unwrap_or(u32::MAX), &report)?;
                     dc.print_page(&dib, geometry)?;
                 }
                 dc.end_doc()?;

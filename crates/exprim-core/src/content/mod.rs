@@ -112,6 +112,19 @@ pub enum ContentError {
 }
 
 impl ContentError {
+    /// Whether a resource limit, not the content itself, caused this.
+    pub(crate) fn is_limit(&self) -> bool {
+        match self {
+            ContentError::Document(error) => error.is_limit(),
+            ContentError::Image(error) => error.is_limit(),
+            ContentError::OperatorBudget(_)
+            | ContentError::RecursionDepth(_)
+            | ContentError::OperandStackOverflow(_)
+            | ContentError::NestingDepth(_) => true,
+            _ => false,
+        }
+    }
+
     /// Whether this error must abort the whole page rather than being recovered
     /// past. The DoS guards and explicit cancellation are fatal — operator
     /// budget, XObject/pattern recursion depth, operand-stack overflow, operand
@@ -132,6 +145,17 @@ impl ContentError {
                 | ContentError::Cancelled
         )
     }
+}
+
+/// Lower an already interpreted page to its raster form.
+pub(crate) fn lower_page(page: &SemanticPage) -> CompiledPage {
+    lower::lower(page)
+}
+
+/// Move what this compilation left out from the context into the page.
+fn with_drops(mut page: SemanticPage, ctx: &mut ParseContext) -> SemanticPage {
+    page.drops = std::mem::take(&mut ctx.drops);
+    page
 }
 
 /// One-pass page compilation product for tightly integrated consumers such
@@ -224,6 +248,7 @@ impl PageCompiler {
             rotate: page_ref.rotate,
         };
 
+        ctx.drops = Default::default();
         let content =
             interpret::gather_content(snapshot, page_ref.contents.as_ref(), ctx, &self.limits)?;
         if ctx.is_cancelled() {
@@ -242,7 +267,8 @@ impl PageCompiler {
         if self.annotations && !page_ref.annotations.is_empty() {
             interp.run_annotations(&page_ref.annotations)?;
         }
-        Ok(interp.finish(bounds))
+        let page = interp.finish(bounds);
+        Ok(with_drops(page, ctx))
     }
 
     /// Inventory the page content stream's marked-content spans
@@ -272,6 +298,7 @@ impl PageCompiler {
             return Err(ContentError::Cancelled);
         }
         let page_ref = snapshot.page(page)?.clone();
+        ctx.drops = Default::default();
         let content =
             interpret::gather_content(snapshot, page_ref.contents.as_ref(), ctx, &self.limits)?;
         if ctx.is_cancelled() {
@@ -316,6 +343,7 @@ impl PageCompiler {
             rotate: page_ref.rotate,
         };
 
+        ctx.drops = Default::default();
         let (content, segments) = interpret::gather_content_mapped(
             snapshot,
             page_ref.contents.as_ref(),
@@ -340,7 +368,8 @@ impl PageCompiler {
             interp.run_annotations(&page_ref.annotations)?;
         }
         let trace = interp.take_trace();
-        Ok((interp.finish(bounds), trace))
+        let page = interp.finish(bounds);
+        Ok((with_drops(page, ctx), trace))
     }
 
     /// Compile once and retain both the semantic and lowered artifacts.
@@ -383,6 +412,7 @@ impl PageCompiler {
             crop: Rect { x0, y0, x1, y1 }.normalized(),
             rotate: page_ref.rotate,
         };
+        ctx.drops = Default::default();
         let (content, segments) = interpret::gather_content_mapped(
             snapshot,
             page_ref.contents.as_ref(),
@@ -407,7 +437,8 @@ impl PageCompiler {
             .ok_or(crate::print_ir::PrintInspectionError::Invalid(
                 "print capture",
             ))?;
-        Ok((interp.finish(bounds), print))
+        let page = interp.finish(bounds);
+        Ok((with_drops(page, ctx), print))
     }
 
     /// Compile `page` into the backend-neutral [`CompiledPage`] (roadmap §7
@@ -445,6 +476,7 @@ impl PageCompiler {
         profile.add_duration("compile.page_lookup", page_start.elapsed());
 
         let content_start = std::time::Instant::now();
+        ctx.drops = Default::default();
         let content =
             interpret::gather_content(snapshot, page_ref.contents.as_ref(), ctx, &self.limits)?;
         profile.add_duration("compile.content_gather", content_start.elapsed());
@@ -469,7 +501,7 @@ impl PageCompiler {
         profile.add_duration("compile.interpret", interpret_start.elapsed());
 
         let finish_start = std::time::Instant::now();
-        let semantic = interp.finish(bounds);
+        let semantic = with_drops(interp.finish(bounds), ctx);
         profile.add_duration("compile.semantic_finish", finish_start.elapsed());
         let lower_start = std::time::Instant::now();
         let compiled = lower::lower(&semantic);

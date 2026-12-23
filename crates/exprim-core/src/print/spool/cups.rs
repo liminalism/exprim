@@ -19,7 +19,8 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::{
-    DeviceCapabilities, JobId, JobStatus, PrinterId, PrinterInfo, SpoolJob, SpoolPayload, Spooler,
+    DeviceCapabilities, JobId, JobStatus, PrinterId, PrinterInfo, SheetReportFn, SpoolJob,
+    SpoolPayload, Spooler,
 };
 use crate::print::paper::{Margins, PaperSize};
 use crate::print::{Duplex, Orientation, PageRange, PrintError, PrintOptions, Scaling};
@@ -59,6 +60,14 @@ impl Spooler for CupsSpooler {
     }
 
     fn submit(&self, job: SpoolJob<'_>) -> Result<JobId, PrintError> {
+        self.submit_with_reports(job, &mut |_, _| Ok(()))
+    }
+
+    fn submit_with_reports(
+        &self,
+        job: SpoolJob<'_>,
+        on_sheet: SheetReportFn<'_>,
+    ) -> Result<JobId, PrintError> {
         match job.payload {
             SpoolPayload::PassThroughPdf(bytes) => {
                 // `lp` reads the document from stdin when given no file
@@ -82,7 +91,7 @@ impl Spooler for CupsSpooler {
                 // composed sheets are staged as images and handed to one `lp`
                 // invocation in order.
                 let staging = staging_dir()?;
-                let result = self.submit_sheets(&job, session, sheets, compose, &staging);
+                let result = self.submit_sheets(&job, session, sheets, compose, &staging, on_sheet);
                 // `lp` copies the files into the spool directory before it
                 // returns, so removing the staging directory now is safe.
                 let _ = std::fs::remove_dir_all(&staging);
@@ -122,6 +131,7 @@ impl CupsSpooler {
         sheets: &[crate::print::Sheet],
         compose: crate::print::ComposeOptions,
         staging: &Path,
+        on_sheet: SheetReportFn<'_>,
     ) -> Result<JobId, PrintError> {
         if sheets.is_empty() {
             return Err(PrintError::EmptyRange);
@@ -132,7 +142,8 @@ impl CupsSpooler {
             // Composed band by band straight into the PNG encoder, so no
             // whole composed sheet is held; the staging directory, partial
             // file included, is removed by the caller on any failure.
-            super::file::write_composed_sheet_png(&path, session, sheet, &compose)?;
+            let report = super::file::write_composed_sheet_png(&path, session, sheet, &compose)?;
+            on_sheet(u32::try_from(n).unwrap_or(u32::MAX), &report)?;
             files.push(path);
         }
         let args = build_lp_args(

@@ -801,8 +801,10 @@ fn paint_image(
         // means the IR invariant broke upstream. Skip the draw (never panic a
         // page) and record the degradation.
         let Some(cid) = img.clip else {
-            page.diagnostics
-                .note_degraded("image draw skipped: masked clip without a clip id".into());
+            page.diagnostics.note_dropped_image(
+                "image draw skipped: masked clip without a clip id".into(),
+                false,
+            );
             return;
         };
         let Some(source) = resident_mask(page, raster, masks, cid, stats) else {

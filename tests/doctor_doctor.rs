@@ -661,3 +661,47 @@ fn ordinary_and_unopenable_documents_are_not_linearized() {
     let report = examine_bytes(b"this is not a pdf at all".to_vec());
     assert!(!report.linearized);
 }
+
+/// The compile check never opens an encoded image, so an image that cannot be
+/// decoded shows up only when decoding is asked for, and the report says
+/// which of the two it did.
+#[test]
+fn undecodable_images_show_only_when_images_are_decoded() {
+    use exprim::doctor::{ExamineOptions, examine_with_options};
+
+    let mut pdf = PdfBuilder::new();
+    pdf.add_object(1, "<< /Type /Catalog /Pages 2 0 R >>");
+    pdf.add_object(2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    pdf.add_object(
+        3,
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 99 99] \
+         /Resources << /XObject << /A 5 0 R /B 6 0 R >> >> /Contents 4 0 R >>",
+    );
+    // The broken image is drawn twice and still counts once.
+    pdf.add_stream(4, "", b"/A Do /A Do /B Do");
+    let image = "/Type /XObject /Subtype /Image /Width 2 /Height 2 /ColorSpace /DeviceGray \
+         /BitsPerComponent 8";
+    pdf.add_stream(5, &format!("{image} /Filter /DCTDecode"), b"not a jpeg");
+    pdf.add_stream(6, image, &[0, 80, 160, 240]);
+    pdf.finish_classic_xref("/Root 1 0 R");
+    let bytes = pdf.into_bytes();
+
+    let quick = examine_bytes(bytes.clone());
+    assert!(matches!(quick.pages[0].compile, CompileStatus::Ok { .. }));
+    assert!(quick.pages[0].image_check.is_none());
+    assert!(quick.summary().contains("image decoding: not checked"));
+
+    let source: Arc<dyn PdfSource> = Arc::new(OwnedBytesSource::new(bytes));
+    let options = ExamineOptions {
+        decode_images: true,
+    };
+    let full = examine_with_options(source, DocumentLimits::default(), None, options);
+    let check = full.pages[0].image_check.as_ref().expect("checked");
+    assert_eq!((check.images, check.undecodable), (2, 1), "{check:?}");
+    assert!(!check.limit_reached);
+    let summary = full.summary();
+    assert!(
+        summary.contains("image decoding: 2 image(s) checked, 1 undecodable"),
+        "{summary}"
+    );
+}

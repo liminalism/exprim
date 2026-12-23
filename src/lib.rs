@@ -72,6 +72,7 @@
 //! | Page count, page boxes and rotation | [`RenderSession::page_count`], [`RenderSession::page_geometry`] |
 //! | A page as a PNG or JPEG | [`RenderSession::export_page`], [`ExportOptions`] |
 //! | A page as raw pixels, at any size or cropped | [`RenderSession::compile`], [`RenderSession::render`], [`RasterProduct`] |
+//! | A raster plus what could not be drawn on it | [`RenderSession::render_with_report`], [`RenderReport`] |
 //! | Text of a page | [`page_text`], [`has_text_layer`] |
 //! | Words with their positions | [`positioned_words`] |
 //! | Whether a page needs text recognition | [`page_text_evidence`] |
@@ -129,7 +130,9 @@
 //! by scanning. After that, failures are per page: a page whose content
 //! cannot be interpreted or rendered returns an error for that page, and the
 //! others still work. Bookmark and metadata readers skip what they cannot
-//! resolve and return what remains. A panic inside the renderer is caught and
+//! resolve and return what remains. Rendering skips what it cannot draw, so a
+//! page can succeed and still miss an image, or all of its content;
+//! [`RenderSession::render_with_report`] says what is missing. A panic inside the renderer is caught and
 //! reported as [`ReadError::Render`].
 //!
 //! ## Threads and memory

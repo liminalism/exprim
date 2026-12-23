@@ -8,7 +8,6 @@
 //! then walks compact commands with **no `Arc` indexing, transform
 //! composition, or resource lookup in the hot loop** (advice §14).
 
-#[cfg(feature = "profiling")]
 use std::collections::HashSet;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -1341,8 +1340,15 @@ pub enum PreparedOp {
 /// request-local and never crosses threads.
 #[derive(Debug, Default)]
 pub struct RenderDiagnostics {
-    /// Count of draws dropped due to a codec-decode failure this page.
+    /// Count of draws dropped or approximated this page.
     degraded_draws: std::cell::Cell<u32>,
+    /// The display op being lowered, as its index in the page.
+    op: std::cell::Cell<usize>,
+    /// The op of each image or image mask that was dropped, in op order, so
+    /// strips that meet the same draw report it once.
+    dropped_images: std::cell::RefCell<Vec<usize>>,
+    /// An image was dropped for a resource limit, not for damaged data.
+    limit_reached: std::cell::Cell<bool>,
     /// A bounded sample of human-readable reasons (codec + error).
     notes: std::cell::RefCell<Vec<String>>,
 }
@@ -1351,7 +1357,52 @@ impl RenderDiagnostics {
     /// Cap on retained note strings; the counter is always exact.
     const MAX_NOTES: usize = 32;
 
-    /// Record one dropped draw and (up to the cap) its reason.
+    /// Attribute what follows to display op `index`.
+    fn begin_op(&self, index: usize) {
+        self.op.set(index);
+    }
+
+    /// Record one image or image mask that could not be decoded.
+    pub(crate) fn note_dropped_image(&self, reason: String, limit: bool) {
+        self.dropped_images.borrow_mut().push(self.op.get());
+        self.limit_reached.set(self.limit_reached.get() | limit);
+        self.note_degraded(reason);
+    }
+
+    /// Images and image masks dropped.
+    pub fn dropped_images(&self) -> u32 {
+        u32::try_from(self.dropped_images.borrow().len()).unwrap_or(u32::MAX)
+    }
+
+    /// Whether a resource limit dropped any of them.
+    pub fn limit_reached(&self) -> bool {
+        self.limit_reached.get()
+    }
+
+    /// Add the images another strip of the same page dropped. A draw both
+    /// strips dropped counts once.
+    pub(crate) fn merge_strip(&self, other: &Self) {
+        let mut mine = self.dropped_images.borrow_mut();
+        let theirs = other.dropped_images.borrow();
+        let mut merged = Vec::with_capacity(mine.len().max(theirs.len()));
+        let (mut a, mut b) = (mine.iter().peekable(), theirs.iter().peekable());
+        while let Some(&next) = a.peek().into_iter().chain(b.peek()).min() {
+            merged.push(*next);
+            a.next_if_eq(&next);
+            b.next_if_eq(&next);
+        }
+        *mine = merged;
+        self.limit_reached
+            .set(self.limit_reached.get() | other.limit_reached.get());
+        let mut notes = self.notes.borrow_mut();
+        for note in other.notes.borrow().iter() {
+            if notes.len() < Self::MAX_NOTES && !notes.contains(note) {
+                notes.push(note.clone());
+            }
+        }
+    }
+
+    /// Record one degraded draw and (up to the cap) its reason.
     pub(crate) fn note_degraded(&self, reason: String) {
         self.degraded_draws.set(self.degraded_draws.get() + 1);
         let mut notes = self.notes.borrow_mut();
@@ -1961,16 +2012,15 @@ pub fn lower_with_decode_cache(
     )
 }
 
-/// Decode every unique codec payload reachable from a compiled page without
-/// performing geometry lowering or raster work.
-#[cfg(feature = "profiling")]
-pub fn decode_page(
+/// Decode every unique image payload reachable from a compiled page, at full
+/// size, without geometry lowering or raster work. Returns how many there
+/// were; failures are in the returned page's diagnostics.
+pub(crate) fn decode_page(
     page: &CompiledPage,
     codecs: &crate::image::CodecRegistry,
     decode_limits: &crate::image::DecodeLimits,
     hinting: crate::font::HintingPolicy,
-) -> crate::profiling::ProfileReport {
-    let start = std::time::Instant::now();
+) -> (CpuPreparedPage, u32) {
     let out = CpuPreparedPage {
         size: DeviceSize {
             width: 1,
@@ -1991,37 +2041,42 @@ pub fn decode_page(
         rows: (0, u32::MAX),
         op_extent: None,
         strip_decodes: None,
+        #[cfg(feature = "profiling")]
         profile: std::cell::RefCell::new(crate::profiling::ProfileReport::new()),
+        #[cfg(feature = "profiling")]
         decode_cache: None,
+        #[cfg(feature = "profiling")]
         lower_prof: Default::default(),
     };
     let mut seen = HashSet::new();
     decode_page_images(page, &out, &mut seen);
-    let mut profile = out.profile_report();
-    profile.add_duration("codec.decode_only.total", start.elapsed());
-    profile.increment("codec.decode_only.unique_payloads", seen.len() as u64);
-    profile
+    let unique = u32::try_from(seen.len()).unwrap_or(u32::MAX);
+    (out, unique)
 }
 
-#[cfg(feature = "profiling")]
-fn decode_page_images(
-    page: &CompiledPage,
-    out: &CpuPreparedPage,
-    seen: &mut HashSet<DecodeCacheKey>,
-) {
+/// One payload as one kind of image: the same bytes decode once.
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct PayloadKey {
+    data: (usize, usize),
+    size: (u32, u32),
+    bits_per_component: u8,
+    is_mask: bool,
+}
+
+impl PayloadKey {
+    fn new(data: &[u8], size: (u32, u32), bits_per_component: u8, is_mask: bool) -> Self {
+        Self {
+            data: (data.as_ptr() as usize, data.len()),
+            size,
+            bits_per_component,
+            is_mask,
+        }
+    }
+}
+
+fn decode_page_images(page: &CompiledPage, out: &CpuPreparedPage, seen: &mut HashSet<PayloadKey>) {
     for image in page.images.iter() {
-        decode_unique_payload(
-            out,
-            seen,
-            image.codec,
-            image.codec_data.as_deref(),
-            image.width,
-            image.height,
-            image.bits_per_component,
-            image.is_stencil,
-            !image.is_stencil && image.smask_in_data != 0,
-            image.codec_parms.clone(),
-        );
+        decode_unique_image(out, seen, image);
         if let Some(mask) = image.smask.as_deref() {
             decode_unique_mask(out, seen, mask);
         }
@@ -2034,68 +2089,55 @@ fn decode_page_images(
     }
 }
 
-#[cfg(feature = "profiling")]
-fn decode_unique_mask(
+fn decode_unique_image(
     out: &CpuPreparedPage,
-    seen: &mut HashSet<DecodeCacheKey>,
-    mask: &crate::page_ir::ImageSMask,
+    seen: &mut HashSet<PayloadKey>,
+    image: &crate::page_ir::ImageIr,
 ) {
-    decode_unique_payload(
-        out,
-        seen,
-        mask.codec,
-        mask.codec_data.as_deref(),
-        mask.width,
-        mask.height,
-        mask.bits_per_component,
-        true,
-        false,
-        mask.codec_parms.clone(),
-    );
-}
-
-#[cfg(feature = "profiling")]
-#[allow(clippy::too_many_arguments)]
-fn decode_unique_payload(
-    out: &CpuPreparedPage,
-    seen: &mut HashSet<DecodeCacheKey>,
-    kind: Option<crate::page_ir::ImageCodecKind>,
-    data: Option<&[u8]>,
-    width: u32,
-    height: u32,
-    bpc: u8,
-    is_mask: bool,
-    want_alpha: bool,
-    parms: Option<crate::page_ir::CodecParms>,
-) {
-    let (Some(kind), Some(data)) = (kind, data) else {
-        return;
-    };
-    let key = DecodeCacheKey {
-        data_ptr: data.as_ptr() as usize,
-        data_len: data.len(),
-        codec: match kind {
-            crate::page_ir::ImageCodecKind::Dct => 0,
-            crate::page_ir::ImageCodecKind::Jpx => 1,
-            crate::page_ir::ImageCodecKind::Jbig2 => 2,
-            crate::page_ir::ImageCodecKind::CcittFax => 3,
-        },
-        width,
-        height,
-        bpc,
-        is_mask,
-        // Warm-up decodes the payload at full resolution (it has no single draw
-        // footprint); real per-draw reduced decodes carry a distinct key.
-        target: None,
-    };
-    if !seen.insert(key) {
+    let size = (image.width, image.height);
+    let bits = image.bits_per_component;
+    // Filter-decoded samples are the check; there is nothing left to decode.
+    if let Some(samples) = image.samples.as_deref() {
+        seen.insert(PayloadKey::new(samples, size, bits, image.is_stencil));
         return;
     }
-    let Some(decoded) = decode_codec_samples(
-        out, kind, data, width, height, bpc, is_mask, want_alpha, true, parms, None, None,
-    ) else {
+    let Some(data) = image.codec_data.as_deref() else {
+        out.diagnostics.note_dropped_image(
+            "image has no decodable samples (upstream filter decode failed)".into(),
+            false,
+        );
         return;
     };
+    if seen.insert(PayloadKey::new(data, size, bits, image.is_stencil))
+        && let Some((decoded, _)) = decode_codec_image(out, image, None, true, None)
+    {
+        release_decoded(out, &decoded);
+    }
+}
+
+fn decode_unique_mask(
+    out: &CpuPreparedPage,
+    seen: &mut HashSet<PayloadKey>,
+    mask: &crate::page_ir::ImageSMask,
+) {
+    let data = mask.codec_data.as_deref().unwrap_or(&mask.samples);
+    let size = (mask.width, mask.height);
+    if seen.insert(PayloadKey::new(data, size, mask.bits_per_component, true))
+        && let Some(decoded) = resolve_smask(out, Some(mask), None)
+    {
+        #[cfg(feature = "profiling")]
+        out.profile
+            .borrow_mut()
+            .release_bytes(decoded.samples.len() as u64);
+        drop(decoded);
+    }
+}
+
+/// A decode-only pass drops each raster at once; keep the profile's live-byte
+/// count in step.
+#[cfg_attr(not(feature = "profiling"), allow(unused_variables))]
+fn release_decoded(out: &CpuPreparedPage, decoded: &CodecSamples) {
+    #[cfg(feature = "profiling")]
     out.profile
         .borrow_mut()
         .release_bytes(decoded.samples.len() as u64);
@@ -2469,6 +2511,7 @@ fn lower_impl(
             }
         }
         out.op_extent = None;
+        out.diagnostics.begin_op(op_index);
         #[cfg(feature = "profiling")]
         {
             // Close the previous operation's bucket, then open this one's.
@@ -3562,9 +3605,10 @@ fn lower_image(
             // `samples = None, codec = None` when the Flate/LZW/etc. chain fails).
             // The latter is a *content-losing* drop that must never be silent.
             let (Some(_), Some(_)) = (ir.codec, ir.codec_data.as_ref()) else {
-                out.diagnostics.note_degraded(
+                out.diagnostics.note_dropped_image(
                     "image draw dropped: no decodable samples (upstream filter decode failed)"
                         .into(),
+                    false,
                 );
                 return None;
             };
@@ -3680,12 +3724,13 @@ fn codec_color_space(
                 // paint garbage, and record it so the drop is never
                 // silent (the tracking hole R1 exposed: a *successful*
                 // decode can still blank a page).
-                out.diagnostics.note_degraded(format!(
+                let reason = format!(
                     "image draw dropped: {} color space over a multi-component {:?} \
                      codec output (palette/tint expects one component)",
                     reinterpreting_space_name(&ir.color_space),
                     d.color_space,
-                ));
+                );
+                out.diagnostics.note_dropped_image(reason, false);
                 None
             }
         }
@@ -3748,9 +3793,10 @@ fn in_data_alpha_smask(
         2 => {
             let Some(unassociated) = unpremultiply_in_data_alpha(&d.samples, &opacity, d.format)
             else {
-                out.diagnostics.note_degraded(
+                out.diagnostics.note_dropped_image(
                     "JPX premultiplied in-data alpha has an invalid decoded layout, draw skipped"
                         .into(),
+                    false,
                 );
                 return None;
             };
@@ -4572,9 +4618,10 @@ fn decode_codec_samples(
         crate::page_ir::ImageCodecKind::CcittFax => StreamFilter::CcittFax,
     };
     let Some(codec) = out.codecs.get(filter) else {
-        out.diagnostics.note_degraded(format!(
-            "{filter:?} image draw skipped: no codec registered"
-        ));
+        out.diagnostics.note_dropped_image(
+            format!("{filter:?} image draw skipped: no codec registered"),
+            false,
+        );
         return None;
     };
     let descriptor = ImageDescriptor {
@@ -4696,20 +4743,22 @@ fn decode_codec_samples(
                 // The decode failed: this draw is silently dropped (blank). Record
                 // it so a page left blank by an undecodable image is never mistaken
                 // for a clean render (Workstream B3 / DEFERRED.md corpus item 1).
-                out.diagnostics.note_degraded(format!(
+                let reason = format!(
                     "{filter:?} {} image decode failed, draw skipped: {e}",
                     if is_mask { "mask" } else { "base" }
-                ));
+                );
+                out.diagnostics.note_dropped_image(reason, e.is_limit());
                 return None;
             }
         },
     };
     if let Err(e) = img.validate(&out.decode_limits) {
         if !matches!(e, crate::image::ImageError::Cancelled) {
-            out.diagnostics.note_degraded(format!(
+            let reason = format!(
                 "{filter:?} {} codec returned an invalid raster, draw skipped: {e}",
                 if is_mask { "mask" } else { "base" }
-            ));
+            );
+            out.diagnostics.note_dropped_image(reason, e.is_limit());
         }
         return None;
     }

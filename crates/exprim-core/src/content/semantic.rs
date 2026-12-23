@@ -449,6 +449,9 @@ pub struct SemanticPage {
     pub uses_icc_color: bool,
     /// An ExtGState turned overprint on (`/OP` or `/op` true).
     pub uses_overprint: bool,
+    /// Content the interpreter left out. Empty on a pattern cell: the page
+    /// that uses the cell carries its drops.
+    pub drops: crate::document::ContentDrops,
 }
 
 impl SemanticPage {
@@ -465,6 +468,7 @@ impl SemanticPage {
             tilings: Arc::from([]),
             uses_icc_color: false,
             uses_overprint: false,
+            drops: crate::document::ContentDrops::default(),
         }
     }
 }

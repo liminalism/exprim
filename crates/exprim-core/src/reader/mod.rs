@@ -9,6 +9,7 @@ mod intake;
 mod metadata;
 mod outline;
 mod page_cache;
+mod report;
 mod session;
 mod text;
 
@@ -20,6 +21,7 @@ pub use font_metrics::{FaceBBox, FaceMetrics, read_face_metrics};
 pub use intake::{CompileStatus, DocumentIntake, examine_document};
 pub use metadata::{DocumentMetadata, extract_metadata};
 pub use outline::{OwnedBookmarkNode, extract_outline};
+pub use report::{RenderReport, RenderedPage};
 pub use session::{
     AnalysisTarget, BaseTarget, CancellationToken, CompiledDocumentPage, DecodeReference,
     DeviceCrop, GraySuitability, GraySurface, Jbig2StencilPolarity, OcrTarget, PageGeometry,

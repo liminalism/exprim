@@ -311,7 +311,7 @@ fn decoder_limits(limits: &DecodeLimits, px_budget: u64) -> Jbig2Limits {
 /// reported distinctly from malformed input.
 fn map_err(e: DecodeError) -> ImageError {
     match &e {
-        DecodeError::Limit(_) => ImageError::Decode(format!("JBIG2: limit exceeded: {e}")),
+        DecodeError::Limit(_) => ImageError::LimitExceeded(format!("JBIG2: {e}")),
         _ => ImageError::Decode(format!("JBIG2: {e}")),
     }
 }
@@ -440,7 +440,7 @@ mod tests {
         );
         assert!(matches!(
             err,
-            Err(ImageError::Decode(_)) | Err(ImageError::TooLarge { .. })
+            Err(ImageError::LimitExceeded(_)) | Err(ImageError::TooLarge { .. })
         ));
     }
 

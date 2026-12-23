@@ -16,6 +16,23 @@ were internal and never published.
   scan. The memory check now follows the resolution, region and tiles being
   decoded instead of the full-size image. A decode that is still refused
   reports a decode limit rather than a corrupt stream.
+- Added `RenderSession::render_with_report`, which returns the raster with a
+  `RenderReport`: images and operations dropped, whether a resource limit was
+  the cause, and whether the page came out blank. `render` and the other
+  methods are unchanged and still succeed on such pages.
+- Added reports for printed sheets: `compose_sheet_with_report`,
+  `compose_sheet_banded_with_report`, `Spooler::submit_with_reports` and
+  `print_document_with_reports`, whose callback can stop the job.
+- **Breaking:** added `ImageError::LimitExceeded`. JPEG 2000 and JBIG2 decodes
+  stopped by a resource limit returned `ImageError::Decode` before.
+- `doctor` says that it did not decode images, and does with
+  `pdfr doctor --decode-images` or `doctor::examine_with_options`.
+- `pdfr render` fails when a page lost content and nothing was painted. It
+  still writes the image, and only warns about partial losses.
+- Undecodable pattern cells, shading meshes, soft masks and `/JBIG2Globals`
+  streams are recorded instead of ignored, so `doctor` can now call such pages
+  degraded.
+- Fixed the `profiling` feature, which did not compile.
 
 ## 0.5.0 — 2026-12-14
 

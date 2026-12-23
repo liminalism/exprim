@@ -387,8 +387,7 @@ impl JpxCodec {
     ) -> Result<JpxColorMetadata, ImageError> {
         limits.check_input(data.len())?;
         let codec_limits = decoder_limits(limits);
-        let prepared = jp2lam::prepare_jp2(data, &codec_limits)
-            .map_err(|e| ImageError::Decode(format!("JPX: {e}")))?;
+        let prepared = jp2lam::prepare_jp2(data, &codec_limits).map_err(map_err)?;
         if limits.is_cancelled() {
             return Err(ImageError::Cancelled);
         }
@@ -421,8 +420,7 @@ impl JpxCodec {
         // `PreparedJp2` handle: zero ICC copy, zero duplicate header/tile-part
         // parse when `decode_prepared_into_cancellable` runs below.
         let codec_limits = decoder_limits(limits);
-        let prepared = jp2lam::prepare_jp2(data, &codec_limits)
-            .map_err(|e| ImageError::Decode(format!("JPX: {e}")))?;
+        let prepared = jp2lam::prepare_jp2(data, &codec_limits).map_err(map_err)?;
         if limits.is_cancelled() {
             return Err(ImageError::Cancelled);
         }
@@ -490,9 +488,7 @@ impl JpxCodec {
         let decoded_dims = if packed_direct {
             Some(match region_dims {
                 Some(dims) => dims,
-                None => prepared
-                    .decoded_dimensions(resolution)
-                    .map_err(|e| ImageError::Decode(format!("JPX: {e}")))?,
+                None => prepared.decoded_dimensions(resolution).map_err(map_err)?,
             })
         } else {
             None
@@ -616,13 +612,7 @@ impl JpxCodec {
                     &check_cancel,
                 )
             })
-            .map_err(|e| {
-                if e.is_cancelled() {
-                    ImageError::Cancelled
-                } else {
-                    ImageError::Decode(format!("JPX: {e}"))
-                }
-            })?;
+            .map_err(map_err)?;
         if limits.is_cancelled() {
             return Err(ImageError::Cancelled);
         }
@@ -665,13 +655,7 @@ impl JpxCodec {
                     .decoder
                     .decode_prepared_cancellable(prepared, &request, &check_cancel)
             })
-            .map_err(|e| {
-                if e.is_cancelled() {
-                    ImageError::Cancelled
-                } else {
-                    ImageError::Decode(format!("JPX: {e}"))
-                }
-            })?;
+            .map_err(map_err)?;
         if limits.is_cancelled() {
             return Err(ImageError::Cancelled);
         }
@@ -856,9 +840,7 @@ fn resolve_jpx_output_format(
             }
         }
         (ExtendedColorSpace::Gray, ColorSpace::Gray) if ncomp == 1 => Ok((DecodedFormat::Gray8, 1)),
-        (ExtendedColorSpace::Srgb, ColorSpace::Srgb)
-            if ncomp == 3 || (ncomp == 4 && has_alpha) =>
-        {
+        (ExtendedColorSpace::Srgb, ColorSpace::Srgb) if ncomp == 3 || (ncomp == 4 && has_alpha) => {
             if ncomp == 4 && want_alpha {
                 Ok((DecodedFormat::Rgba8, 4))
             } else {
@@ -869,9 +851,7 @@ fn resolve_jpx_output_format(
             ExtendedColorSpace::YCbCr | ExtendedColorSpace::Yuv,
             ColorSpace::YCbCr | ColorSpace::Yuv,
         ) if ncomp == 3 => Ok((DecodedFormat::Rgb8, 3)),
-        (ExtendedColorSpace::Cmyk, ColorSpace::Cmyk)
-            if ncomp == 4 || (ncomp == 5 && has_alpha) =>
-        {
+        (ExtendedColorSpace::Cmyk, ColorSpace::Cmyk) if ncomp == 4 || (ncomp == 5 && has_alpha) => {
             if ncomp == 5 && !params.ignore_alpha {
                 Err(ImageError::Decode(
                     "JPX: 5-component CMYK+alpha cannot be represented in DecodedFormat".into(),
@@ -1066,9 +1046,7 @@ fn project_decoded_region(
     if rw == 0 || rh == 0 {
         return Err(ImageError::Decode("JPX: empty decode region".into()));
     }
-    let (dec_w, dec_h) = prepared
-        .decoded_dimensions(resolution)
-        .map_err(|e| ImageError::Decode(format!("JPX: {e}")))?;
+    let (dec_w, dec_h) = prepared.decoded_dimensions(resolution).map_err(map_err)?;
     if rx >= dec_w || ry >= dec_h {
         return Err(ImageError::Decode(
             "JPX: decode region lies outside decoded bounds".into(),
@@ -1076,9 +1054,7 @@ fn project_decoded_region(
     }
     let rw = rw.min(dec_w - rx);
     let rh = rh.min(dec_h - ry);
-    let reduce_levels = prepared
-        .reduce_levels(resolution)
-        .map_err(|e| ImageError::Decode(format!("JPX: {e}")))?;
+    let reduce_levels = prepared.reduce_levels(resolution).map_err(map_err)?;
     if reduce_levels == 0 {
         return Ok((
             DecodeRegion {
@@ -1143,6 +1119,17 @@ fn zeroed_arc(len: usize) -> Arc<[u8]> {
     let data = Arc::<[u8]>::new_zeroed_slice(len);
     // SAFETY: `new_zeroed_slice` initialized every `u8` to a valid zero value.
     unsafe { data.assume_init() }
+}
+
+/// A codec error in the renderer's terms: a limit stays apart from bad data.
+fn map_err(error: jp2lam::Jp2LamError) -> ImageError {
+    if error.is_cancelled() {
+        ImageError::Cancelled
+    } else if error.is_limit_exceeded() {
+        ImageError::LimitExceeded(format!("JPX: {}", error.message()))
+    } else {
+        ImageError::Decode(format!("JPX: {error}"))
+    }
 }
 
 fn decoder_limits(limits: &DecodeLimits) -> Jp2DecodeLimits {
@@ -1270,9 +1257,8 @@ mod tests {
         let codec = JpxCodec::default();
         let refused = codec
             .decode(&encoded, &descriptor, &DecodeParameters::default(), &limits)
-            .expect_err("full size exceeds the limit")
-            .to_string();
-        assert!(refused.contains("limit exceeded"), "{refused}");
+            .expect_err("full size exceeds the limit");
+        assert!(matches!(refused, ImageError::LimitExceeded(_)), "{refused}");
 
         let drawn = DecodeParameters {
             target_size: Some((side / 4, side / 4)),
@@ -1330,7 +1316,13 @@ mod tests {
             .expect("full decode");
         let region = (12, 16, 20, 24);
         let cropped = codec
-            .decode_region(&encoded, &desc, &DecodeParameters::default(), region, &limits)
+            .decode_region(
+                &encoded,
+                &desc,
+                &DecodeParameters::default(),
+                region,
+                &limits,
+            )
             .expect("region decode");
         assert_eq!((cropped.width, cropped.height), (20, 24));
         assert_eq!(cropped.format, DecodedFormat::Rgb8);
@@ -1369,7 +1361,13 @@ mod tests {
         // Mismatched descriptor dimensions are rejected on decode_region so callers
         // never project UV coordinates against the wrong SIZ grid.
         let mismatched = base_descriptor(w * 2, h * 2, 8, None);
-        let err = codec.decode_region(&encoded, &mismatched, &DecodeParameters::default(), region, &limits);
+        let err = codec.decode_region(
+            &encoded,
+            &mismatched,
+            &DecodeParameters::default(),
+            region,
+            &limits,
+        );
         assert!(matches!(err, Err(ImageError::Decode(_))));
     }
 

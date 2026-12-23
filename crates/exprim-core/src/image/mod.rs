@@ -104,4 +104,16 @@ pub enum ImageError {
     Malformed(&'static str),
     #[error("decode failure: {0}")]
     Decode(String),
+    /// The decode needs more memory or work than its limits allow. The stream
+    /// may be valid: a higher limit or a smaller decode can succeed.
+    #[error("decode limit exceeded: {0}")]
+    LimitExceeded(String),
+}
+
+impl ImageError {
+    /// Whether a resource limit, not the image's content, stopped the decode.
+    #[must_use]
+    pub fn is_limit(&self) -> bool {
+        matches!(self, Self::TooLarge { .. } | Self::LimitExceeded(_))
+    }
 }

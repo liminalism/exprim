@@ -19,6 +19,7 @@ use std::sync::Arc;
 use crate::content::PageCompiler;
 use crate::document::{DocumentLimits, DocumentSnapshot, PageIndex, ParseContext};
 use crate::object::{Dictionary, NameId, NameTable, ObjectId, PdfObject, decode_text_string_lossy};
+use crate::render_cpu::{CpuBackend, ImageCheck};
 use crate::source::PdfSource;
 use crate::structure::{ObjectLocation, RecoveryEvent};
 
@@ -347,6 +348,17 @@ pub struct PageStatus {
     /// failure, so an empty list beside [`CompileStatus::Failed`] is a gap,
     /// not a clean bill.
     pub marked_content: Vec<MarkedContentRecord>,
+    /// Whether the page's images decode. `None` when that was not checked
+    /// (see [`ExamineOptions::decode_images`]) or the page did not compile:
+    /// [`Self::compile`] never looks inside an encoded image.
+    pub image_check: Option<ImageCheck>,
+}
+
+/// What to examine beyond structure and page content.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ExamineOptions {
+    /// Decode every image of every page at full size. Slow on scans.
+    pub decode_images: bool,
 }
 
 /// One annotation and the identity it declares about itself.
@@ -454,13 +466,23 @@ pub fn examine_with_password(
     limits: DocumentLimits,
     password: Option<&str>,
 ) -> DocumentReport {
+    examine_with_options(source, limits, password, ExamineOptions::default())
+}
+
+/// [`examine_with_password`], choosing what else to check.
+pub fn examine_with_options(
+    source: Arc<dyn PdfSource>,
+    limits: DocumentLimits,
+    password: Option<&str>,
+    options: ExamineOptions,
+) -> DocumentReport {
     // The doctor is audit tooling: per-section entries are retained so
     // consumers can diff sections into per-object change histories. The
     // render path keeps the default off.
     let mut audit_limits = limits.clone();
     audit_limits.preserve_section_entries = true;
     match DocumentSnapshot::open_with_password(Arc::clone(&source), audit_limits, password) {
-        Ok(snapshot) => examine_snapshot(&snapshot, None),
+        Ok(snapshot) => examine_opened(&snapshot, None, options),
         Err(err) => examine_failed(source, limits, err.to_string()),
     }
 }
@@ -479,6 +501,14 @@ pub fn examine_with_password(
 /// opened with `DocumentLimits::preserve_section_entries`, as
 /// [`examine_with_password`] does.
 pub fn examine_snapshot(snapshot: &DocumentSnapshot, pages: Option<&[u32]>) -> DocumentReport {
+    examine_opened(snapshot, pages, ExamineOptions::default())
+}
+
+fn examine_opened(
+    snapshot: &DocumentSnapshot,
+    pages: Option<&[u32]>,
+    options: ExamineOptions,
+) -> DocumentReport {
     let recovery = snapshot.recovery_events();
     let open = if recovery.is_empty() {
         OpenOutcome::Ok
@@ -499,7 +529,7 @@ pub fn examine_snapshot(snapshot: &DocumentSnapshot, pages: Option<&[u32]>) -> D
     let mut ctx = ParseContext::new();
     let encryption = read_encryption(snapshot, &mut ctx);
     let linearized = detect_linearized(snapshot, &mut ctx);
-    let (pages, fonts, images) = examine_pages(snapshot, pages);
+    let (pages, fonts, images) = examine_pages(snapshot, pages, options);
     let annotations = inventory_annotations(snapshot, &mut ctx);
     let features = read_features(snapshot, &mut ctx);
     let identity = read_identity(snapshot, &mut ctx);
@@ -1249,6 +1279,7 @@ fn crypt_filter_is_aes(
 fn examine_pages(
     snapshot: &DocumentSnapshot,
     selected: Option<&[u32]>,
+    options: ExamineOptions,
 ) -> (Vec<PageStatus>, Vec<FontRecord>, Vec<ImageRecord>) {
     let every_page: Vec<u32>;
     let indices = match selected {
@@ -1267,16 +1298,21 @@ fn examine_pages(
     // the `/FontFile*` answers across pages, so a font shared by every page is
     // keyed and resolved once rather than once per page.
     let mut inventory = metrics::Inventory::new();
+    let backend = options.decode_images.then(CpuBackend::default);
     for &index in indices {
         // Fresh context per page: repairs and budgets attribute to the page.
         let mut ctx = ParseContext::new();
         let media_box_present = page_has_media_box(snapshot, index, &mut ctx);
         let repairs_before = ctx.recovery.len();
+        let mut image_check = None;
         let (compile, metrics) =
             match compiler.compile_semantic(snapshot, PageIndex(index), &mut ctx) {
                 Ok(page) => {
                     let op_count = page.ops.len();
                     let metrics = inventory.absorb_page(snapshot, &page);
+                    image_check = backend
+                        .as_ref()
+                        .map(|backend| backend.check_images(&crate::content::lower_page(&page)));
                     let compile = if ctx.recovery.len() > repairs_before {
                         let detail = ctx.recovery[repairs_before..]
                             .iter()
@@ -1319,6 +1355,7 @@ fn examine_pages(
             compile,
             metrics,
             marked_content,
+            image_check,
         });
     }
     let (fonts, images) = inventory.into_parts();
@@ -1519,6 +1556,40 @@ fn xref_uses_object_streams(xref: &crate::structure::XrefMap) -> bool {
 // ── rendering ───────────────────────────────────────────────────────────────
 
 impl DocumentReport {
+    /// One line for the whole check, then each page with images that do not
+    /// decode.
+    fn summarize_image_checks(&self, s: &mut String) {
+        let checks: Vec<(u32, &ImageCheck)> = self
+            .pages
+            .iter()
+            .filter_map(|page| Some((page.index, page.image_check.as_ref()?)))
+            .collect();
+        if checks.is_empty() {
+            writeln_ok(s, "image decoding: not checked");
+            return;
+        }
+        let images: u64 = checks.iter().map(|(_, c)| u64::from(c.images)).sum();
+        let bad: u64 = checks.iter().map(|(_, c)| u64::from(c.undecodable)).sum();
+        writeln_ok(
+            s,
+            &format!("image decoding: {images} image(s) checked, {bad} undecodable"),
+        );
+        for (index, check) in checks.iter().filter(|(_, c)| c.undecodable > 0) {
+            let cause = if check.limit_reached {
+                " (resource limit reached at full size)"
+            } else {
+                ""
+            };
+            writeln_ok(
+                s,
+                &format!("  page {index}: {} undecodable{cause}", check.undecodable),
+            );
+            for note in &check.notes {
+                writeln_ok(s, &format!("    - {note}"));
+            }
+        }
+    }
+
     /// Human-readable multi-line rendering of the report.
     pub fn summary(&self) -> String {
         let mut s = String::new();
@@ -1640,6 +1711,7 @@ impl DocumentReport {
             };
             writeln_ok(&mut s, &line);
         }
+        self.summarize_image_checks(&mut s);
         writeln_ok(
             &mut s,
             &format!(

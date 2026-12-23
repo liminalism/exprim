@@ -94,6 +94,30 @@ pub enum DocumentError {
     NotImplemented(&'static str),
 }
 
+impl DocumentError {
+    /// Whether a resource limit, not damaged data, caused this.
+    pub(crate) fn is_limit(&self) -> bool {
+        matches!(
+            self,
+            Self::LimitExceeded(_) | Self::Structure(StructureError::LimitExceeded(_))
+        )
+    }
+}
+
+/// Most notes kept by a [`ContentDrops`]; its counter stays exact.
+const MAX_DROP_NOTES: usize = 32;
+
+/// Page content the interpreter could not honour and left out.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ContentDrops {
+    /// Operators, glyph programs, annotations and content streams skipped.
+    pub operations: u32,
+    /// Some of it was lost to a resource limit rather than to damaged data.
+    pub limit_reached: bool,
+    /// What was lost and why; a bounded sample.
+    pub notes: Vec<String>,
+}
+
 /// Stable identifier of a page within one snapshot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct PageIndex(pub u32);
@@ -286,6 +310,9 @@ pub struct ParseContext {
     /// live on the snapshot's recovery log instead; post-open the snapshot
     /// is immutable, so lazy repairs surface here — observable, per-worker.
     pub recovery: Vec<RecoveryEvent>,
+    /// Content left out of the page being compiled; moved into the
+    /// [`SemanticPage`](crate::content::SemanticPage) when it is finished.
+    pub(crate) drops: ContentDrops,
     /// Optional cooperative cancellation shared with the caller that owns this
     /// worker. Kept out of document-global state so independent page jobs can
     /// be cancelled without affecting one another.
@@ -375,6 +402,7 @@ impl ParseContext {
             large_entries: Vec::new(),
             cache_budget: DEFAULT_PARSE_CACHE_BUDGET,
             recovery: Vec::new(),
+            drops: ContentDrops::default(),
             cancellation: None,
         }
     }
@@ -413,6 +441,7 @@ impl ParseContext {
             self.object_stream_inflates = 0;
         }
         self.recovery.clear();
+        self.drops = ContentDrops::default();
         self.cancellation = None;
         // The cache budget is enforced here, between jobs, never inside
         // `resolve`: a job never thrashes, and nothing a caller of the
@@ -499,6 +528,23 @@ impl ParseContext {
     /// than silent (blueprint §4.5).
     pub fn note_recovery(&mut self, message: String) {
         self.recovery.push(RecoveryEvent::Other(message));
+    }
+
+    /// Record page content that was left out: [`Self::note_recovery`], plus a
+    /// count the compiled page carries to whoever renders it.
+    pub(crate) fn note_dropped(&mut self, message: String, limit: bool) {
+        self.drops.operations = self.drops.operations.saturating_add(1);
+        self.note_lost_data(message, limit);
+    }
+
+    /// Record why data behind a later draw is missing. The draw itself is
+    /// counted where it is skipped, so this counts nothing.
+    pub(crate) fn note_lost_data(&mut self, message: String, limit: bool) {
+        self.drops.limit_reached |= limit;
+        if self.drops.notes.len() < MAX_DROP_NOTES {
+            self.drops.notes.push(message.clone());
+        }
+        self.note_recovery(message);
     }
 }
 

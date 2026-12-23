@@ -6,11 +6,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use super::{
-    DeviceCapabilities, JobId, JobStatus, PrinterId, PrinterInfo, SpoolJob, SpoolPayload, Spooler,
+    DeviceCapabilities, JobId, JobStatus, PrinterId, PrinterInfo, SheetReportFn, SpoolJob,
+    SpoolPayload, Spooler,
 };
 use crate::print::compose::SheetRaster;
 use crate::print::paper::Margins;
 use crate::print::{ComposeOptions, PrintError, PrintOptions};
+use crate::reader::RenderReport;
 
 /// The synthetic queue name the file backend reports.
 pub const FILE_PRINTER: &str = "file";
@@ -124,6 +126,7 @@ impl FileSpooler {
     /// Compose and write `sheets` as [`Spooler::submit`] does: each sheet is
     /// composed band by band straight into its PNG encoder, so not even one
     /// whole composed sheet is held (see [`write_composed_sheet_png`]).
+    #[allow(clippy::too_many_arguments)]
     fn submit_composed(
         &self,
         printer: &PrinterId,
@@ -132,14 +135,19 @@ impl FileSpooler {
         session: &crate::reader::RenderSession,
         sheets: &[crate::print::Sheet],
         compose: ComposeOptions,
+        on_sheet: SheetReportFn<'_>,
     ) -> Result<JobId, PrintError> {
         // A sheet that is too large fails before it takes a sheet number or
         // a file, as it did when the whole sheet was composed first.
         let items = sheets
             .iter()
             .map(|sheet| crate::print::compose::sheet_pixel_size(sheet, &compose).map(|_| sheet));
+        let mut index = 0u32;
         self.spool(printer, title, options, compose, items, |path, sheet| {
-            write_composed_sheet_png(path, session, sheet, &compose)
+            let report = write_composed_sheet_png(path, session, sheet, &compose)?;
+            on_sheet(index, &report)?;
+            index = index.saturating_add(1);
+            Ok(())
         })
     }
 
@@ -255,6 +263,14 @@ impl Spooler for FileSpooler {
     }
 
     fn submit(&self, job: SpoolJob<'_>) -> Result<JobId, PrintError> {
+        self.submit_with_reports(job, &mut |_, _| Ok(()))
+    }
+
+    fn submit_with_reports(
+        &self,
+        job: SpoolJob<'_>,
+        on_sheet: SheetReportFn<'_>,
+    ) -> Result<JobId, PrintError> {
         match job.payload {
             SpoolPayload::PassThroughPdf(bytes) => {
                 std::fs::create_dir_all(&self.dir)?;
@@ -285,6 +301,7 @@ impl Spooler for FileSpooler {
                     session,
                     sheets,
                     compose,
+                    on_sheet,
                 )
             }
         }
@@ -363,7 +380,7 @@ pub(crate) fn write_composed_sheet_png(
     session: &crate::reader::RenderSession,
     sheet: &crate::print::Sheet,
     compose: &ComposeOptions,
-) -> Result<(), PrintError> {
+) -> Result<RenderReport, PrintError> {
     use std::io::Write as _;
 
     let (width, height) = crate::print::compose::sheet_pixel_size(sheet, compose)?;
@@ -380,12 +397,13 @@ pub(crate) fn write_composed_sheet_png(
     let mut stream = writer
         .stream_writer_with_size(STREAMED_IDAT_BYTES)
         .map_err(png_error)?;
-    crate::print::compose::compose_sheet_banded(session, sheet, compose, |band| {
-        stream.write_all(&band.pixels).map_err(PrintError::from)
-    })?;
+    let report =
+        crate::print::compose::compose_sheet_banded_with_report(session, sheet, compose, |band| {
+            stream.write_all(&band.pixels).map_err(PrintError::from)
+        })?;
     stream.finish().map_err(png_error)?;
     writer.finish().map_err(png_error)?;
-    Ok(())
+    Ok(report)
 }
 
 fn png_error(error: png::EncodingError) -> PrintError {

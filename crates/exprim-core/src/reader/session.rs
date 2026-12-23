@@ -1066,7 +1066,7 @@ impl RenderSession {
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = detail;
     }
 
-    fn render_inner(
+    pub(super) fn render_inner(
         &self,
         page: &Arc<CompiledDocumentPage>,
         product: &RasterProduct,
