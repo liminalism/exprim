@@ -424,7 +424,7 @@ impl Lexer<'_> {
                         self.i += 1;
                     }
                 }
-                b'<' => {
+                b'<' if self.s.get(self.i + 1) != Some(&b'<') => {
                     self.i += 1;
                     let start = self.i;
                     while self.i < self.s.len() && self.s[self.i] != b'>' {
@@ -444,15 +444,20 @@ impl Lexer<'_> {
                     }
                     return Some(Token::Name(self.s[start..self.i].to_vec()));
                 }
-                b'[' | b']' | b'{' | b'}' | b'(' | b')' => {
-                    // Arrays/strings are not part of the records we read; skip
-                    // the single delimiter and continue.
+                b'<' | b'>' | b'[' | b']' | b'{' | b'}' | b'(' | b')' => {
+                    // Dictionaries, stray closing brackets, arrays, and literal
+                    // strings are not part of the records we read; consume one
+                    // delimiter byte and continue.
                     self.i += 1;
                 }
                 _ => {
                     let start = self.i;
                     while self.i < self.s.len() && !is_delim(self.s[self.i]) {
                         self.i += 1;
+                    }
+                    if self.i == start {
+                        self.i += 1;
+                        continue;
                     }
                     let word = &self.s[start..self.i];
                     if let Some(n) = parse_dec(word) {
@@ -659,5 +664,24 @@ mod tests {
     fn empty_input_makes_no_progress() {
         let cm = predefined_cmap(b"GBK-EUC-H").unwrap();
         assert_eq!(cm.next_code(&[]), (0, 0));
+    }
+
+    #[test]
+    fn dictionary_and_stray_closing_angle_brackets_do_not_hang() {
+        // Real embedded CMaps routinely carry `/CIDSystemInfo << ... >> def`,
+        // and corrupt streams may contain unmatched `>`. Both must terminate
+        // cleanly and still parse the mappings that follow.
+        let src = br#"
+            /CIDInit /ProcSet findresource begin
+            12 dict begin
+            begincmap
+            /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> def
+            >>> stray closing brackets >
+            1 begincodespacerange <0000> <FFFF> endcodespacerange
+            1 begincidchar <0041> 7 endcidchar
+            endcmap
+        "#;
+        let cm = parse_embedded_cmap(src).expect("parses cleanly past << >> and stray >");
+        assert_eq!(cm.cid(0x0041), 7);
     }
 }

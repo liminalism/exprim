@@ -53,6 +53,45 @@ record exprim.fuzz.comprehensive-pdf-fuzzer/1 : work {
     author "dk"
 }
 
+record exprim.fuzz.fix-cmap-hang-jpeg-overflow/1 : work {
+    title "Fix embedded CMap lexer hang and JPEG progressive overflow panics found by fuzzing"
+    state proposed
+    scope [
+        path "crates/exprim-core/src/font/cmap.rs",
+        path "crates/exprim-core/src/image/jpeg/mod.rs"
+    ]
+    intent """
+        Fix the two bugs uncovered by the initial 17-target ASan fuzzing campaign: an infinite loop in
+        the embedded CMap lexer on closing angle brackets (including standard dictionary terminators)
+        that hung font parsing indefinitely, and signed integer overflow panics in progressive AC
+        refinement and DC predictor accumulation inside the JPEG decoder.
+        """
+    acceptance {
+        check asan-refuzz {
+            statement """
+                All 46 prior fuzz artifacts replay cleanly and 60s 8-worker ASan re-fuzzing of font_parse and image_jpeg produces zero crashes, timeouts, or OOMs.
+                """
+            method command
+            command "wsl bash wsl_refuzz2.sh"
+        }
+        check control-flow {
+            statement """
+                Control-flow gate passes with zero findings across root and fuzz.
+                """
+            method command
+            command "python tools/check-control-flow.py root && python tools/check-control-flow.py fuzz"
+        }
+        check workspace-tests {
+            statement """
+                Full workspace test suite with print and full features passes, including new cmap and JPEG regression tests.
+                """
+            method command
+            command "cargo test --workspace --features print,full"
+        }
+    }
+    author "dk"
+}
+
 record exprim.jbig2.ffi-facade/1 : work {
     title "jbig2enc-rust: binding-neutral facade, jbig2enc-ffi C ABI, Python moved to its own crate"
     state completed

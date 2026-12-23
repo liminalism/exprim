@@ -501,7 +501,7 @@ fn decode_block_sequential(
     reader.top_up();
     let t = reader.decode_prefilled(dc).min(16);
     let diff = extend(reader.take_bits(t), t);
-    *pred += diff;
+    *pred = pred.wrapping_add(diff);
     block[0] = *pred as i16;
     let mut any_ac = false;
     let mut k = 1usize;
@@ -1499,7 +1499,7 @@ impl<'a> Decoder<'a> {
                 };
                 let t = reader.decode(dc).min(16);
                 let diff = extend(reader.read_bits(t), t);
-                preds[si] += diff;
+                preds[si] = preds[si].wrapping_add(diff);
                 coeffs[off] = (preds[si] << al) as i16;
             } else if reader.read_bit() != 0 {
                 coeffs[off] |= 1i16 << al;
@@ -1936,7 +1936,7 @@ fn refine_nonzero(reader: &mut BitReader, coef: &mut i16, al: u8) {
     let p1 = 1i16 << al;
     let m1 = -1i16 << al;
     if reader.read_bit() != 0 && (*coef & p1) == 0 {
-        *coef += if *coef >= 0 { p1 } else { m1 };
+        *coef = coef.saturating_add(if *coef >= 0 { p1 } else { m1 });
     }
 }
 
@@ -4225,5 +4225,18 @@ mod streaming_row_tests {
             stream_source_row(4, 2, 2, 2, &band, &above, None),
             &[20, 21]
         );
+    }
+
+    #[test]
+    fn progressive_refine_nonzero_saturates_without_overflow_panic() {
+        let data = [0xFEu8; 4];
+        let mut reader = super::BitReader::new(&data, 0);
+        let mut neg_min = i16::MIN;
+        super::refine_nonzero(&mut reader, &mut neg_min, 4);
+        assert_eq!(neg_min, i16::MIN);
+
+        let mut neg_near_min = -32700i16; // bit 13 is clear; adding -8192 would underflow i16
+        super::refine_nonzero(&mut reader, &mut neg_near_min, 13);
+        assert_eq!(neg_near_min, i16::MIN);
     }
 }
