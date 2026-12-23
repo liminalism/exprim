@@ -1,6 +1,51 @@
 akr 0.1
 project exprim
 
+record exprim.fuzz.comprehensive-pdf-fuzzer/1 : work {
+    title "Comprehensive full-surface PDF fuzzer and Colab harness"
+    state proposed
+    scope [ path "fuzz/**" ]
+    intent """
+        Exprim had never been seriously fuzzed across its full PDF and prepress surface, leaving
+        crash, hang, memory-limit, silent-blanking, and strip-equivalence edge cases untested beyond
+        hand-written fixtures. Build a structure-aware PDF fuzzer, targeted resource-limit stress
+        generator, semantic and equivalence oracles, compact seed corpora, a stable-Rust reproducer,
+        and a Google Colab long-running orchestration harness with optional PyMuPDF differential
+        checks.
+        """
+    acceptance {
+        check colab-runner {
+            statement """
+                The Google Colab fuzzing orchestrator and notebook pass syntax, dry-run, and schema validation.
+                """
+            method command
+            command "python -m py_compile fuzz/colab/run_fuzz.py && python fuzz/colab/run_fuzz.py --dry-run --smoke --diff-mupdf --drive-dir /tmp/drive"
+        }
+        check control-flow {
+            statement """
+                All fuzz Rust code passes the flat control-flow gate with zero findings.
+                """
+            method command
+            command "python tools/check-control-flow.py fuzz"
+        }
+        check oracles-pass {
+            statement """
+                Structured PDF and stress generators satisfy all semantic, equivalence, and resource-limit oracles with zero false positives.
+                """
+            method command
+            command "cargo test --manifest-path fuzz/Cargo.toml --no-default-features --lib"
+        }
+        check targets-check {
+            statement """
+                All 17 fuzz targets and both stable helper binaries type-check cleanly.
+                """
+            method command
+            command "cargo check --manifest-path fuzz/Cargo.toml --bins"
+        }
+    }
+    author "dk"
+}
+
 record exprim.jbig2.ffi-facade/1 : work {
     title "jbig2enc-rust: binding-neutral facade, jbig2enc-ffi C ABI, Python moved to its own crate"
     state completed

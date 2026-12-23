@@ -2,9 +2,11 @@
 # (`[workspace]` below makes this its own root; the main manifest's
 # `exclude` list keeps `fuzz/` out explicitly).
 #
-# libfuzzer-sys/arbitrary are sanctioned dev-only exceptions to the
-# external-crate ban, confined to this excluded workspace. Running needs
-# nightly + a libFuzzer-capable target (Linux); see README.md.
+# libfuzzer-sys / arbitrary and codec encoders are sanctioned dev-only
+# exceptions to the external-crate ban, confined to this excluded workspace.
+# Running libFuzzer needs nightly + a libFuzzer-capable target (Linux/Colab);
+# library tests, `gen_seeds`, and `corpus_check` run on stable Rust on every
+# platform via `--no-default-features`.
 
 [package]
 name = "exprim-fuzz"
@@ -15,10 +17,26 @@ edition = "2024"
 [package.metadata]
 cargo-fuzz = true
 
-[dependencies]
-libfuzzer-sys = "0.4"
+[features]
+default = ["libfuzzer"]
+libfuzzer = ["dep:libfuzzer-sys"]
 
-exprim = { path = "..", features = ["color"] }
+[lib]
+name = "exprim_fuzz"
+path = "src/lib.rs"
+
+[dependencies]
+arbitrary = { version = "1", features = ["derive"] }
+flate2 = { version = "1.1.9", features = ["zlib-rs"] }
+jbig2enc-rust = { path = "../codecs/jbig2enc-rust" }
+jp2lam = { path = "../codecs/jp2lam", default-features = false }
+jpeg-encoder = { version = "=0.7.1", features = ["simd"] }
+libfuzzer-sys = { version = "0.4", optional = true }
+png = "0.18"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+exprim = { path = "..", features = ["print", "full", "test-support"] }
 
 # Prevent this from being interpreted as part of the parent workspace.
 [workspace]
@@ -26,9 +44,88 @@ exprim = { path = "..", features = ["color"] }
 [profile.release]
 debug = 1
 
+# ── Stable helper binaries (work with `--no-default-features` everywhere) ───
+
+[[bin]]
+name = "gen_seeds"
+path = "src/bin/gen_seeds.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "corpus_check"
+path = "src/bin/corpus_check.rs"
+test = false
+doc = false
+bench = false
+
+# ── Structure-aware fuzz targets (Arbitrary PDF grammar + semantic oracles) ─
+
+[[bin]]
+name = "structured_pdf_full"
+path = "fuzz_targets/structured_pdf_full.rs"
+required-features = ["libfuzzer"]
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "structured_limits_stress"
+path = "fuzz_targets/structured_limits_stress.rs"
+required-features = ["libfuzzer"]
+test = false
+doc = false
+bench = false
+
+# ── Raw-byte full-surface & subsystem fuzz targets ──────────────────────────
+
+[[bin]]
+name = "session_multipage"
+path = "fuzz_targets/session_multipage.rs"
+required-features = ["libfuzzer"]
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "print_and_prepress"
+path = "fuzz_targets/print_and_prepress.rs"
+required-features = ["libfuzzer"]
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "doctor_full"
+path = "fuzz_targets/doctor_full.rs"
+required-features = ["libfuzzer"]
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "font_parse"
+path = "fuzz_targets/font_parse.rs"
+required-features = ["libfuzzer"]
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "image_jpx"
+path = "fuzz_targets/image_jpx.rs"
+required-features = ["libfuzzer"]
+test = false
+doc = false
+bench = false
+
+# ── Existing focused targets ────────────────────────────────────────────────
+
 [[bin]]
 name = "syntax_lexer"
 path = "fuzz_targets/syntax_lexer.rs"
+required-features = ["libfuzzer"]
 test = false
 doc = false
 bench = false
@@ -36,6 +133,7 @@ bench = false
 [[bin]]
 name = "structure_decode"
 path = "fuzz_targets/structure_decode.rs"
+required-features = ["libfuzzer"]
 test = false
 doc = false
 bench = false
@@ -43,6 +141,7 @@ bench = false
 [[bin]]
 name = "structure_load"
 path = "fuzz_targets/structure_load.rs"
+required-features = ["libfuzzer"]
 test = false
 doc = false
 bench = false
@@ -50,6 +149,7 @@ bench = false
 [[bin]]
 name = "content_compile"
 path = "fuzz_targets/content_compile.rs"
+required-features = ["libfuzzer"]
 test = false
 doc = false
 bench = false
@@ -57,6 +157,7 @@ bench = false
 [[bin]]
 name = "image_jpeg"
 path = "fuzz_targets/image_jpeg.rs"
+required-features = ["libfuzzer"]
 test = false
 doc = false
 bench = false
@@ -64,6 +165,7 @@ bench = false
 [[bin]]
 name = "image_jbig2"
 path = "fuzz_targets/image_jbig2.rs"
+required-features = ["libfuzzer"]
 test = false
 doc = false
 bench = false
@@ -71,6 +173,7 @@ bench = false
 [[bin]]
 name = "image_ccitt"
 path = "fuzz_targets/image_ccitt.rs"
+required-features = ["libfuzzer"]
 test = false
 doc = false
 bench = false
@@ -78,6 +181,7 @@ bench = false
 [[bin]]
 name = "open_render"
 path = "fuzz_targets/open_render.rs"
+required-features = ["libfuzzer"]
 test = false
 doc = false
 bench = false
@@ -85,6 +189,7 @@ bench = false
 [[bin]]
 name = "text_extract"
 path = "fuzz_targets/text_extract.rs"
+required-features = ["libfuzzer"]
 test = false
 doc = false
 bench = false
@@ -92,6 +197,7 @@ bench = false
 [[bin]]
 name = "icc_profile"
 path = "fuzz_targets/icc_profile.rs"
+required-features = ["libfuzzer"]
 test = false
 doc = false
 bench = false

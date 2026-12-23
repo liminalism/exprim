@@ -2,3 +2,7 @@ target/
 artifacts/
 coverage/
 Cargo.lock
+diff_work/
+status.json
+crashes.md
+diff_findings.json
