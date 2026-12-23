@@ -3,7 +3,7 @@ project exprim
 
 record exprim.fuzz.comprehensive-pdf-fuzzer/1 : work {
     title "Comprehensive full-surface PDF fuzzer and Colab harness"
-    state proposed
+    state completed
     scope [ path "fuzz/**" ]
     intent """
         Exprim had never been seriously fuzzed across its full PDF and prepress surface, leaving
@@ -13,6 +13,9 @@ record exprim.fuzz.comprehensive-pdf-fuzzer/1 : work {
         and a Google Colab long-running orchestration harness with optional PyMuPDF differential
         checks.
         """
+    trace [
+        "Gated libfuzzer-sys behind an optional feature so oracles, gen_seeds, and corpus_check run on stable Rust anywhere while Colab builds native Linux ASan fuzzers with Drive checkpointing and Stage-2 PyMuPDF blanking checks."
+    ]
     acceptance {
         check colab-runner {
             statement """
@@ -20,6 +23,7 @@ record exprim.fuzz.comprehensive-pdf-fuzzer/1 : work {
                 """
             method command
             command "python -m py_compile fuzz/colab/run_fuzz.py && python fuzz/colab/run_fuzz.py --dry-run --smoke --diff-mupdf --drive-dir /tmp/drive"
+            passed_at git:23e6bc4e845b2f1ed388bf24bf54f6038f7d6e6e
         }
         check control-flow {
             statement """
@@ -27,6 +31,7 @@ record exprim.fuzz.comprehensive-pdf-fuzzer/1 : work {
                 """
             method command
             command "python tools/check-control-flow.py fuzz"
+            passed_at git:23e6bc4e845b2f1ed388bf24bf54f6038f7d6e6e
         }
         check oracles-pass {
             statement """
@@ -34,6 +39,7 @@ record exprim.fuzz.comprehensive-pdf-fuzzer/1 : work {
                 """
             method command
             command "cargo test --manifest-path fuzz/Cargo.toml --no-default-features --lib"
+            passed_at git:23e6bc4e845b2f1ed388bf24bf54f6038f7d6e6e
         }
         check targets-check {
             statement """
@@ -41,6 +47,7 @@ record exprim.fuzz.comprehensive-pdf-fuzzer/1 : work {
                 """
             method command
             command "cargo check --manifest-path fuzz/Cargo.toml --bins"
+            passed_at git:23e6bc4e845b2f1ed388bf24bf54f6038f7d6e6e
         }
     }
     author "dk"

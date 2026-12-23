@@ -5,7 +5,7 @@ build {
     tool "akr 0.8.5"
     grammar "0.1"
     vocabulary "0.3"
-    source_graph "sha256:ae5f9ca607a5f895fd77596810e37089d6b207efe5439f2cf5a11d98623b2966"
+    source_graph "sha256:f2c7e2f1b77da6c8a4f79ea87d578dcfe4212356ff7bd995390842ee7e55c8f3"
 }
 
 source ".akr/project.akr" {
@@ -44,7 +44,7 @@ source ".akr/records/exprim/questions.akr" {
 }
 
 source ".akr/records/exprim/work.akr" {
-    hash "sha256:4a29306148ceec10343070574b78557a893f276029dd77038196a56d44ea4b2a"
+    hash "sha256:47b0bb86644c42cc0ec0fb5d3759c6c9d58be3380b64c9aa6d43b7f4bdf6eaf3"
     records 50
 }
 
@@ -695,6 +695,11 @@ seal @exprim.evidence.print-pattern-and-raster-parity/1 {
 seal @exprim.evidence.print-sidecar-footprint/1 {
     state verified
     hash "sha256:0e450bf1cce94972bc9e049914f500bc140fa00dbb9b4c5ce586e788ec27925b"
+}
+
+seal @exprim.fuzz.comprehensive-pdf-fuzzer/1 {
+    state completed
+    hash "sha256:2d464f3a319d9d1b27c0ea4c2dcba80a31b02a261238dd798c96a252dfb5e0c8"
 }
 
 seal @exprim.jbig2.ffi-facade/1 {
