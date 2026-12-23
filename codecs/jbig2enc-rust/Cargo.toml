@@ -120,6 +120,10 @@ name = "decode_alloc"
 required-features = ["encode", "decode"]
 
 [[test]]
+name = "decode_cumulative_dicts"
+required-features = ["encode", "decode"]
+
+[[test]]
 name = "decode_chaos"
 required-features = ["encode", "decode"]
 

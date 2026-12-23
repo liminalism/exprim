@@ -49,7 +49,12 @@ thread_local! {
     });
 }
 
-const MAX_CACHED_GLOBALS_BYTES: usize = 32 * 1024 * 1024;
+/// Ceiling on the one cached globals entry (decoded plus encoded bytes).
+///
+/// Globals over it are decoded again for every page, so it has to admit what
+/// real documents carry: a 600-page Acrobat Capture scan with cumulative
+/// dictionaries holds about 44 MB and takes over half a second to decode.
+const MAX_CACHED_GLOBALS_BYTES: usize = 64 * 1024 * 1024;
 
 struct CachedGlobals {
     encoded: Arc<[u8]>,
@@ -487,7 +492,9 @@ mod tests {
 
     #[test]
     fn word_wise_row_invert_matches_byte_reference_for_all_width_mod_32_and_offsets() {
-        for width in [1u32, 7, 8, 9, 12, 16, 24, 25, 31, 32, 33, 40, 63, 64, 65, 97] {
+        for width in [
+            1u32, 7, 8, 9, 12, 16, 24, 25, 31, 32, 33, 40, 63, 64, 65, 97,
+        ] {
             let bm = patterned_bitmap(width, 3);
             let img = copy_inverted_bitmap(&bm, &DecodeLimits::default(), u64::MAX).unwrap();
             assert_eq!(img.stride, (width as usize).div_ceil(8));
@@ -525,5 +532,123 @@ mod tests {
             .expect("decode after release_idle_memory");
         assert_eq!(&*first.data, EXPECT_L);
         assert_eq!(second.data, first.data);
+    }
+
+    /// MSB-first bit packer for hand-built Huffman segments.
+    #[derive(Default)]
+    struct Bits {
+        bytes: Vec<u8>,
+        used: usize,
+    }
+
+    impl Bits {
+        fn push(&mut self, value: u64, count: u8) {
+            for shift in (0..count).rev() {
+                if self.used.is_multiple_of(8) {
+                    self.bytes.push(0);
+                }
+                let bit = (value >> shift & 1) as u8;
+                *self.bytes.last_mut().unwrap() |= bit << (7 - self.used % 8);
+                self.used += 1;
+            }
+        }
+
+        /// Append `value` coded with standard Huffman table B.`table`.
+        fn value(&mut self, table: u8, value: i32) {
+            let table = jbig2enc_rust::decode::huffman::standard_table(table).unwrap();
+            let (code, len, offset, offset_len) = table.encode_value(value).unwrap();
+            self.push(u64::from(code), len);
+            self.push(offset, offset_len);
+        }
+    }
+
+    const CHAIN_SYMBOL_SIDE: i32 = 16;
+
+    /// A Huffman symbol dictionary adding `new` solid square symbols to
+    /// `imported` ones and exporting all of them.
+    fn dictionary_payload(imported: i32, new: i32) -> Vec<u8> {
+        let mut bits = Bits::default();
+        if new > 0 {
+            bits.value(4, CHAIN_SYMBOL_SIDE); // height class
+            bits.value(2, CHAIN_SYMBOL_SIDE); // first width, then unchanged
+            for _ in 1..new {
+                bits.value(2, 0);
+            }
+            bits.push(0b11_1111, 6); // out-of-band: end of height class
+            bits.value(1, 0); // uncompressed collective bitmap follows
+            let bytes = (new * CHAIN_SYMBOL_SIDE * CHAIN_SYMBOL_SIDE / 8) as usize;
+            bits.bytes.resize(bits.bytes.len() + bytes, 0xff);
+            bits.used = bits.bytes.len() * 8;
+        }
+        bits.value(1, 0); // skip none
+        bits.value(1, imported + new); // export everything
+
+        let mut payload = 1u16.to_be_bytes().to_vec(); // SDHUFF
+        payload.extend((imported + new).to_be_bytes());
+        payload.extend(new.to_be_bytes());
+        payload.extend(bits.bytes);
+        payload
+    }
+
+    /// Globals whose first dictionary defines `symbols` symbols and whose
+    /// other `links - 1` dictionaries each re-export the previous one whole.
+    fn chained_globals(symbols: i32, links: u32) -> Vec<u8> {
+        let mut stream = Vec::new();
+        for number in 0..links {
+            let payload = if number == 0 {
+                dictionary_payload(0, symbols)
+            } else {
+                dictionary_payload(symbols, 0)
+            };
+            stream.extend(number.to_be_bytes());
+            stream.push(0); // symbol dictionary
+            stream.push(u8::from(number > 0) << 5); // referred-to count
+            match number.checked_sub(1) {
+                None => {}
+                Some(previous) if number <= 256 => stream.push(previous as u8),
+                Some(previous) => stream.extend((previous as u16).to_be_bytes()),
+            }
+            stream.push(0); // page association: global
+            stream.extend((payload.len() as u32).to_be_bytes());
+            stream.extend(payload);
+        }
+        stream
+    }
+
+    /// Acrobat Capture shares one chain of cumulative symbol dictionaries
+    /// across every page. The summed exports exceed the 256 MiB retained limit
+    /// while the real footprint is tens of megabytes: it must decode, and it
+    /// must be cached rather than decoded again for each page.
+    #[test]
+    fn cumulative_dictionary_globals_decode_and_are_cached() {
+        const SYMBOLS: i32 = 10_000;
+        const LINKS: u32 = 500;
+        let symbol_bytes = CHAIN_SYMBOL_SIDE as usize * size_of::<u32>();
+        let exports = SYMBOLS as usize * LINKS as usize;
+        assert!(exports * symbol_bytes > Jbig2Limits::default().max_retained_bytes);
+
+        let params = DecodeParameters {
+            jbig2_globals: Some(chained_globals(SYMBOLS, LINKS).into()),
+            ..DecodeParameters::default()
+        };
+        let codec = Jbig2Codec::new();
+        let decode = || {
+            let limits = DecodeLimits::default();
+            let image = codec
+                .decode(JBIG2_L_12X5, &descriptor(), &params, &limits)
+                .expect("page over chained globals");
+            assert_eq!(&*image.data, EXPECT_L);
+            let cache = lock_unpoisoned(&codec.globals_cache);
+            Arc::clone(&cache.as_ref().expect("globals are cached").decoded)
+        };
+        let first = decode();
+        assert_eq!(
+            first.retained_bytes(),
+            SYMBOLS as usize * symbol_bytes + (exports - SYMBOLS as usize) * size_of::<usize>()
+        );
+        assert!(
+            Arc::ptr_eq(&first, &decode()),
+            "second page reuses the entry"
+        );
     }
 }

@@ -5,6 +5,14 @@ exprim was developed inside the Lege repository as the renderer workspace
 `lege-pdf-print` and `lege-pdf-agent` crates over it. Versions below 0.4.0
 were internal and never published.
 
+## Unreleased
+
+- Fixed blank pages in JBIG2 scans whose shared `/JBIG2Globals` chain
+  cumulative symbol dictionaries: re-exported symbols no longer count
+  repeatedly against the decoder's 256 MiB retained-bytes limit.
+- Raised the decoded-globals cache ceiling from 32 to 64 MiB, so such globals
+  are decoded once per document instead of once per page.
+
 ## 0.5.0 — 2026-12-14
 
 ### Unified color management, ink, measurement, and prepress modules

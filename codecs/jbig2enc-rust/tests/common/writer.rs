@@ -532,6 +532,12 @@ fn log2_ceil(v: usize) -> u8 {
 /// All symbols must share one height (one height class); the collective bitmap
 /// is emitted uncompressed (BMSIZE=0). Every symbol is exported.
 pub fn huffman_symbol_dict_payload(symbols: &[TestBitmap]) -> Vec<u8> {
+    huffman_cumulative_dict_payload(0, symbols)
+}
+
+/// [`huffman_symbol_dict_payload`] for a dictionary that imports
+/// `num_imported` symbols and re-exports all of them ahead of its own.
+pub fn huffman_cumulative_dict_payload(num_imported: usize, symbols: &[TestBitmap]) -> Vec<u8> {
     assert!(!symbols.is_empty());
     let height = symbols[0].height;
     assert!(
@@ -569,12 +575,13 @@ pub fn huffman_symbol_dict_payload(symbols: &[TestBitmap]) -> Vec<u8> {
     }
     // Export flags: run 0 (not exported, length 0), run N (exported).
     emit_value(&mut w, &export, 0);
-    emit_value(&mut w, &export, symbols.len() as i32);
+    let num_exported = num_imported + symbols.len();
+    emit_value(&mut w, &export, num_exported as i32);
     let data = w.into_bytes();
 
     let mut payload = Vec::new();
     payload.extend_from_slice(&0x0001u16.to_be_bytes()); // flags: SDHUFF=1, all selections standard
-    payload.extend_from_slice(&(symbols.len() as u32).to_be_bytes()); // SDNUMEXSYMS
+    payload.extend_from_slice(&(num_exported as u32).to_be_bytes()); // SDNUMEXSYMS
     payload.extend_from_slice(&(symbols.len() as u32).to_be_bytes()); // SDNUMNEWSYMS
     payload.extend_from_slice(&data);
     payload
@@ -1707,5 +1714,55 @@ pub fn huffman_symbol_text_page_ex(
     stream.extend_from_slice(&region);
     // Segment 3: end of page.
     stream.extend_from_slice(&segment_header(3, 49, &[], 1, 0));
+    stream
+}
+
+/// A globals stream of chained dictionaries (one per symbol, segments `0..n`),
+/// each importing its predecessor and re-exporting everything it holds, as
+/// Acrobat Capture writes them.
+pub fn cumulative_dict_globals(symbols: &[TestBitmap]) -> Vec<u8> {
+    let mut stream = Vec::new();
+    for (i, symbol) in symbols.iter().enumerate() {
+        let number = i as u32;
+        let referred: Vec<u32> = number.checked_sub(1).into_iter().collect();
+        let dict = huffman_cumulative_dict_payload(i, std::slice::from_ref(symbol));
+        stream.extend_from_slice(&segment_header(number, 0, &referred, 0, dict.len() as u32));
+        stream.extend_from_slice(&dict);
+    }
+    stream
+}
+
+/// A page with one Huffman text region over the last dictionary of
+/// [`cumulative_dict_globals`].
+pub fn cumulative_dict_page(
+    page_w: u32,
+    page_h: u32,
+    symbols: &[TestBitmap],
+    placements: &[(usize, i32)],
+) -> Vec<u8> {
+    let first = symbols.len() as u32;
+    let widths: Vec<u32> = symbols.iter().map(|s| s.width).collect();
+    let heights: Vec<u32> = symbols.iter().map(|s| s.height).collect();
+    let info = page_info_payload(page_w, page_h);
+    let region = huffman_text_region_payload(
+        page_w,
+        page_h,
+        symbols.len(),
+        &widths,
+        &heights,
+        placements,
+        false,
+    );
+    let mut stream = segment_header(first, 48, &[], 1, info.len() as u32);
+    stream.extend_from_slice(&info);
+    stream.extend_from_slice(&segment_header(
+        first + 1,
+        6,
+        &[first - 1],
+        1,
+        region.len() as u32,
+    ));
+    stream.extend_from_slice(&region);
+    stream.extend_from_slice(&segment_header(first + 2, 49, &[], 1, 0));
     stream
 }

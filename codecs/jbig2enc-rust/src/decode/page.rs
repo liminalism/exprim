@@ -20,7 +20,7 @@ use crate::decode::refinement::{
     REFINEMENT_CONTEXT_COUNT, decode_refinement_region_templated, page_reference_window,
     parse_refinement_region,
 };
-use crate::decode::store::{DecodedSegment, SegmentStore};
+use crate::decode::store::{DecodedSegment, SegmentStore, symbol_dictionary_bytes};
 use crate::decode::symbol_dictionary::{SymbolDictionary, decode_symbol_dictionary};
 use crate::decode::text_region::decode_text_region;
 use crate::shared::bitmap::{CombinationOperator, MonoBitmap};
@@ -167,9 +167,11 @@ pub(crate) fn decode_symbol_dict_into(
         seg.data, &imported, &tables, limits, int_ctx, iaid_ctx, generic, refine_ctx, scratch,
         !ctx_used,
     );
+    let charged_result = dict_result.map(|dict| (symbol_dictionary_bytes(&dict, &imported), dict));
     imported.clear();
     ctx.symbol_scratch = imported;
-    let dict = dict_result.map_err(|source| annotate(seg.header.number, source))?;
+    let (dict_bytes, dict) =
+        charged_result.map_err(|source| annotate(seg.header.number, source))?;
 
     // §6.5.5 step 7: preserve this dictionary's statistics for a later importer.
     if ctx_retained {
@@ -186,9 +188,10 @@ pub(crate) fn decode_symbol_dict_into(
     }
 
     let arc = Arc::new(dict);
-    local.insert_limited(
+    local.insert_charged(
         seg.header.number,
         DecodedSegment::SymbolDictionary(arc.clone()),
+        dict_bytes,
         globals,
         limits,
     )?;

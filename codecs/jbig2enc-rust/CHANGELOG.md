@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- **Retained-bytes accounting for cumulative symbol dictionaries:** a symbol
+  re-exported by a later dictionary shares its bitmap, but was charged in full
+  to every dictionary exporting it. Chains of cumulative dictionaries (as
+  written by Acrobat Capture) hit `max_retained_bytes` at a fraction of their
+  real footprint and failed to decode. Each bitmap is now charged once, to the
+  dictionary that decoded it, plus one handle per re-export.
+
 ## 0.6.4 — 2026-12-15
 
 SemVer-compatible `0.6.x` release fixing eight latent bugs (`B7`–`B14`),

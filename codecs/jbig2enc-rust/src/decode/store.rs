@@ -126,6 +126,19 @@ impl SegmentStore {
         limits: &DecodeLimits,
     ) -> Result<(), DecodeError> {
         let bytes = decoded_segment_bytes(&seg);
+        self.insert_charged(number, seg, bytes, globals, limits)
+    }
+
+    /// Insert a segment whose retained footprint the caller already computed
+    /// (see [`symbol_dictionary_bytes`]), charging it against the limit.
+    pub(crate) fn insert_charged(
+        &mut self,
+        number: u32,
+        seg: DecodedSegment,
+        bytes: usize,
+        globals: Option<&SegmentStore>,
+        limits: &DecodeLimits,
+    ) -> Result<(), DecodeError> {
         self.reserve_retained(bytes, globals, limits)?;
         if let Err(err) = self.insert(number, seg) {
             self.retained_bytes -= bytes;
@@ -344,11 +357,40 @@ impl SegmentStore {
     }
 }
 
+/// Bytes a symbol dictionary adds to the store: the bitmaps it decoded
+/// itself, plus one shared handle per symbol it re-exports.
+///
+/// Re-exported symbols are `Arc` clones of bitmaps already charged to the
+/// dictionary that decoded them. Charging them again makes a chain of
+/// cumulative dictionaries (Acrobat Capture emits hundreds) quadratic, and
+/// rejects documents whose real footprint is small.
+///
+/// `imported` must be the symbol list the dictionary was decoded with. Export
+/// flags preserve the order "imported, then new" (T.88 §6.5.10), so the
+/// re-exported symbols are the leading exports that form a subsequence of it.
+pub(crate) fn symbol_dictionary_bytes(
+    dict: &SymbolDictionary,
+    imported: &[Arc<MonoBitmap>],
+) -> usize {
+    let exported = &dict.exported_symbols;
+    let mut remaining = imported.iter();
+    let shared = exported
+        .iter()
+        .take_while(|&symbol| remaining.any(|import| Arc::ptr_eq(import, symbol)))
+        .count();
+    exported
+        .iter()
+        .skip(shared)
+        .map(|symbol| symbol.storage_bytes())
+        .fold(
+            shared.saturating_mul(core::mem::size_of::<Arc<MonoBitmap>>()),
+            usize::saturating_add,
+        )
+}
+
 fn decoded_segment_bytes(seg: &DecodedSegment) -> usize {
     match seg {
-        DecodedSegment::SymbolDictionary(d) => {
-            d.exported_symbols.iter().map(|b| b.storage_bytes()).sum()
-        }
+        DecodedSegment::SymbolDictionary(d) => symbol_dictionary_bytes(d, &[]),
         DecodedSegment::PatternDictionary(d) => d.patterns.iter().map(|b| b.storage_bytes()).sum(),
         DecodedSegment::Region(b) => b.storage_bytes(),
         DecodedSegment::HuffmanTable(_) => core::mem::size_of::<HuffmanTable>(),
