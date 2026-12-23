@@ -33,6 +33,16 @@ were internal and never published.
   streams are recorded instead of ignored, so `doctor` can now call such pages
   degraded.
 - Fixed the `profiling` feature, which did not compile.
+- Fixed soft native plates: a JPEG too large for the coverage budget, such as
+  a 300 dpi A4 page without chroma subsampling, was decoded at half its
+  resolution without an error. An image is now shrunk only while it still
+  covers the plate's resolution, and refused otherwise.
+- Native plates decode and charge a repeated image once per page, count
+  bilevel pixels at their density, and budget codec working memory apart from
+  the pixels a plan keeps. Pages with many repeated images and JPEG 2000 pages
+  above about 180 dpi no longer fail.
+- Raised the default `CoverageLimits::scratch_budget_bytes` from 64 to
+  256 MiB, which holds an A4 page at 600 dpi in CMYK.
 
 ## 0.5.0 — 2026-12-14
 

@@ -475,6 +475,7 @@ mod tests {
             tilings: Arc::from([]),
             uses_icc_color: false,
             uses_overprint: false,
+            drops: Default::default(),
         };
 
         let draws = collect_draws(&page);

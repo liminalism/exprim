@@ -8,7 +8,7 @@
 use crate::object::ObjectId;
 
 /// The PDF color space families (ISO 32000-1 §8.6).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ColorSpaceFamily {
     DeviceGray,
     DeviceRgb,

@@ -1152,3 +1152,201 @@ fn translated_and_scaled_transparency_group_bounds_not_double_transformed() {
         assert_eq!(striped, full);
     }
 }
+
+// ---------------------------------------------------------------------------
+// Image decode budgets
+// ---------------------------------------------------------------------------
+
+/// A 64 x 64 pt page drawing each of `images` (dictionary entries, data) in
+/// turn, `repeats` times over, on a grid of 8 pt cells.
+fn image_grid_pdf(images: &[(String, Vec<u8>)], repeats: usize) -> Vec<u8> {
+    let mut pdf = PdfBuilder::new();
+    pdf.add_object(1, "<< /Type /Catalog /Pages 2 0 R >>");
+    pdf.add_object(2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    let names: String = (0..images.len())
+        .map(|i| format!("/I{i} {} 0 R ", i + 5))
+        .collect();
+    pdf.add_object(
+        3,
+        &format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 64 64] \
+             /Resources << /XObject << {names}>> >> /Contents 4 0 R >>"
+        ),
+    );
+    let content: String = (0..images.len() * repeats)
+        .map(|n| {
+            let (x, y) = (n % 8 * 8, n / 8 * 8);
+            format!("q 8 0 0 8 {x} {y} cm /I{} Do Q\n", n % images.len())
+        })
+        .collect();
+    pdf.add_stream(4, "", content.as_bytes());
+    for (number, (dict, data)) in (5u32..).zip(images) {
+        pdf.add_stream(number, dict, data);
+    }
+    pdf.finish_classic_xref("/Root 1 0 R");
+    pdf.into_bytes()
+}
+
+fn image_dict(side: u16, rest: &str) -> String {
+    format!(
+        "/Type /XObject /Subtype /Image /Width {side} /Height {side} \
+         /ColorSpace /DeviceGray {rest}"
+    )
+}
+
+fn gray_ramp(side: u16, step: usize) -> Vec<u8> {
+    let side = usize::from(side);
+    (0..side * side).map(|i| (i * step / 7) as u8).collect()
+}
+
+fn gray_jpeg(side: u16, step: usize) -> (String, Vec<u8>) {
+    let mut data = Vec::new();
+    jpeg_encoder::Encoder::new(&mut data, 90)
+        .encode(
+            &gray_ramp(side, step),
+            side,
+            side,
+            jpeg_encoder::ColorType::Luma,
+        )
+        .expect("encode jpeg");
+    let dict = image_dict(side, "/BitsPerComponent 8 /Filter /DCTDecode");
+    (dict, data)
+}
+
+fn plan_images(
+    pdf: Vec<u8>,
+    limits: &CoverageLimits,
+) -> Result<Vec<DrawSummary>, exprim::print_ir::coverage::CoverageError> {
+    let doc = open_pdf(pdf);
+    let mut ctx = ParseContext::new();
+    let retention = PrintRetentionLimits::default();
+    let capture = capture_page_print(&doc, PageIndex(0), &mut ctx, &retention).expect("capture");
+    let plan = PageCoveragePlan::prepare(
+        &doc,
+        PageIndex(0),
+        &capture,
+        72.0,
+        CoveragePrecision::U16,
+        limits,
+        &mut ctx,
+    )?;
+    Ok(collect_draws(&plan, 0..64, limits).expect("emit"))
+}
+
+/// A repeated image is one decode and one charge. Each draw used to decode it
+/// again and count it again, so a logo on every line ran out of budget.
+#[test]
+fn a_repeated_image_is_charged_once() {
+    let side = 200u16;
+    let one_image = usize::from(side) * usize::from(side);
+    let limits = CoverageLimits {
+        scratch_budget_bytes: one_image * 3 / 2,
+        max_codec_pixels: one_image as u64 * 3 / 2,
+        ..CoverageLimits::default()
+    };
+    let logo = gray_jpeg(side, 1);
+    let draws = plan_images(image_grid_pdf(std::slice::from_ref(&logo), 64), &limits)
+        .expect("64 draws of one image fit where one does");
+    assert_eq!(draws.len(), 64);
+    let roomy = CoverageLimits::default();
+    let single = plan_images(image_grid_pdf(std::slice::from_ref(&logo), 1), &roomy).expect("one");
+    let pixels = |draw: &DrawSummary| -> Vec<Vec<u16>> {
+        draw.image_pixels
+            .values()
+            .map(|(_, components, _)| components.clone())
+            .collect()
+    };
+    for draw in &draws {
+        assert_eq!(pixels(draw), pixels(&single[0]));
+    }
+
+    // The budget still holds: two different images are two charges.
+    let two = image_grid_pdf(&[logo, gray_jpeg(side, 3)], 1);
+    let scratch_only = CoverageLimits {
+        max_codec_pixels: CoverageLimits::default().max_codec_pixels,
+        ..limits
+    };
+    let error = plan_images(two, &scratch_only).expect_err("two images exceed it");
+    assert!(
+        matches!(error, exprim::print_ir::coverage::CoverageError::Limit(_)),
+        "{error:?}"
+    );
+}
+
+/// The JPEG decoder shrinks what its limits cannot hold. On plates that is
+/// only acceptable when the plate cannot show the difference; otherwise the
+/// image used to come out at half its resolution without a word.
+#[test]
+fn a_jpeg_is_never_shrunk_below_the_plate_resolution() {
+    // Drawn 8 x 8 px in the grid, so a reduced decode still has detail to
+    // spare; drawn over 64 x 64 px at 1/8 of 200 px it would not.
+    let side = 200u16;
+    let limits = CoverageLimits {
+        max_codec_pixels: 2_500,
+        ..CoverageLimits::default()
+    };
+    let jpeg = gray_jpeg(side, 1);
+    let small = plan_images(image_grid_pdf(std::slice::from_ref(&jpeg), 1), &limits);
+    assert_eq!(small.expect("a 50 px decode covers 8 px").len(), 1);
+
+    let mut pdf = PdfBuilder::new();
+    pdf.add_object(1, "<< /Type /Catalog /Pages 2 0 R >>");
+    pdf.add_object(2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    pdf.add_object(
+        3,
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 64 64] \
+         /Resources << /XObject << /I0 5 0 R >> >> /Contents 4 0 R >>",
+    );
+    pdf.add_stream(4, "", b"q 64 0 0 64 0 0 cm /I0 Do Q");
+    pdf.add_stream(5, &jpeg.0, &jpeg.1);
+    pdf.finish_classic_xref("/Root 1 0 R");
+    let error = plan_images(pdf.into_bytes(), &limits).expect_err("50 px cannot cover 64 px");
+    assert!(
+        matches!(error, exprim::print_ir::coverage::CoverageError::Limit(_)),
+        "{error:?}"
+    );
+}
+
+/// JPEG 2000 needs several working bytes per sample it keeps. The budget is
+/// for what the plan keeps, so an image whose pixels fit decodes.
+#[test]
+fn jpeg_2000_working_memory_does_not_count_as_kept_pixels() {
+    let side = 2048u16;
+    let pixels = usize::from(side) * usize::from(side);
+    let image = jp2lam::Image::from_gray_bytes(side.into(), side.into(), &gray_ramp(side, 1))
+        .expect("gray");
+    let data = jp2lam::encode(&image, &jp2lam::EncodeOptions::default()).expect("encode jp2");
+    let dict = image_dict(side, "/BitsPerComponent 8 /Filter /JPXDecode");
+    let pdf = image_grid_pdf(&[(dict, data)], 1);
+    let within = |scratch_budget_bytes| {
+        let limits = CoverageLimits {
+            scratch_budget_bytes,
+            ..CoverageLimits::default()
+        };
+        plan_images(pdf.clone(), &limits)
+    };
+    assert_eq!(within(pixels * 5 / 4).expect("the pixels fit").len(), 1);
+    within(pixels / 2).expect_err("the pixels do not fit");
+}
+
+/// Bilevel pixels count at their density, as the codecs' own limits do.
+#[test]
+fn bilevel_images_count_an_eighth_of_the_pixel_limit() {
+    // Group 4: one `V0` bit per row that repeats the white row above.
+    let side = 800u16;
+    let parms = format!(
+        "/BitsPerComponent 1 /Filter /CCITTFaxDecode \
+         /DecodeParms << /K -1 /Columns {side} /Rows {side} /EndOfBlock false >>"
+    );
+    let scan = |padding: usize| {
+        let data = vec![0xFF; usize::from(side) / 8 + padding];
+        (image_dict(side, &parms), data)
+    };
+    let limits = CoverageLimits {
+        max_codec_pixels: 170_000,
+        ..CoverageLimits::default()
+    };
+    let draws = plan_images(image_grid_pdf(&[scan(0), scan(1)], 1), &limits)
+        .expect("two 640,000-pixel scans count as 160,000");
+    assert_eq!(draws.len(), 2);
+}

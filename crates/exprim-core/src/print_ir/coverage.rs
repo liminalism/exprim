@@ -55,10 +55,15 @@ use crate::render_cpu::raster::{CovRun, CovRunU16, FillRule as KernelFillRule, R
 const DEFAULT_MAX_PAGE_PIXELS: u64 = 64_000_000;
 /// Default live byte ceiling for strip-local clip masks (64 MiB).
 const DEFAULT_CLIP_MASK_BUDGET_BYTES: usize = 64 << 20;
-/// Default transient scratch byte ceiling for lowered geometry and images (64 MiB).
-const DEFAULT_SCRATCH_BUDGET_BYTES: usize = 64 << 20;
+/// Default byte ceiling for lowered geometry and kept images (256 MiB). An A4
+/// page scanned at 600 dpi keeps 104 MB in RGB and 139 MB in CMYK.
+const DEFAULT_SCRATCH_BUDGET_BYTES: usize = 256 << 20;
 /// Default maximum source pixels decoded by image codecs on one page.
 const DEFAULT_MAX_CODEC_PIXELS: u64 = 64_000_000;
+/// Codec working memory allowed for each byte of scratch budget left. A
+/// decoder holds several bytes per sample while it runs and keeps one, so a
+/// budget sized for the pixels alone refuses images whose pixels fit.
+const CODEC_WORKING_BYTES_PER_SCRATCH_BYTE: u64 = 20;
 
 /// Output quantization depth for analytic coverage spans.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -86,9 +91,13 @@ pub struct CoverageLimits {
     pub max_page_pixels: u64,
     /// Byte ceiling for live clip masks during strip emission.
     pub clip_mask_budget_bytes: usize,
-    /// Byte ceiling for lowered geometry and decoded image scratch.
+    /// Byte ceiling for lowered geometry and the decoded images a plan keeps.
+    /// An image drawn repeatedly is decoded and counted once. While it runs, a
+    /// codec may hold up to 20 times the budget still free, and never more
+    /// than the codecs' own default ceiling.
     pub scratch_budget_bytes: usize,
-    /// Maximum source pixels decoded by image codecs in one page.
+    /// Maximum source pixels decoded by image codecs in one page, in 8-bit
+    /// pixels: eight bilevel pixels count as one.
     pub max_codec_pixels: u64,
     /// Optional cooperative cancellation token.
     pub cancellation: Option<CancellationToken>,
@@ -764,8 +773,62 @@ struct PlanBuilder<'a> {
     soft_mask_stack: Vec<OpenSoftMask>,
     scratch_bytes: usize,
     codec_pixels: u64,
+    /// Codec-encoded images already decoded for this page.
+    decoded_images: HashMap<CodecImageKey, DecodedSemImage>,
+    /// One instance for the page, so its images share decoded JBIG2 globals.
+    jbig2: Jbig2Codec,
+    jpx: JpxCodec,
 }
 
+/// A codec-encoded image or mask, as its dictionary describes it.
+struct CodecImage<'a> {
+    kind: ImageCodecKind,
+    data: &'a [u8],
+    width: u32,
+    height: u32,
+    bits_per_component: u8,
+    is_mask: bool,
+    want_alpha: bool,
+    components: u8,
+    space: Option<&'a ImageColorSpace>,
+    parms: Option<&'a CodecParms>,
+}
+
+/// Identity of one decode. The semantic page owns every payload for as long
+/// as the builder lives, so an address and length name the stream; the rest is
+/// what a second dictionary over the same stream could change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct CodecImageKey {
+    data: (usize, usize),
+    globals: Option<(usize, usize)>,
+    size: (u32, u32),
+    bits_per_component: u8,
+    is_mask: bool,
+    want_alpha: bool,
+    components: u8,
+    space: Option<ColorSpaceFamily>,
+}
+
+impl CodecImage<'_> {
+    fn key(&self) -> CodecImageKey {
+        let address = |bytes: &[u8]| (bytes.as_ptr() as usize, bytes.len());
+        CodecImageKey {
+            data: address(self.data),
+            globals: self
+                .parms
+                .and_then(|parms| parms.jbig2_globals.as_deref())
+                .map(address),
+            size: (self.width, self.height),
+            bits_per_component: self.bits_per_component,
+            is_mask: self.is_mask,
+            want_alpha: self.want_alpha,
+            components: self.components,
+            space: self.space.map(image_space_family),
+        }
+    }
+}
+
+#[derive(Clone)]
 struct DecodedSemImage {
     width: u32,
     height: u32,
@@ -773,6 +836,29 @@ struct DecodedSemImage {
     samples: Arc<[u8]>,
     in_data_alpha: Option<Arc<[u8]>>,
     decoded_components: Option<u8>,
+    /// The codec shrank the image to stay within its limits.
+    reduced: bool,
+}
+
+impl DecodedSemImage {
+    /// Refuse a raster the codec shrank below the size it is drawn at. Plates
+    /// would come out soft with nothing to show for it.
+    fn check_detail(&self, drawn: (f64, f64)) -> Result<(), CoverageError> {
+        if self.reduced && (f64::from(self.width) < drawn.0 || f64::from(self.height) < drawn.1) {
+            return Err(CoverageError::Limit(
+                "image does not fit the codec limits at the plate resolution",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Device pixels the unit image square spans along its two axes.
+fn drawn_size(image_to_device: Matrix) -> (f64, f64) {
+    (
+        image_to_device.a.hypot(image_to_device.b),
+        image_to_device.c.hypot(image_to_device.d),
+    )
 }
 
 struct UnpackedCodecImage {
@@ -831,6 +917,9 @@ impl<'a> PlanBuilder<'a> {
             soft_mask_stack: Vec::new(),
             scratch_bytes: 0,
             codec_pixels: 0,
+            decoded_images: HashMap::new(),
+            jbig2: Jbig2Codec::new(),
+            jpx: JpxCodec::new(),
         }
     }
 
@@ -1623,6 +1712,8 @@ impl<'a> PlanBuilder<'a> {
         let Some(decoded) = self.decode_sem_image(sem_image, components_per_pixel)? else {
             return Ok(());
         };
+        let drawn = drawn_size(image_to_device);
+        decoded.check_detail(drawn)?;
         if let Some(actual) = decoded.decoded_components {
             components_per_pixel = actual;
         }
@@ -1632,6 +1723,7 @@ impl<'a> PlanBuilder<'a> {
             decoded.in_data_alpha,
             decoded.width,
             decoded.height,
+            drawn,
         )?;
         let operation = self.op_ref(op_index)?;
         let planned = PlannedImageDraw {
@@ -1676,6 +1768,7 @@ impl<'a> PlanBuilder<'a> {
                 samples: Arc::clone(samples),
                 in_data_alpha: None,
                 decoded_components: None,
+                reduced: false,
             }));
         }
         let (Some(kind), Some(encoded)) = (sem_image.codec, sem_image.codec_data.as_ref()) else {
@@ -1683,33 +1776,51 @@ impl<'a> PlanBuilder<'a> {
         };
         let want_alpha =
             !sem_image.is_mask && sem_image.smask.is_none() && sem_image.smask_in_data != 0;
-        let decoded = self.run_codec(
+        self.decode_codec_image(&CodecImage {
             kind,
-            encoded.as_slice(),
-            sem_image.width,
-            sem_image.height,
-            sem_image.bits_per_component,
-            sem_image.is_mask,
+            data: encoded.as_slice(),
+            width: sem_image.width,
+            height: sem_image.height,
+            bits_per_component: sem_image.bits_per_component,
+            is_mask: sem_image.is_mask,
             want_alpha,
-            declared_components,
-            sem_image.color_space.as_ref(),
-            sem_image.codec_parms.as_ref(),
-        )?;
-        let unpacked = unpack_decoded_image(&decoded)?;
+            components: declared_components,
+            space: sem_image.color_space.as_ref(),
+            parms: sem_image.codec_parms.as_ref(),
+        })
+        .map(Some)
+    }
+
+    /// Decode a codec-encoded image, or reuse this page's earlier decode of
+    /// it. Only the first decode counts against the budgets: every draw shares
+    /// its samples.
+    fn decode_codec_image(
+        &mut self,
+        image: &CodecImage<'_>,
+    ) -> Result<DecodedSemImage, CoverageError> {
+        let key = image.key();
+        if let Some(decoded) = self.decoded_images.get(&key) {
+            return Ok(decoded.clone());
+        }
+        let (raster, reduced) = self.run_codec(image)?;
+        let unpacked = unpack_decoded_image(&raster)?;
         self.charge_scratch(
             unpacked
                 .samples
                 .len()
                 .saturating_add(unpacked.alpha.as_ref().map_or(0, |a| a.len())),
         )?;
-        Ok(Some(DecodedSemImage {
-            width: decoded.width,
-            height: decoded.height,
+        let decoded = DecodedSemImage {
+            width: raster.width,
+            height: raster.height,
             bpc: unpacked.bpc,
             samples: unpacked.samples,
             in_data_alpha: unpacked.alpha,
             decoded_components: Some(unpacked.components),
-        }))
+            reduced,
+        };
+        self.decoded_images.insert(key, decoded.clone());
+        Ok(decoded)
     }
 
     fn decode_image_opacity(
@@ -1718,12 +1829,13 @@ impl<'a> PlanBuilder<'a> {
         in_data_alpha: Option<Arc<[u8]>>,
         width: u32,
         height: u32,
+        drawn: (f64, f64),
     ) -> Result<Option<PlannedImageOpacity>, CoverageError> {
         if sem_image.is_mask {
             return Ok(None);
         }
         if let Some(smask) = sem_image.smask.as_ref() {
-            let plane = self.decode_smask_plane(smask, false)?;
+            let plane = self.decode_smask_plane(smask, false, drawn)?;
             return Ok(plane.map(PlannedImageOpacity::SoftMask));
         }
         if let Some(alpha) = in_data_alpha {
@@ -1738,7 +1850,7 @@ impl<'a> PlanBuilder<'a> {
                 Ok(Some(PlannedImageOpacity::ColorKey(Arc::clone(ranges))))
             }
             Some(ImageMask::Stencil(mask)) => {
-                let plane = self.decode_smask_plane(mask, true)?;
+                let plane = self.decode_smask_plane(mask, true, drawn)?;
                 Ok(plane.map(PlannedImageOpacity::StencilMask))
             }
             None => Ok(None),
@@ -1749,6 +1861,7 @@ impl<'a> PlanBuilder<'a> {
         &mut self,
         smask: &ImageSMask,
         inverted: bool,
+        drawn: (f64, f64),
     ) -> Result<Option<DecodedMaskPlane>, CoverageError> {
         if !smask.samples.is_empty() {
             return Ok(Some(DecodedMaskPlane {
@@ -1763,44 +1876,32 @@ impl<'a> PlanBuilder<'a> {
         let (Some(kind), Some(encoded)) = (smask.codec, smask.codec_data.as_ref()) else {
             return Ok(None);
         };
-        let decoded = self.run_codec(
+        let decoded = self.decode_codec_image(&CodecImage {
             kind,
-            encoded.as_slice(),
-            smask.width,
-            smask.height,
-            smask.bits_per_component,
-            inverted,
-            false,
-            1,
-            Some(&ImageColorSpace::Gray),
-            smask.codec_parms.as_ref(),
-        )?;
-        let unpacked = unpack_decoded_image(&decoded)?;
-        self.charge_scratch(unpacked.samples.len())?;
+            data: encoded.as_slice(),
+            width: smask.width,
+            height: smask.height,
+            bits_per_component: smask.bits_per_component,
+            is_mask: inverted,
+            want_alpha: false,
+            components: 1,
+            space: Some(&ImageColorSpace::Gray),
+            parms: smask.codec_parms.as_ref(),
+        })?;
+        decoded.check_detail(drawn)?;
         Ok(Some(DecodedMaskPlane {
             width: decoded.width,
             height: decoded.height,
-            bpc: unpacked.bpc,
+            bpc: decoded.bpc,
             decode: smask.decode.clone(),
-            samples: unpacked.samples,
+            samples: decoded.samples,
             inverted,
         }))
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn run_codec(
-        &mut self,
-        kind: ImageCodecKind,
-        data: &[u8],
-        width: u32,
-        height: u32,
-        bits_per_component: u8,
-        is_mask: bool,
-        want_alpha: bool,
-        components: u8,
-        space: Option<&ImageColorSpace>,
-        parms: Option<&CodecParms>,
-    ) -> Result<DecodedImage, CoverageError> {
+    /// Decode `image`, and say whether the codec had to shrink it to do so.
+    fn run_codec(&mut self, image: &CodecImage<'_>) -> Result<(DecodedImage, bool), CoverageError> {
+        let data = image.data;
         let remaining_pixels = self
             .limits
             .max_codec_pixels
@@ -1809,42 +1910,54 @@ impl<'a> PlanBuilder<'a> {
             .limits
             .scratch_budget_bytes
             .saturating_sub(self.scratch_bytes) as u64;
+        let working_bytes = remaining_bytes
+            .saturating_mul(CODEC_WORKING_BYTES_PER_SCRATCH_BYTE)
+            .max(16 << 20)
+            .min(DecodeLimits::default().max_working_bytes);
         let decode_limits = DecodeLimits {
             max_input_bytes: remaining_bytes.max(data.len() as u64),
             max_pixels: remaining_pixels,
-            max_output_bytes: remaining_bytes,
-            max_working_bytes: remaining_bytes.max(16 << 20),
+            // The JPEG decoder counts its coefficients and planes, about four
+            // times the raster, against the output limit. The raster itself is
+            // charged to the scratch budget once it is decoded.
+            max_output_bytes: match image.kind {
+                ImageCodecKind::Dct => working_bytes,
+                _ => remaining_bytes,
+            },
+            max_working_bytes: working_bytes,
             should_cancel: self.limits.cancel_probe(),
         };
-        let filter = match kind {
+        let filter = match image.kind {
             ImageCodecKind::Dct => StreamFilter::DctDecode,
             ImageCodecKind::Jpx => StreamFilter::Jpx,
             ImageCodecKind::Jbig2 => StreamFilter::Jbig2,
             ImageCodecKind::CcittFax => StreamFilter::CcittFax,
         };
         let descriptor = ImageDescriptor {
-            width,
-            height,
-            bits_per_component,
-            color_space: space.map(|cs| ColorSpaceDesc {
+            width: image.width,
+            height: image.height,
+            bits_per_component: image.bits_per_component,
+            color_space: image.space.map(|cs| ColorSpaceDesc {
                 family: image_space_family(cs),
-                components,
+                components: image.components,
                 object: None,
             }),
-            is_mask,
+            is_mask: image.is_mask,
             interpolate: false,
             filters: vec![filter],
             object: None,
         };
-        let params = build_decode_params(parms, !want_alpha);
-        let result = match kind {
+        let params = build_decode_params(image.parms, !image.want_alpha);
+        let reduced = image.kind == ImageCodecKind::Dct
+            && JpegCodec
+                .reduction_level(data, &descriptor, &params, &decode_limits)
+                .is_some_and(|level| level > 0);
+        let result = match image.kind {
             ImageCodecKind::Dct => JpegCodec.decode(data, &descriptor, &params, &decode_limits),
-            ImageCodecKind::Jpx => {
-                JpxCodec::new().decode(data, &descriptor, &params, &decode_limits)
-            }
-            ImageCodecKind::Jbig2 => {
-                Jbig2Codec::new().decode(data, &descriptor, &params, &decode_limits)
-            }
+            ImageCodecKind::Jpx => self.jpx.decode(data, &descriptor, &params, &decode_limits),
+            ImageCodecKind::Jbig2 => self
+                .jbig2
+                .decode(data, &descriptor, &params, &decode_limits),
             ImageCodecKind::CcittFax => {
                 CcittCodec.decode(data, &descriptor, &params, &decode_limits)
             }
@@ -1854,9 +1967,9 @@ impl<'a> PlanBuilder<'a> {
             crate::image::ImageError::TooLarge { .. } => {
                 CoverageError::Limit("codec image exceeds pixel or scratch limit")
             }
-            crate::image::ImageError::LimitExceeded(_) => {
-                CoverageError::Limit("codec image needs more working memory than the scratch limit")
-            }
+            crate::image::ImageError::LimitExceeded(_) => CoverageError::Limit(
+                "codec image needs more working memory than the scratch limit allows",
+            ),
             other => CoverageError::ImageDecode(other.to_string()),
         })?;
         decoded.validate(&decode_limits).map_err(|err| match err {
@@ -1866,9 +1979,15 @@ impl<'a> PlanBuilder<'a> {
             }
             other => CoverageError::ImageDecode(other.to_string()),
         })?;
-        let px = u64::from(decoded.width).saturating_mul(u64::from(decoded.height));
+        // The codecs scale the pixel limit by density for bilevel output
+        // (`DecodeLimits::max_pixels_at_bpp`), so the tally has to as well.
+        let bits = u64::from(decoded.format.bits_per_pixel()).min(8);
+        let px = u64::from(decoded.width)
+            .saturating_mul(u64::from(decoded.height))
+            .saturating_mul(bits)
+            .div_ceil(8);
         self.codec_pixels = self.codec_pixels.saturating_add(px);
-        Ok(decoded)
+        Ok((decoded, reduced))
     }
 }
 
@@ -2085,11 +2204,14 @@ fn unpack_decoded_image(decoded: &DecodedImage) -> Result<UnpackedCodecImage, Co
 }
 
 fn copy_tight_rows(
-    data: &[u8],
+    data: &Arc<[u8]>,
     stride: usize,
     row_bytes: usize,
     height: usize,
 ) -> Result<Arc<[u8]>, CoverageError> {
+    if stride == row_bytes && Some(data.len()) == row_bytes.checked_mul(height) {
+        return Ok(Arc::clone(data));
+    }
     if stride == row_bytes && data.len() >= row_bytes.saturating_mul(height) {
         return Ok(Arc::from(&data[..row_bytes * height]));
     }
