@@ -141,6 +141,40 @@ record exprim.corpus.benchmark-20261109/2 : observation {
     author "dk"
 }
 
+record exprim.fuzz.campaign-20261223/1 : observation {
+    title "2026-12-23 17-target ASan fuzzing campaign and post-fix verification"
+    state verified
+    scope [
+        path "crates/exprim-core/src/font/cmap.rs",
+        path "crates/exprim-core/src/image/jpeg/mod.rs",
+        path "fuzz/**"
+    ]
+    statement """
+        Ran all 17 libFuzzer targets under AddressSanitizer (-fork=8, -rss_limit_mb=1536, -timeout=10,
+        60s per Tier-1 target and 30s per Tier-2 target, >19M total executions). Fifteen targets
+        completed with zero crashes, timeouts, OOMs, or semantic oracle failures, including
+        structured_pdf_full (44,578 edges, 674 corpus items), structured_limits_stress (27,707 edges),
+        session_multipage (23,847 edges), print_and_prepress (30,541 edges), doctor_full (21,334 edges),
+        and image_jpx (399,357 runs, 5,689 edges). Two real bugs were uncovered in exprim-core:
+        (1) an infinite loop in the embedded CMap lexer on closing angle brackets (40 timeouts in
+        font_parse), which also affects standard PDF CMap dictionary headers containing '>>'; and
+        (2) signed integer overflow panics in progressive JPEG AC refinement and DC predictor
+        accumulation (6 crashes in image_jpeg). After fixing both and adding unit regression tests,
+        all 46 saved artifacts replayed cleanly in under 3s and fresh 60s 8-worker ASan re-fuzz runs
+        completed cleanly (font_parse: 461,069 runs, 1,528 edges; image_jpeg: 329,767 runs, 1,183
+        edges; 0 failures).
+        """
+    observed_at git:5d97d3918450a1a0741ad381104a6d459ee85fcd
+    method instrumented
+    watches [
+        "crates/exprim-core/src/font/cmap.rs",
+        "crates/exprim-core/src/image/jpeg/mod.rs",
+        "fuzz/src/**"
+    ]
+    confidence high
+    author "dk"
+}
+
 record exprim.jp2.buffer-pool-20261127/1 : observation {
     title "Byte-capped JP2 plane pooling cuts colour scan decode time 22-34% and grayscale up to 50%"
     state superseded

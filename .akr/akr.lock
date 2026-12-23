@@ -5,7 +5,7 @@ build {
     tool "akr 0.8.5"
     grammar "0.1"
     vocabulary "0.3"
-    source_graph "sha256:16cd0ad74ae3bff25c2b8831e934c31f9664b8cffdb75a7c42565cb856536d2b"
+    source_graph "sha256:3a0e6550b4f46e5b822ed0b498a8f23b2783475da3739788cb9fd03fb055be6a"
 }
 
 source ".akr/project.akr" {
@@ -24,8 +24,8 @@ source ".akr/records/exprim/evidence.akr" {
 }
 
 source ".akr/records/exprim/observations.akr" {
-    hash "sha256:a9630865d8541b36715ca6ba2848057c326f3889114c763c2fa323fee64f89d2"
-    records 35
+    hash "sha256:233558035edd0231140c229bba384fb9501d06572f9ed685c8c8ddac047bbb67"
+    records 36
 }
 
 source ".akr/records/exprim/papercuts.akr" {
@@ -44,7 +44,7 @@ source ".akr/records/exprim/questions.akr" {
 }
 
 source ".akr/records/exprim/work.akr" {
-    hash "sha256:18a7bbb6a50a16637715d0e7ccd59dc67640a72c14451c53ff7eb419efd9559d"
+    hash "sha256:7f8c8921e90da332cde0c38277936af95a02a1300d44edf1048f95db58df37b5"
     records 51
 }
 
@@ -697,9 +697,19 @@ seal @exprim.evidence.print-sidecar-footprint/1 {
     hash "sha256:0e450bf1cce94972bc9e049914f500bc140fa00dbb9b4c5ce586e788ec27925b"
 }
 
+seal @exprim.fuzz.campaign-20261223/1 {
+    state verified
+    hash "sha256:1688bca430793a7a06997562700c7f178c2165c57d616180e9929dc2d18db763"
+}
+
 seal @exprim.fuzz.comprehensive-pdf-fuzzer/1 {
     state completed
     hash "sha256:2d464f3a319d9d1b27c0ea4c2dcba80a31b02a261238dd798c96a252dfb5e0c8"
+}
+
+seal @exprim.fuzz.fix-cmap-hang-jpeg-overflow/1 {
+    state completed
+    hash "sha256:7234803b159863cad84db2e86f390726130fb6951732963442023d43bf29c2af"
 }
 
 seal @exprim.jbig2.ffi-facade/1 {

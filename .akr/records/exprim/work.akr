@@ -55,7 +55,7 @@ record exprim.fuzz.comprehensive-pdf-fuzzer/1 : work {
 
 record exprim.fuzz.fix-cmap-hang-jpeg-overflow/1 : work {
     title "Fix embedded CMap lexer hang and JPEG progressive overflow panics found by fuzzing"
-    state proposed
+    state completed
     scope [
         path "crates/exprim-core/src/font/cmap.rs",
         path "crates/exprim-core/src/image/jpeg/mod.rs"
@@ -66,6 +66,9 @@ record exprim.fuzz.fix-cmap-hang-jpeg-overflow/1 : work {
         that hung font parsing indefinitely, and signed integer overflow panics in progressive AC
         refinement and DC predictor accumulation inside the JPEG decoder.
         """
+    trace [
+        "Matched the ToUnicode lexer's delimiter handling for '<<' and '>' with a zero-progress guard, and switched corrupt JPEG DC/AC updates to wrapping/saturating arithmetic."
+    ]
     acceptance {
         check asan-refuzz {
             statement """
@@ -73,6 +76,7 @@ record exprim.fuzz.fix-cmap-hang-jpeg-overflow/1 : work {
                 """
             method command
             command "wsl bash wsl_refuzz2.sh"
+            passed_at git:5d97d3918450a1a0741ad381104a6d459ee85fcd
         }
         check control-flow {
             statement """
@@ -80,6 +84,7 @@ record exprim.fuzz.fix-cmap-hang-jpeg-overflow/1 : work {
                 """
             method command
             command "python tools/check-control-flow.py root && python tools/check-control-flow.py fuzz"
+            passed_at git:5d97d3918450a1a0741ad381104a6d459ee85fcd
         }
         check workspace-tests {
             statement """
@@ -87,6 +92,7 @@ record exprim.fuzz.fix-cmap-hang-jpeg-overflow/1 : work {
                 """
             method command
             command "cargo test --workspace --features print,full"
+            passed_at git:5d97d3918450a1a0741ad381104a6d459ee85fcd
         }
     }
     author "dk"
