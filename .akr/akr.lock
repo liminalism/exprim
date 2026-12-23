@@ -2,10 +2,10 @@ akr-lock 0.1
 project exprim
 
 build {
-    tool "akr 0.8.1"
+    tool "akr 0.8.5"
     grammar "0.1"
     vocabulary "0.3"
-    source_graph "sha256:a5a9f02cc87652a74191ed4add661a60be66c75212a63cc4a9c9003c1602ab1d"
+    source_graph "sha256:72879318eee3e0b206a5930e39008d422be9413b6e4c7eb341302c0f2f3af1f2"
 }
 
 source ".akr/project.akr" {
@@ -44,7 +44,7 @@ source ".akr/records/exprim/questions.akr" {
 }
 
 source ".akr/records/exprim/work.akr" {
-    hash "sha256:e310292e854b5f7683b9a0100a96e8fc2b9ae1af6637509671b42e9268a134dd"
+    hash "sha256:849ec75d7a02106e7b24691bc52387fb3a1e9f6eff02b10ec577862b7bab2a77"
     records 48
 }
 
@@ -829,6 +829,11 @@ seal @exprim.jp2.wavefront-dispatch/1 {
 seal @exprim.limits.audit-20261223/1 {
     state verified
     hash "sha256:125143a65e9f369cd420414e05d38b33ab7619c21bb2ae2cee0736db44ebfee0"
+}
+
+seal @exprim.limits.remaining/1 {
+    state completed
+    hash "sha256:668ff98b82b14b37522b30c30c90dcc6756a069073ba823aa09bc2121998b895"
 }
 
 seal @exprim.mcp.document-cache/1 {

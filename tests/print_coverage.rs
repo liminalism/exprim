@@ -1350,3 +1350,83 @@ fn bilevel_images_count_an_eighth_of_the_pixel_limit() {
         .expect("two 640,000-pixel scans count as 160,000");
     assert_eq!(draws.len(), 2);
 }
+
+/// Sharing a document-scoped `Jbig2Codec` across pages decodes `/JBIG2Globals`
+/// once for the whole document rather than once per page of plates.
+#[test]
+fn shared_jbig2_codec_decodes_globals_once_across_pages() {
+    // 12x5 embedded JBIG2 generic-region stream (no file header).
+    const JBIG2_L_12X5: &[u8] = &[
+        0x00, 0x00, 0x00, 0x01, 0x30, 0x00, 0x01, 0x00, 0x00, 0x00, 0x13, 0x00, 0x00, 0x00, 0x0c,
+        0x00, 0x00, 0x00, 0x05, 0x00, 0x00, 0x01, 0x2c, 0x00, 0x00, 0x01, 0x2c, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x02, 0x26, 0x00, 0x01, 0x00, 0x00, 0x00, 0x22, 0x00, 0x00, 0x00, 0x0c,
+        0x00, 0x00, 0x00, 0x05, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03,
+        0xff, 0xfd, 0xff, 0x02, 0xfe, 0xfe, 0xfe, 0xd2, 0x47, 0xc5, 0xc3, 0x1b, 0xff, 0xff, 0xac,
+    ];
+    // Minimal valid JBIG2Globals stream: one empty Huffman symbol dictionary
+    // segment (seg 0, type 0, 0 referred, page 0, len 11: SDHUFF=1, ex=0, new=0,
+    // B.1 run-length 0).
+    const JBIG2_EMPTY_GLOBALS: &[u8] = &[
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0b, 0x00, 0x01, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    ];
+
+    let mut pdf = PdfBuilder::new();
+    pdf.add_object(1, "<< /Type /Catalog /Pages 2 0 R >>");
+    pdf.add_object(2, "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>");
+    pdf.add_object(
+        3,
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 12 5] \
+         /Resources << /XObject << /Im 7 0 R >> >> /Contents 5 0 R >>",
+    );
+    pdf.add_object(
+        4,
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 12 5] \
+         /Resources << /XObject << /Im 7 0 R >> >> /Contents 6 0 R >>",
+    );
+    pdf.add_stream(5, "", b"q 12 0 0 5 0 0 cm /Im Do Q");
+    pdf.add_stream(6, "", b"q 12 0 0 5 0 0 cm /Im Do Q");
+    pdf.add_stream(
+        7,
+        "/Type /XObject /Subtype /Image /Width 12 /Height 5 /BitsPerComponent 1 \
+         /ColorSpace /DeviceGray /Filter /JBIG2Decode \
+         /DecodeParms << /JBIG2Globals 8 0 R >>",
+        JBIG2_L_12X5,
+    );
+    pdf.add_stream(8, "", JBIG2_EMPTY_GLOBALS);
+    pdf.finish_classic_xref("/Root 1 0 R");
+
+    let doc = open_pdf(pdf.into_bytes());
+    let shared_jbig2 = exprim::image::Jbig2Codec::new();
+    let limits = CoverageLimits::default();
+    let mut ctx = ParseContext::new();
+
+    for page_num in 0..2 {
+        let capture = capture_page_print(
+            &doc,
+            PageIndex(page_num),
+            &mut ctx,
+            &PrintRetentionLimits::default(),
+        )
+        .expect("capture");
+        let plan = PageCoveragePlan::prepare_with_caches(
+            &doc,
+            PageIndex(page_num),
+            &capture,
+            72.0,
+            CoveragePrecision::U8,
+            &limits,
+            None,
+            Some(&shared_jbig2),
+            &mut ctx,
+        )
+        .expect("prepare");
+        let draws = collect_draws(&plan, 0..plan.grid().height, &limits).expect("emit");
+        assert_eq!(draws.len(), 1);
+    }
+    assert_eq!(
+        shared_jbig2.globals_decode_count(),
+        1,
+        "shared JBIG2 codec must decode /JBIG2Globals once across both pages"
+    );
+}

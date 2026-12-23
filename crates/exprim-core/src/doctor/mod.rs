@@ -504,6 +504,16 @@ pub fn examine_snapshot(snapshot: &DocumentSnapshot, pages: Option<&[u32]>) -> D
     examine_opened(snapshot, pages, ExamineOptions::default())
 }
 
+/// [`examine_snapshot`], choosing what else to check (such as decoding every
+/// image).
+pub fn examine_snapshot_with_options(
+    snapshot: &DocumentSnapshot,
+    pages: Option<&[u32]>,
+    options: ExamineOptions,
+) -> DocumentReport {
+    examine_opened(snapshot, pages, options)
+}
+
 fn examine_opened(
     snapshot: &DocumentSnapshot,
     pages: Option<&[u32]>,

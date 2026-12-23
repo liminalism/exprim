@@ -233,6 +233,10 @@ enum Command {
         /// Report images below this many pixels per inch on the page.
         #[arg(long, default_value_t = 100)]
         min_dpi: u32,
+        /// Decode every image at full size to detect damaged or limit-refused
+        /// images. Slow on large scans.
+        #[arg(long)]
+        decode_images: bool,
         /// Exit 1 on warnings too.
         #[arg(long)]
         strict: bool,
@@ -595,12 +599,14 @@ fn main() -> ExitCode {
             file,
             pages,
             min_dpi,
+            decode_images,
             strict,
         } => check::run(check::CheckArgs {
             path: &file,
             password,
             pages: pages.as_deref(),
             min_dpi,
+            decode_images,
             strict,
             bounds,
             output,

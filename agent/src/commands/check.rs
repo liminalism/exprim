@@ -13,7 +13,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::Result;
-use exprim::doctor::{CompileStatus, OpenOutcome};
+use exprim::doctor::{CompileStatus, ExamineOptions, OpenOutcome};
 use exprim::document::{DocumentSnapshot, PageIndex};
 use exprim::text::TextPageOptions;
 use serde::Serialize;
@@ -38,6 +38,9 @@ pub struct CheckArgs<'a> {
     pub pages: Option<&'a str>,
     /// Images below this many pixels per inch on the page are reported.
     pub min_dpi: u32,
+    /// Decode every image at full size to detect damaged or limit-refused
+    /// images. Off by default because it is slow on large scans.
+    pub decode_images: bool,
     /// Exit non-zero on warnings as well as errors.
     pub strict: bool,
     pub bounds: Bounds,
@@ -82,7 +85,13 @@ pub fn run(args: CheckArgs<'_>) -> Result<i32> {
     let (identity, snapshot) =
         resolve_snapshot(args.path, args.password, args.snapshot, args.identity)?;
     let document = identity.display_path();
-    let (data, warnings) = check_document(&snapshot, args.pages, args.min_dpi, &args.bounds)?;
+    let (data, warnings) = check_document(
+        &snapshot,
+        args.pages,
+        args.min_dpi,
+        args.decode_images,
+        &args.bounds,
+    )?;
     let failed = data.errors > 0 || (args.strict && data.warnings > 0);
     match args.output {
         OutputMode::Human => {
@@ -121,6 +130,7 @@ pub fn check_document(
     snapshot: &DocumentSnapshot,
     pages: Option<&str>,
     min_dpi: u32,
+    decode_images: bool,
     bounds: &Bounds,
 ) -> Result<(CheckData, Vec<String>)> {
     let scan = parse_scan_range(pages, snapshot.page_count(), bounds.scan_pages)?;
@@ -137,13 +147,20 @@ pub fn check_document(
     let mut unembedded: BTreeMap<String, ()> = BTreeMap::new();
     let mut sizes: BTreeMap<(u64, u64), Vec<u32>> = BTreeMap::new();
     let mut document_done = false;
+    let mut saw_images = false;
+    let examine_options = ExamineOptions { decode_images };
     crate::parallel::ordered(
         &chunks,
         crate::parallel::worker_count(bounds.threads, chunks.len()),
         || (),
         |(), _, chunk| {
-            (!crate::deadline::expired())
-                .then(|| exprim::doctor::examine_snapshot(snapshot, Some(chunk)))
+            (!crate::deadline::expired()).then(|| {
+                exprim::doctor::examine_snapshot_with_options(
+                    snapshot,
+                    Some(chunk),
+                    examine_options,
+                )
+            })
         },
         |_, chunk, report| {
             let Some(report) = report else {
@@ -177,9 +194,13 @@ pub fn check_document(
                     ),
                     CompileStatus::Ok { .. } => {}
                 }
+                record_image_check(&mut found, page, status.image_check.as_ref());
                 let Some(metrics) = &status.metrics else {
                     continue;
                 };
+                if metrics.images > 0 {
+                    saw_images = true;
+                }
                 let drawn = metrics.text_runs
                     + metrics.images
                     + metrics.path_paints
@@ -297,6 +318,13 @@ pub fn check_document(
         ));
     }
 
+    if !decode_images && saw_images {
+        found.document(
+            "note",
+            "images-not-decoded",
+            "images were not decoded; pass --decode-images to check whether they decode".to_owned(),
+        );
+    }
     if !unembedded.is_empty() {
         let names: Vec<&str> = unembedded.keys().map(String::as_str).collect();
         let shown = names.len().min(MAX_PER_CODE);
@@ -359,6 +387,37 @@ pub fn check_document(
         },
         warnings,
     ))
+}
+
+fn record_image_check(
+    found: &mut Findings,
+    page: u32,
+    check: Option<&exprim::render_cpu::ImageCheck>,
+) {
+    let Some(check) = check.filter(|check| check.undecodable > 0) else {
+        return;
+    };
+    let cause = if check.limit_reached {
+        " (a resource limit was reached)"
+    } else {
+        ""
+    };
+    let detail = check
+        .notes
+        .first()
+        .map(|note| format!(": {note}"))
+        .unwrap_or_default();
+    found.page(
+        "error",
+        "image-undecodable",
+        page,
+        format!(
+            "{} of {} image{} could not be decoded{cause}{detail}",
+            check.undecodable,
+            check.images,
+            if check.images == 1 { "" } else { "s" },
+        ),
+    );
 }
 
 fn document_findings(report: &exprim::doctor::DocumentReport, found: &mut Findings) {

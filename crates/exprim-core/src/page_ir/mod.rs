@@ -363,12 +363,41 @@ pub enum ImageColorSpace {
 impl CompiledPage {
     /// Roughly how many heap bytes this page keeps alive: its op stream, path
     /// and glyph tables, and above all the image samples and encoded image
-    /// payloads it carries (tiling cells included). Font programs are left
-    /// out: they are shared by every page of the document. An estimate for
+    /// payloads it carries (tiling cells included). Shared image and mask
+    /// buffers are weighed once even when drawn many times. Font programs are
+    /// left out: they are shared by every page of the document. An estimate for
     /// weighing retained pages against a byte budget, not an exact figure.
     pub fn approx_retained_bytes(&self) -> usize {
-        fn mask_bytes(mask: &ImageSMask) -> usize {
-            mask.samples.len() + mask.codec_data.as_ref().map_or(0, |data| data.len())
+        let mut seen = std::collections::HashSet::new();
+        self.approx_retained_bytes_with(&mut seen)
+    }
+
+    fn approx_retained_bytes_with(
+        &self,
+        seen: &mut std::collections::HashSet<(usize, usize)>,
+    ) -> usize {
+        fn unique_slice(
+            seen: &mut std::collections::HashSet<(usize, usize)>,
+            bytes: &[u8],
+        ) -> usize {
+            if bytes.is_empty() {
+                return 0;
+            }
+            if seen.insert((bytes.as_ptr() as usize, bytes.len())) {
+                bytes.len()
+            } else {
+                0
+            }
+        }
+        fn mask_bytes(
+            seen: &mut std::collections::HashSet<(usize, usize)>,
+            mask: &ImageSMask,
+        ) -> usize {
+            unique_slice(seen, &mask.samples)
+                + mask
+                    .codec_data
+                    .as_ref()
+                    .map_or(0, |data| unique_slice(seen, data.as_slice()))
         }
         let ops = self.operations.len() * std::mem::size_of::<DisplayOp>();
         let paths: usize = self
@@ -392,11 +421,21 @@ impl CompiledPage {
             .images
             .iter()
             .map(|image| {
-                image.samples.as_ref().map_or(0, |samples| samples.len())
-                    + image.codec_data.as_ref().map_or(0, |data| data.len())
-                    + image.smask.as_deref().map_or(0, mask_bytes)
+                std::mem::size_of::<ImageIr>()
+                    + image
+                        .samples
+                        .as_ref()
+                        .map_or(0, |samples| unique_slice(seen, samples))
+                    + image
+                        .codec_data
+                        .as_ref()
+                        .map_or(0, |data| unique_slice(seen, data.as_slice()))
+                    + image
+                        .smask
+                        .as_deref()
+                        .map_or(0, |mask| mask_bytes(seen, mask))
                     + match &image.mask {
-                        Some(ImageMask::Stencil(mask)) => mask_bytes(mask),
+                        Some(ImageMask::Stencil(mask)) => mask_bytes(seen, mask),
                         _ => 0,
                     }
             })
@@ -404,7 +443,7 @@ impl CompiledPage {
         let tilings: usize = self
             .tilings
             .iter()
-            .map(|tiling| tiling.cell.approx_retained_bytes())
+            .map(|tiling| tiling.cell.approx_retained_bytes_with(seen))
             .sum();
         ops.saturating_add(paths)
             .saturating_add(glyphs)

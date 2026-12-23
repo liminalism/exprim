@@ -12,6 +12,7 @@
 //! simulated, so it is a preview, never a measurement.
 
 use exprim_color::cmm::{ColorManagementModule, Intent, production_backend};
+use exprim_core::RenderReport;
 use serde::{Deserialize, Serialize};
 use std::num::NonZeroU32;
 use std::sync::Arc;
@@ -351,10 +352,19 @@ impl PrintDocument {
     /// is checked before rendering, after rendering and between chunks against
     /// both the request token and the document's own token.
     pub fn proof(&self, request: &ProofRequest<'_>) -> Result<ProofImage, Error> {
+        self.proof_with_report(request).map(|(image, _)| image)
+    }
+
+    /// [`Self::proof`], with a [`RenderReport`] of any content dropped while
+    /// rendering the page.
+    pub fn proof_with_report(
+        &self,
+        request: &ProofRequest<'_>,
+    ) -> Result<(ProofImage, RenderReport), Error> {
         let config = ProofConfig::of(request);
         // The one-shot form compiles everything it needs for a single page.
         let mut session = ProofSession::new(self, config, request.press, request.display)?;
-        session.proof_page(request.page, &request.cancellation)
+        session.proof_page_with_report(request.page, &request.cancellation)
     }
 }
 

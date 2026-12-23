@@ -877,3 +877,55 @@ fn decode_reference_is_a_product_policy_independent_of_render_history() {
     }
     assert_eq!(gray_pixels(&warm, &analysis), alone);
 }
+
+/// Drawing one shared image many times on a page weighs its samples once in the
+/// compiled-page cache, so one busy page does not evict the other pages.
+#[test]
+fn repeated_image_on_one_page_is_weighed_once_in_page_cache() {
+    // 256 x 256 RGB raw image = 192 KiB. Drawn 40 times it would weigh ~7.5 MiB
+    // if counted per draw, exceeding a 1 MiB page-cache budget on its own.
+    let raw = vec![0x80u8; 256 * 256 * 3];
+    let draws: String = (0..40)
+        .map(|i| format!("q 20 0 0 20 {} 0 cm /Im Do Q\n", i * 2))
+        .collect();
+    let mut builder = PdfBuilder::new();
+    builder.add_object(1, "<</Type/Catalog/Pages 2 0 R>>");
+    builder.add_object(2, "<</Type/Pages/Kids[3 0 R 4 0 R]/Count 2/MediaBox[0 0 200 200]>>");
+    builder.add_object(
+        3,
+        "<</Type/Page/Parent 2 0 R/Contents 5 0 R/Resources<</XObject<</Im 7 0 R>>>>>>",
+    );
+    builder.add_object(
+        4,
+        "<</Type/Page/Parent 2 0 R/Contents 6 0 R>>",
+    );
+    builder.add_stream(5, "", draws.as_bytes());
+    builder.add_stream(6, "", b"0 g 10 10 20 20 re f");
+    builder.add_stream(
+        7,
+        "/Type/XObject/Subtype/Image/Width 256/Height 256/BitsPerComponent 8/ColorSpace/DeviceRGB",
+        &raw,
+    );
+    builder.finish_classic_xref("/Root 1 0 R");
+    let bytes = shared(builder.into_bytes());
+
+    let mut options = exprim::SessionOptions::default();
+    options.cached_pages = 4;
+    options.cached_page_bytes = 1024 * 1024; // 1 MiB
+    let source: Arc<dyn exprim::source::PdfSource> =
+        Arc::new(exprim::source::OwnedBytesSource::new(bytes));
+    let session = RenderSession::open_source_with_options(source, None, &options).unwrap();
+
+    let p0 = session.compile(0).unwrap();
+    let p0_bytes = session.cached_page_bytes();
+    assert!(
+        p0_bytes < 512 * 1024,
+        "40 draws of a 192 KiB image must weigh once, got {p0_bytes} bytes"
+    );
+    let _p1 = session.compile(1).unwrap();
+    // Both pages stay cached together because page 0 did not blow the 1 MiB budget.
+    assert!(
+        Arc::ptr_eq(&p0, &session.compile(0).unwrap()),
+        "page 0 was evicted by page 1 despite fitting well inside the 1 MiB budget"
+    );
+}

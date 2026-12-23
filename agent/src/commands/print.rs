@@ -14,12 +14,13 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 use exprim::print::job::{
-    PrintRequest, RouteKind, compose_options_for, print_document_with, route_for, source_pages,
+    PrintRequest, RouteKind, compose_options_for, print_document_with_reports, route_for,
+    source_pages,
 };
 use exprim::print::spool::{DeviceCapabilities, PrinterId, Spooler, file::FileSpooler};
 use exprim::print::{
     ComposeOptions, Duplex, Margins, NUp, NUpOrder, Orientation, PageBoxKind, PageRange, PaperSize,
-    PrintJob, PrintOptions, Scaling, plan_sheets,
+    PrintError, PrintJob, PrintOptions, Scaling, plan_sheets,
 };
 
 use crate::bounds::Bounds;
@@ -332,7 +333,7 @@ fn submit(
     page_count: u32,
     options: PrintOptions,
     selected: Vec<u32>,
-    warnings: Vec<String>,
+    mut warnings: Vec<String>,
 ) -> Result<i32> {
     let (spooler, backend) = make_spooler(args.to_file)?;
     let printer = resolve_printer(spooler.as_ref(), args.printer)?;
@@ -348,7 +349,7 @@ fn submit(
         .unwrap_or("exprim")
         .to_owned();
 
-    let submitted = print_document_with(
+    let submitted = print_document_with_reports(
         spooler.as_ref(),
         &PrintRequest {
             printer: &printer,
@@ -357,6 +358,34 @@ fn submit(
             password: args.password,
             options: &options,
             compose: Some(compose),
+        },
+        &mut |sheet, report| {
+            let sheet_num = sheet + 1;
+            if report.has_dropped_content() {
+                let cause = if report.limit_reached {
+                    " (a resource limit was reached)"
+                } else {
+                    ""
+                };
+                let detail = report
+                    .notes
+                    .first()
+                    .map(|note| format!(": {note}"))
+                    .unwrap_or_default();
+                let summary = format!(
+                    "sheet {sheet_num}: {} image(s) and {} operation(s) dropped{cause}{detail}",
+                    report.dropped_images, report.dropped_operations
+                );
+                if report.blank {
+                    return Err(PrintError::Spool(format!(
+                        "{summary}; refusing to print a blank sheet"
+                    )));
+                }
+                warnings.push(summary);
+            } else if let Some(note) = report.notes.first() {
+                warnings.push(format!("sheet {sheet_num}: content approximated ({note})"));
+            }
+            Ok(())
         },
     )?;
 

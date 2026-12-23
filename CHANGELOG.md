@@ -43,6 +43,23 @@ were internal and never published.
   above about 180 dpi no longer fail.
 - Raised the default `CoverageLimits::scratch_budget_bytes` from 64 to
   256 MiB, which holds an A4 page at 600 dpi in CMYK.
+- Repeated Form XObjects, annotation appearances, soft-mask groups, and Type 3
+  CharProcs are now decompressed and charged against the decode budget once per
+  page instead of once per invocation.
+- `CompiledPage::approx_retained_bytes` now weighs shared image and mask
+  buffers once per page instead of once per draw, preventing pages with many
+  repeated images from evicting other pages from the compiled-page cache.
+- Added `RenderSession::render_in_place_with_report`,
+  `ProofSession::proof_page_buffer_with_report`,
+  `ProofSession::proof_page_with_report`, `PrintDocument::proof_with_report`,
+  and `doctor::examine_snapshot_with_options`. Soft proofs (`pdfr proof` and
+  `exprim-review`), `exprim print`, and `exprim check` (with `--decode-images`
+  and an explicit note when images are not decoded) now report render losses
+  and undecodable images.
+- Added `PageCoveragePlan::prepare_with_caches` and a document-scoped
+  `Jbig2Codec` on `PrintDocument` (and `NativePlateOptions::jbig2_codec`) so
+  decoded `/JBIG2Globals` are shared across a document's native plates rather
+  than decoded once per page.
 
 ## 0.5.0 — 2026-12-14
 

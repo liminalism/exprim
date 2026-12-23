@@ -381,6 +381,7 @@ fn tools() -> Vec<Value> {
                     "path": path_schema(),
                     "pages": pages_schema("Pages to check. Default: all."),
                     "min_dpi": { "type": "integer", "minimum": 1, "default": 100, "description": "Report images below this resolution on the page." },
+                    "decode_images": { "type": "boolean", "default": false, "description": "Decode every image at full size to detect damaged or limit-refused images (slow on large scans)." },
                     "password": password_schema(),
                     "response_format": response_format_schema()
                 }),

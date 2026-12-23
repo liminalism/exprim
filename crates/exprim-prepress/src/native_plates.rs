@@ -75,6 +75,7 @@ pub enum NativePlateError {
 }
 
 /// Optional color-management and resource configuration for native plates.
+#[derive(Clone)]
 pub struct NativePlateOptions<'a> {
     /// Destination press CMYK ICC profile for converting non-CMYK paints and
     /// images (DeviceRGB, CalRGB, CalGray, Lab, ICCBased). When `None`, the
@@ -96,6 +97,9 @@ pub struct NativePlateOptions<'a> {
     pub allow_registration_all: bool,
     /// Optional document-scoped font cache shared across pages.
     pub font_cache: Option<&'a SharedFontProgramCache>,
+    /// Optional document-scoped JBIG2 codec so decoded `/JBIG2Globals` are
+    /// shared across a document's plates.
+    pub jbig2_codec: Option<&'a exprim_core::image::Jbig2Codec>,
     /// Resource ceilings forwarded to [`PageCoveragePlan`].
     pub coverage_limits: CoverageLimits,
 }
@@ -109,6 +113,7 @@ impl Default for NativePlateOptions<'_> {
             allow_device_default_substitution: false,
             allow_registration_all: true,
             font_cache: None,
+            jbig2_codec: None,
             coverage_limits: CoverageLimits::default(),
         }
     }
@@ -128,6 +133,7 @@ impl std::fmt::Debug for NativePlateOptions<'_> {
             )
             .field("allow_registration_all", &self.allow_registration_all)
             .field("font_cache", &self.font_cache.is_some())
+            .field("jbig2_codec", &self.jbig2_codec.is_some())
             .field("coverage_limits", &self.coverage_limits)
             .finish()
     }
@@ -412,7 +418,7 @@ impl NativePagePlates {
         let mut cov_limits = options.coverage_limits.clone();
         cov_limits.max_page_pixels = cov_limits.max_page_pixels.min(MAX_PAGE_PIXELS);
 
-        let plan = PageCoveragePlan::prepare_with_font_cache(
+        let plan = PageCoveragePlan::prepare_with_caches(
             document,
             page,
             &capture,
@@ -420,6 +426,7 @@ impl NativePagePlates {
             CoveragePrecision::U16,
             &cov_limits,
             options.font_cache,
+            options.jbig2_codec,
             context,
         )?;
         let grid = plan.grid();

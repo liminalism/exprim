@@ -412,6 +412,12 @@ pub(crate) struct Interpreter<'a> {
     /// so a `/ColorSpace /CS0` that another resource context could resolve
     /// differently is rebuilt each time.
     image_xobject_cache: HashMap<ObjectId, SemImage>,
+    /// Decoded content bytes of nested streams (Form XObjects, annotation
+    /// appearances, soft-mask groups, and Type 3 CharProcs) already decoded on
+    /// this page, keyed by stream object id. A repeated form is decompressed
+    /// and charged against `ctx.decoded_bytes_used` once per page rather than
+    /// once per invocation.
+    decoded_stream_cache: HashMap<ObjectId, Arc<[u8]>>,
     /// Set while building an image when its colour space was looked up in the
     /// current `/ColorSpace` resource subdictionary rather than given inline.
     image_cs_resource_relative: bool,
@@ -650,6 +656,7 @@ impl<'a> Interpreter<'a> {
             icc_cmyk_cache: HashMap::new(),
             icc_cmyk_image_cache: HashMap::new(),
             image_xobject_cache: HashMap::new(),
+            decoded_stream_cache: HashMap::new(),
             image_cs_resource_relative: false,
             uses_overprint: false,
             _image_samples: snapshot.image_sample_session(),
@@ -3020,7 +3027,7 @@ impl<'a> Interpreter<'a> {
             );
             return None;
         }
-        let content = match self.snapshot.decode_stream_data(stream, self.ctx) {
+        let content = match self.decode_cached_stream(object, stream) {
             Ok(c) => c,
             Err(e) => {
                 self.ctx.note_dropped(
@@ -5149,6 +5156,23 @@ impl<'a> Interpreter<'a> {
         found.then_some(out)
     }
 
+    fn decode_cached_stream(
+        &mut self,
+        obj_id: Option<ObjectId>,
+        stream: &PdfStream,
+    ) -> Result<Arc<[u8]>, crate::document::DocumentError> {
+        if let Some(id) = obj_id
+            && let Some(cached) = self.decoded_stream_cache.get(&id)
+        {
+            return Ok(Arc::clone(cached));
+        }
+        let decoded: Arc<[u8]> = self.snapshot.decode_stream_data(stream, self.ctx)?.into();
+        if let Some(id) = obj_id {
+            self.decoded_stream_cache.insert(id, Arc::clone(&decoded));
+        }
+        Ok(decoded)
+    }
+
     /// Execute a Form XObject inline (ISO 32000-1 §8.10.1).
     fn invoke_form(
         &mut self,
@@ -5180,7 +5204,7 @@ impl<'a> Interpreter<'a> {
             return Ok(());
         }
 
-        let content = self.snapshot.decode_stream_data(stream, self.ctx)?;
+        let content = self.decode_cached_stream(obj_id, stream)?;
         let matrix = read_matrix(&stream.dict, self.intern(b"Matrix"));
         let bbox = read_rect(&stream.dict, self.intern(b"BBox"));
         let group = self.read_group(&stream.dict, bbox, matrix);
@@ -5893,7 +5917,7 @@ impl<'a> Interpreter<'a> {
             self.emit(SemanticOp::EndSoftMask);
             return Ok(());
         }
-        let content = self.snapshot.decode_stream_data(stream, self.ctx)?;
+        let content = self.decode_cached_stream(group_id, stream)?;
         let matrix = read_matrix(&stream.dict, self.intern(b"Matrix"));
         let bbox = read_rect(&stream.dict, self.intern(b"BBox"));
         let form_res = match stream.dict.get(self.names.known.resources).cloned() {

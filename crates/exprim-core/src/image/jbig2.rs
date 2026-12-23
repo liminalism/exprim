@@ -20,6 +20,7 @@
 //! mask is used as an `/SMask`.
 
 use std::cell::RefCell;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use jbig2enc_rust::MonoBitmap;
@@ -71,6 +72,7 @@ struct CachedGlobals {
 #[derive(Default)]
 pub struct Jbig2Codec {
     globals_cache: Mutex<Option<CachedGlobals>>,
+    globals_decodes: AtomicU64,
 }
 
 impl std::fmt::Debug for Jbig2Codec {
@@ -174,6 +176,13 @@ impl Jbig2Codec {
         Self::default()
     }
 
+    /// Number of times this codec has decoded a `/JBIG2Globals` stream (misses
+    /// on the shared cache). Useful for verifying document-wide reuse.
+    #[doc(hidden)]
+    pub fn globals_decode_count(&self) -> u64 {
+        self.globals_decodes.load(Ordering::Relaxed)
+    }
+
     fn decode_globals_cached(
         &self,
         encoded: &Arc<[u8]>,
@@ -193,6 +202,7 @@ impl Jbig2Codec {
         // Decode outside the lock. Concurrent first-page misses may duplicate
         // this work once, but page decodes never serialize behind the cache.
         let decoded = Arc::new(decode_globals(encoded, options).map_err(map_err)?);
+        self.globals_decodes.fetch_add(1, Ordering::Relaxed);
         let retained = decoded.retained_bytes().saturating_add(encoded.len());
         let caller_budget = options.limits.max_retained_bytes;
         if retained <= caller_budget.min(MAX_CACHED_GLOBALS_BYTES) {

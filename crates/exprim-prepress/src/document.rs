@@ -374,6 +374,9 @@ pub struct PrintDocument {
     limits: InspectLimits,
     pub(crate) bytes: Arc<[u8]>,
     source_path: Option<PathBuf>,
+    /// Shared across every page's native plates so `/JBIG2Globals` is decoded
+    /// once per document rather than once per page.
+    jbig2_codec: exprim_core::image::Jbig2Codec,
     #[cfg(feature = "separation")]
     gs_snapshot: std::sync::OnceLock<Arc<TempPdfSnapshot>>,
 }
@@ -477,6 +480,7 @@ impl PrintDocument {
             limits,
             bytes,
             source_path: None,
+            jbig2_codec: exprim_core::image::Jbig2Codec::new(),
             #[cfg(feature = "separation")]
             gs_snapshot: std::sync::OnceLock::new(),
         })
@@ -763,13 +767,17 @@ impl PrintDocument {
         let index = self.page_index(page)?;
         let mut context = ParseContext::new();
         context.set_cancellation_flag(self.limits.cancellation.clone());
+        let mut effective = options.clone();
+        if effective.jbig2_codec.is_none() {
+            effective.jbig2_codec = Some(&self.jbig2_codec);
+        }
         match NativePagePlates::prepare_with_options(
             &self.document,
             PageIndex(index),
             &mut context,
             &self.limits.retention,
             dpi.get(),
-            options,
+            &effective,
         ) {
             Ok(plates) => Ok(plates),
             Err(_) if context.is_cancelled() => Err(Error::Cancelled),

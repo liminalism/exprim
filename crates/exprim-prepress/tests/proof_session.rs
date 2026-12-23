@@ -398,3 +398,48 @@ fn plate_proof_session_renders_rgb8_rgb16_and_rgb_f16_across_all_view_modes()
     assert!(!single16.display_icc.is_empty());
     Ok(())
 }
+
+#[test]
+fn soft_proof_reports_dropped_images() -> Result<(), Box<dyn std::error::Error>> {
+    let Some(press) = common::press_icc_bytes() else {
+        return Ok(());
+    };
+    let mut pdf = PdfBuilder::new();
+    pdf.add_object(1, "<< /Type /Catalog /Pages 2 0 R >>");
+    pdf.add_object(2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    pdf.add_object(
+        3,
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 40 30] \
+         /Resources << /XObject << /Bad 5 0 R >> >> /Contents 4 0 R >>",
+    );
+    pdf.add_stream(4, "", b"q 40 0 0 30 0 0 cm /Bad Do Q");
+    pdf.add_stream(
+        5,
+        "/Type /XObject /Subtype /Image /Width 8 /Height 8 \
+         /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /DCTDecode",
+        b"not a jpeg",
+    );
+    pdf.finish_classic_xref("/Root 1 0 R");
+    let doc = document(&pdf.into_bytes())?;
+
+    let mut session = ProofSession::new(&doc, config(), press, None)?;
+    let (buf, report) = session.proof_page_buffer_with_report(page(1), &Cancellation::default())?;
+    assert_eq!(buf.format(), ProofFormat::Rgb8);
+    assert_eq!(report.dropped_images, 1);
+    assert!(report.blank);
+    assert!(!report.notes.is_empty());
+
+    let (img, one_shot_report) = doc.proof_with_report(&ProofRequest {
+        press,
+        display: None,
+        page: page(1),
+        dpi: dpi(72),
+        mode: ProofMode::Paper,
+        intent: ProofIntent::Relative,
+        bpc: false,
+        cancellation: Cancellation::default(),
+    })?;
+    assert_eq!(img.width, buf.width);
+    assert_eq!(one_shot_report, report);
+    Ok(())
+}

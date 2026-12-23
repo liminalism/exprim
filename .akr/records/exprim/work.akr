@@ -756,7 +756,7 @@ record exprim.jp2.wavefront-dispatch/1 : work {
 
 record exprim.limits.remaining/1 : work {
     title "Limit and loss-reporting gaps left after the 2026-12-23 audit"
-    state proposed
+    state completed
     scope [
         path "agent/src/commands/**",
         path "crates/exprim-core/src/content/interpret.rs",
@@ -766,6 +766,9 @@ record exprim.limits.remaining/1 : work {
     intent """
         Close what the audit found and did not fix. Decompress a repeated form XObject once per page, so it is charged once. Weigh a shared image once in the compiled-page cache, so one busy page does not evict the rest. Carry the render report into soft proofs, and into the agent's print and check commands, which still cannot say that an image is missing. Share decoded JBIG2 globals across a document's plates.
         """
+    trace [
+        "Cached decoded form/mask/CharProc streams per page in Interpreter; deduplicated shared image buffers by slice address in CompiledPage::approx_retained_bytes; threaded RenderReport into ProofSession, PrintDocument::proof_with_report, pdfr proof, exprim-review, agent print, and agent check (--decode-images); shared a document-scoped Jbig2Codec on PrintDocument across native plates."
+    ]
     depends_on [ @exprim.reader.render-reports ]
     supported_by [ @exprim.limits.audit-20261223 ]
     author "Claude"

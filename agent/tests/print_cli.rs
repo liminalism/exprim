@@ -373,3 +373,80 @@ fn bad_options_fail_the_command() {
         assert!(!output.status.success(), "{args:?} should have failed");
     }
 }
+
+fn pdf_with_broken_image(include_square: bool) -> Vec<u8> {
+    let mut pdf = exprim::test_support::builder::PdfBuilder::new();
+    pdf.add_object(1, "<< /Type /Catalog /Pages 2 0 R >>");
+    pdf.add_object(2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    pdf.add_object(
+        3,
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] \
+         /Resources << /XObject << /Bad 5 0 R >> >> /Contents 4 0 R >>",
+    );
+    let content = if include_square {
+        "0 g 5 5 20 20 re f\nq 50 0 0 50 30 30 cm /Bad Do Q\n"
+    } else {
+        "q 100 0 0 100 0 0 cm /Bad Do Q\n"
+    };
+    pdf.add_stream(4, "", content.as_bytes());
+    pdf.add_stream(
+        5,
+        "/Type /XObject /Subtype /Image /Width 8 /Height 8 \
+         /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /DCTDecode",
+        b"not a jpeg",
+    );
+    pdf.finish_classic_xref("/Root 1 0 R");
+    pdf.into_bytes()
+}
+
+#[test]
+fn print_warns_on_dropped_image_and_refuses_blank_sheet() {
+    let dir = tempfile::tempdir().expect("tempdir");
+
+    // Partial loss: page still paints a square, so the composed print succeeds
+    // with a warning naming the dropped image.
+    let partial = dir.path().join("partial.pdf");
+    std::fs::write(&partial, pdf_with_broken_image(true)).expect("write partial");
+    let spool_ok = dir.path().join("spool-ok");
+    let output = bin()
+        .arg("print")
+        .arg(&partial)
+        .args(["--n-up", "2", "--dpi", "72", "--to-file"])
+        .arg(&spool_ok)
+        .arg("--json")
+        .output()
+        .expect("run exprim print");
+    assert!(
+        output.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let value: serde_json::Value =
+        serde_json::from_str(&String::from_utf8_lossy(&output.stdout)).expect("json");
+    let warnings = value["warnings"].as_array().expect("warnings");
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.as_str().unwrap_or("").contains("1 image(s)")),
+        "expected dropped-image warning in {value}"
+    );
+
+    // Blank by loss: the only image failed, so the print job fails rather than
+    // spooling a blank sheet.
+    let blank = dir.path().join("blank.pdf");
+    std::fs::write(&blank, pdf_with_broken_image(false)).expect("write blank");
+    let spool_fail = dir.path().join("spool-fail");
+    let output = bin()
+        .arg("print")
+        .arg(&blank)
+        .args(["--n-up", "2", "--dpi", "72", "--to-file"])
+        .arg(&spool_fail)
+        .arg("--json")
+        .output()
+        .expect("run exprim print");
+    assert!(
+        !output.status.success(),
+        "blank-by-loss sheet should have failed, stdout={}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+}

@@ -127,6 +127,17 @@ impl RenderSession {
         self.render_reported(page, product, cancellation, false)
     }
 
+    /// [`render_in_place`](Self::render_in_place), with a report of what could
+    /// not be drawn.
+    pub fn render_in_place_with_report(
+        &self,
+        page: &Arc<CompiledDocumentPage>,
+        product: &RasterProduct,
+        cancellation: Option<&CancellationToken>,
+    ) -> Result<RenderedPage, ReadError> {
+        self.render_reported(page, product, cancellation, true)
+    }
+
     /// [`Self::render_with_report`], choosing between
     /// [`render`](Self::render) and [`render_in_place`](Self::render_in_place).
     pub(crate) fn render_reported(

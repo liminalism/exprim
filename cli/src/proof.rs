@@ -109,9 +109,13 @@ pub(crate) fn proof(input: &str, press: &str, out: &str, args: &[&str]) -> Resul
     let (width, height) = session.page_pixel_size(index, dpi)?;
     let count = pixels(width, height)?;
     let page_handle = session.compile(index)?;
-    let RasterPlane::Rgb8(rendered) =
-        session.render_in_place(&page_handle, &RasterProduct::rgb8(width, height))?
-    else {
+    let rendered_page = session.render_in_place_with_report(
+        &page_handle,
+        &RasterProduct::rgb8(width, height),
+        None,
+    )?;
+    let render_report = rendered_page.report;
+    let RasterPlane::Rgb8(rendered) = rendered_page.plane else {
         return Err("expected an RGB surface from Exprim".into());
     };
     if rendered.as_bytes().len() != count * 3 {
@@ -135,7 +139,7 @@ pub(crate) fn proof(input: &str, press: &str, out: &str, args: &[&str]) -> Resul
     let anchors = round_trip.assess(&[65535, 65535, 65535, 0, 0, 0])?;
     let mut displayed_anchors = [0; 6];
     appearance.apply(&anchors.device, &mut displayed_anchors)?;
-    let report = json!({
+    let mut report = json!({
         "schema_version": 1,
         "preview": "approximate_exprim_srgb",
         "coverage": APPROXIMATION,
@@ -151,6 +155,15 @@ pub(crate) fn proof(input: &str, press: &str, out: &str, args: &[&str]) -> Resul
         "source_white_display_rgb16": &displayed_anchors[..3],
         "source_black_display_rgb16": &displayed_anchors[3..],
     });
+    if render_report.has_dropped_content() || !render_report.notes.is_empty() {
+        report["render_report"] = json!({
+            "dropped_images": render_report.dropped_images,
+            "dropped_operations": render_report.dropped_operations,
+            "limit_reached": render_report.limit_reached,
+            "blank": render_report.blank,
+            "notes": render_report.notes,
+        });
+    }
     let dir = Path::new(out);
     fs::create_dir(dir)?;
     write_png(
@@ -194,6 +207,25 @@ pub(crate) fn proof(input: &str, press: &str, out: &str, args: &[&str]) -> Resul
     serde_json::to_writer_pretty(&mut writer, &report)?;
     writer.flush()?;
     println!("{}  {}", APPROXIMATION, dir.display());
+    if render_report.has_dropped_content() {
+        let cause = if render_report.limit_reached {
+            " (a resource limit was reached)"
+        } else {
+            ""
+        };
+        eprintln!(
+            "warning: {} image(s) and {} operation(s) dropped{cause}",
+            render_report.dropped_images, render_report.dropped_operations,
+        );
+    } else if !render_report.notes.is_empty() {
+        eprintln!("warning: some content was approximated");
+    }
+    for note in &render_report.notes {
+        eprintln!("  - {note}");
+    }
+    if render_report.blank {
+        return Err("the page came out blank: none of its content could be drawn".into());
+    }
     Ok(())
 }
 

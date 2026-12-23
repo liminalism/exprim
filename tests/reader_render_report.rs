@@ -155,3 +155,50 @@ fn a_cached_page_still_reports_its_losses() {
     assert_eq!(reports[0].dropped_operations, 1);
     assert_eq!(reports[0], reports[1]);
 }
+
+/// A repeated Form XObject is decompressed and charged against the decode
+/// budget once per page, not once per invocation.
+#[test]
+fn repeated_form_xobject_is_decompressed_and_charged_once_per_page() {
+    use exprim::content::PageCompiler;
+    use exprim::document::{DocumentLimits, DocumentSnapshot, PageIndex, ParseContext};
+    use exprim::source::OwnedBytesSource;
+
+    // A 32 KiB uncompressed form stream (padding comment + one square).
+    let mut form_body = vec![b'%'; 32 * 1024];
+    form_body.extend_from_slice(b"\n0 g 1 1 2 2 re f\n");
+    let draws = 40usize;
+    let content: String = (0..draws).map(|_| "/X0 Do\n").collect();
+    let pdf = page(
+        &content,
+        &[("/Type /XObject /Subtype /Form /BBox [0 0 10 10]", &form_body)],
+    );
+
+    // Budget comfortably fits one decode of the form (32 KiB) plus the page
+    // stream, but is far below 40 × 32 KiB = 1.28 MiB.
+    let mut limits = DocumentLimits::default();
+    limits.max_decoded_bytes_per_context = 128 * 1024;
+    let snapshot =
+        DocumentSnapshot::open(Arc::new(OwnedBytesSource::new(pdf)), limits).expect("open");
+    let mut ctx = ParseContext::new();
+    let semantic = PageCompiler::new()
+        .compile_semantic(&snapshot, PageIndex(0), &mut ctx)
+        .expect("compile");
+
+    assert_eq!(
+        semantic.drops.operations, 0,
+        "no form draw should be dropped: {:?}",
+        semantic.drops
+    );
+    assert!(
+        ctx.decoded_bytes_used < 64 * 1024,
+        "form should be charged once, got {} bytes",
+        ctx.decoded_bytes_used
+    );
+    let fill_count = semantic
+        .ops
+        .iter()
+        .filter(|op| matches!(op, exprim::content::SemanticOp::Fill { .. }))
+        .count();
+    assert_eq!(fill_count, draws);
+}

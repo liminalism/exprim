@@ -601,3 +601,52 @@ fn mcp_render_returns_images_unless_given_a_path() {
         assert_eq!(size(&bytes), (200, 150));
     }
 }
+
+#[test]
+fn check_notes_unchecked_images_and_flags_undecodable_ones_when_requested() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("broken-image.pdf");
+    let mut pdf = exprim::test_support::builder::PdfBuilder::new();
+    pdf.add_object(1, "<< /Type /Catalog /Pages 2 0 R >>");
+    pdf.add_object(2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    pdf.add_object(
+        3,
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] \
+         /Resources << /XObject << /Bad 5 0 R >> >> /Contents 4 0 R >>",
+    );
+    pdf.add_stream(4, "", b"q 100 0 0 100 0 0 cm /Bad Do Q");
+    pdf.add_stream(
+        5,
+        "/Type /XObject /Subtype /Image /Width 8 /Height 8 \
+         /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /DCTDecode",
+        b"not a jpeg",
+    );
+    pdf.finish_classic_xref("/Root 1 0 R");
+    std::fs::write(&path, pdf.into_bytes()).unwrap();
+
+    // Default check does not decode images, and says so explicitly.
+    let quick = run(&path, &["check", "--json"]);
+    assert_eq!(quick.status.code(), Some(0));
+    let quick_data = &record(&quick)["data"];
+    assert_eq!(quick_data["errors"], 0);
+    let quick_findings = quick_data["findings"].as_array().expect("findings");
+    assert!(
+        quick_findings
+            .iter()
+            .any(|f| f["code"] == "images-not-decoded"),
+        "expected images-not-decoded note in {quick_findings:?}"
+    );
+
+    // With --decode-images, the broken image becomes an error and exits 1.
+    let full = run(&path, &["check", "--decode-images", "--json"]);
+    assert_eq!(full.status.code(), Some(1));
+    let full_data = &record(&full)["data"];
+    assert_eq!(full_data["errors"], 1);
+    let full_findings = full_data["findings"].as_array().expect("findings");
+    assert!(
+        full_findings
+            .iter()
+            .any(|f| f["code"] == "image-undecodable" && f["severity"] == "error"),
+        "expected image-undecodable error in {full_findings:?}"
+    );
+}

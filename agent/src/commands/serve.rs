@@ -413,7 +413,9 @@ pub(crate) fn call_method(
         }
         "pdf_check" => {
             let min_dpi = param_u32(params, "min_dpi").unwrap_or(100);
-            let (data, warnings) = check::check_document(snapshot, pages, min_dpi, &bounds)?;
+            let decode_images = param_bool(params, "decode_images").unwrap_or(false);
+            let (data, warnings) =
+                check::check_document(snapshot, pages, min_dpi, decode_images, &bounds)?;
             let text = text_of(&warnings, check::lines(&data));
             Ok(Reply::new(
                 with_warnings(serde_json::to_value(&data)?, warnings),

@@ -308,7 +308,7 @@ fn fast_proof(
         Ok(session) => session,
         Err(error) => return failure(cancellation, error),
     };
-    let proof = match session.proof_page_buffer(page, cancellation) {
+    let (proof, report) = match session.proof_page_buffer_with_report(page, cancellation) {
         Ok(proof) => proof,
         Err(error) => return failure(cancellation, error),
     };
@@ -322,11 +322,18 @@ fn fast_proof(
         .display_sha256
         .get(..12)
         .unwrap_or(&proof.provenance.display_sha256);
-    let caption = format!(
+    let mut caption = format!(
         "{} · press {press_id} · display {display_id} · {} → 8-bit surface",
         proof.provenance.backend,
         proof.format().as_str()
     );
+    if report.has_dropped_content() {
+        let limit = if report.limit_reached { " (limit)" } else { "" };
+        caption.push_str(&format!(
+            " · warning: {} image(s), {} op(s) dropped{limit}",
+            report.dropped_images, report.dropped_operations
+        ));
+    }
     let preview = pixels_to_preview(proof.width, proof.height, &proof.pixels);
     let buffer = RetainedDisplayBuffer {
         width: proof.width,

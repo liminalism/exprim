@@ -457,7 +457,7 @@ impl PageCoveragePlan {
     #[allow(clippy::too_many_arguments)]
     pub fn prepare_with_font_cache(
         document: &DocumentSnapshot,
-        _page: PageIndex,
+        page: PageIndex,
         capture: &PrintPageCapture,
         dpi: f64,
         precision: CoveragePrecision,
@@ -465,11 +465,46 @@ impl PageCoveragePlan {
         font_cache: Option<&SharedFontProgramCache>,
         ctx: &mut ParseContext,
     ) -> Result<Self, CoverageError> {
+        Self::prepare_with_caches(
+            document,
+            page,
+            capture,
+            dpi,
+            precision,
+            limits,
+            font_cache,
+            None,
+            ctx,
+        )
+    }
+
+    /// Prepare a page coverage plan while sharing document-scoped font and
+    /// JBIG2-globals caches across pages.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_with_caches(
+        document: &DocumentSnapshot,
+        _page: PageIndex,
+        capture: &PrintPageCapture,
+        dpi: f64,
+        precision: CoveragePrecision,
+        limits: &CoverageLimits,
+        font_cache: Option<&SharedFontProgramCache>,
+        jbig2_codec: Option<&Jbig2Codec>,
+        ctx: &mut ParseContext,
+    ) -> Result<Self, CoverageError> {
         if limits.is_cancelled() {
             return Err(CoverageError::Cancelled);
         }
         let grid = build_coverage_grid(capture, dpi, limits)?;
-        let mut builder = PlanBuilder::new(document, capture, grid, precision, limits, font_cache);
+        let mut builder = PlanBuilder::new(
+            document,
+            capture,
+            grid,
+            precision,
+            limits,
+            font_cache,
+            jbig2_codec,
+        );
         builder.lower_page(ctx)?;
         Ok(builder.finish())
     }
@@ -775,9 +810,24 @@ struct PlanBuilder<'a> {
     codec_pixels: u64,
     /// Codec-encoded images already decoded for this page.
     decoded_images: HashMap<CodecImageKey, DecodedSemImage>,
-    /// One instance for the page, so its images share decoded JBIG2 globals.
-    jbig2: Jbig2Codec,
+    /// Shared document-scoped JBIG2 codec when provided, else one per page, so
+    /// images reuse decoded `/JBIG2Globals` across a document's plates.
+    jbig2: Jbig2Source<'a>,
     jpx: JpxCodec,
+}
+
+enum Jbig2Source<'a> {
+    Shared(&'a Jbig2Codec),
+    Owned(Jbig2Codec),
+}
+
+impl Jbig2Source<'_> {
+    fn codec(&self) -> &Jbig2Codec {
+        match self {
+            Self::Shared(codec) => codec,
+            Self::Owned(codec) => codec,
+        }
+    }
 }
 
 /// A codec-encoded image or mask, as its dictionary describes it.
@@ -881,6 +931,7 @@ impl<'a> PlanBuilder<'a> {
         precision: CoveragePrecision,
         limits: &'a CoverageLimits,
         font_cache: Option<&'a SharedFontProgramCache>,
+        jbig2_codec: Option<&'a Jbig2Codec>,
     ) -> Self {
         let size = DeviceSize {
             width: grid.width,
@@ -918,7 +969,10 @@ impl<'a> PlanBuilder<'a> {
             scratch_bytes: 0,
             codec_pixels: 0,
             decoded_images: HashMap::new(),
-            jbig2: Jbig2Codec::new(),
+            jbig2: match jbig2_codec {
+                Some(codec) => Jbig2Source::Shared(codec),
+                None => Jbig2Source::Owned(Jbig2Codec::new()),
+            },
             jpx: JpxCodec::new(),
         }
     }
@@ -1957,6 +2011,7 @@ impl<'a> PlanBuilder<'a> {
             ImageCodecKind::Jpx => self.jpx.decode(data, &descriptor, &params, &decode_limits),
             ImageCodecKind::Jbig2 => self
                 .jbig2
+                .codec()
                 .decode(data, &descriptor, &params, &decode_limits),
             ImageCodecKind::CcittFax => {
                 CcittCodec.decode(data, &descriptor, &params, &decode_limits)

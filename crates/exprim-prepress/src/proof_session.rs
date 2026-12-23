@@ -13,7 +13,7 @@
 
 use exprim_color::cmm::{Options, builtin, channels};
 use exprim_color::icc::{Limits, Profile};
-use exprim_core::{RasterPlane, RasterProduct, RenderSession};
+use exprim_core::{RasterPlane, RasterProduct, RenderReport, RenderSession};
 use std::num::NonZeroU32;
 use std::sync::Arc;
 
@@ -243,6 +243,17 @@ impl<'a> ProofSession<'a> {
         page: NonZeroU32,
         cancellation: &Cancellation,
     ) -> Result<ProofBuffer, Error> {
+        self.proof_page_buffer_with_report(page, cancellation)
+            .map(|(buffer, _)| buffer)
+    }
+
+    /// [`Self::proof_page_buffer`], with a [`RenderReport`] of any content
+    /// dropped while rendering the page.
+    pub fn proof_page_buffer_with_report(
+        &mut self,
+        page: NonZeroU32,
+        cancellation: &Cancellation,
+    ) -> Result<(ProofBuffer, RenderReport), Error> {
         self.document.check_both(cancellation)?;
         let index = self.document.page_index(page)?;
         let dpi = self.config.dpi.get();
@@ -262,15 +273,16 @@ impl<'a> ProofSession<'a> {
             .render
             .compile(index)
             .map_err(|error| Error::Document(error.to_string()))?;
-        let RasterPlane::Rgb8(rendered) = self
+        let rendered_page = self
             .render
-            .render_in_place(&handle, &RasterProduct::rgb8(width, height))
-            .map_err(|error| Error::Document(error.to_string()))?
-        else {
+            .render_in_place_with_report(&handle, &RasterProduct::rgb8(width, height), None)
+            .map_err(|error| Error::Document(error.to_string()))?;
+        let RasterPlane::Rgb8(rendered) = rendered_page.plane else {
             return Err(Error::Document(
                 "expected an RGB surface from Exprim".to_owned(),
             ));
         };
+        let render_report = rendered_page.report;
         if rendered.as_bytes().len() != count * 3 {
             return Err(Error::Document(
                 "Exprim returned an unexpected RGB row layout".to_owned(),
@@ -310,27 +322,30 @@ impl<'a> ProofSession<'a> {
             }
         };
 
-        Ok(ProofBuffer {
-            width,
-            height,
-            pixels,
-            display_icc: Arc::clone(&self.display_icc),
-            provenance: ProofProvenance {
-                document: self.document.source.clone(),
-                page: page.get(),
-                dpi,
-                mode: self.config.mode,
-                press_intent: self.config.intent,
-                bpc: self.config.bpc,
-                format: self.config.format,
-                transfer_encoding: DISPLAY_ICC_ENCODED,
-                backend: self.backend().to_owned(),
-                source_sha256: self.source_sha256.clone(),
-                press_sha256: self.forward.sha256.clone(),
-                display_sha256: self.appearance.sha256.clone(),
-                approximate: true,
+        Ok((
+            ProofBuffer {
+                width,
+                height,
+                pixels,
+                display_icc: Arc::clone(&self.display_icc),
+                provenance: ProofProvenance {
+                    document: self.document.source.clone(),
+                    page: page.get(),
+                    dpi,
+                    mode: self.config.mode,
+                    press_intent: self.config.intent,
+                    bpc: self.config.bpc,
+                    format: self.config.format,
+                    transfer_encoding: DISPLAY_ICC_ENCODED,
+                    backend: self.backend().to_owned(),
+                    source_sha256: self.source_sha256.clone(),
+                    press_sha256: self.forward.sha256.clone(),
+                    display_sha256: self.appearance.sha256.clone(),
+                    approximate: true,
+                },
             },
-        })
+            render_report,
+        ))
     }
 
     /// Prove one one-based page as RGB8, reusing the compiled pipeline.
@@ -348,31 +363,45 @@ impl<'a> ProofSession<'a> {
         page: NonZeroU32,
         cancellation: &Cancellation,
     ) -> Result<ProofImage, Error> {
+        self.proof_page_with_report(page, cancellation)
+            .map(|(image, _)| image)
+    }
+
+    /// [`Self::proof_page`], with a [`RenderReport`] of any content dropped
+    /// while rendering the page.
+    pub fn proof_page_with_report(
+        &mut self,
+        page: NonZeroU32,
+        cancellation: &Cancellation,
+    ) -> Result<(ProofImage, RenderReport), Error> {
         if self.config.format != ProofFormat::Rgb8 {
             return Err(Error::InvalidArgument(ArgumentError::ProofFormatMismatch {
                 format: self.config.format,
             }));
         }
-        let buffer = self.proof_page_buffer(page, cancellation)?;
+        let (buffer, report) = self.proof_page_buffer_with_report(page, cancellation)?;
         let ProofPixels::Rgb8(rgb8) = buffer.pixels else {
             return Err(Error::Document("expected RGB8 proof buffer".to_owned()));
         };
-        Ok(ProofImage {
-            width: buffer.width,
-            height: buffer.height,
-            rgb8,
-            document: buffer.provenance.document,
-            page: buffer.provenance.page,
-            dpi: buffer.provenance.dpi,
-            mode: buffer.provenance.mode,
-            press_intent: buffer.provenance.press_intent,
-            bpc: buffer.provenance.bpc,
-            backend: buffer.provenance.backend,
-            source_sha256: buffer.provenance.source_sha256,
-            press_sha256: buffer.provenance.press_sha256,
-            display_sha256: buffer.provenance.display_sha256,
-            approximate: buffer.provenance.approximate,
-        })
+        Ok((
+            ProofImage {
+                width: buffer.width,
+                height: buffer.height,
+                rgb8,
+                document: buffer.provenance.document,
+                page: buffer.provenance.page,
+                dpi: buffer.provenance.dpi,
+                mode: buffer.provenance.mode,
+                press_intent: buffer.provenance.press_intent,
+                bpc: buffer.provenance.bpc,
+                backend: buffer.provenance.backend,
+                source_sha256: buffer.provenance.source_sha256,
+                press_sha256: buffer.provenance.press_sha256,
+                display_sha256: buffer.provenance.display_sha256,
+                approximate: buffer.provenance.approximate,
+            },
+            report,
+        ))
     }
 
     /// Convert one RGB8 block through the press and appearance transforms,
