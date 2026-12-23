@@ -7,7 +7,7 @@
 
 What should not be trusted without re-checking: records the build flagged `stale` or `at_risk`. Neither flag means a record is wrong (D-003); both mean look at it. This view is generated on every successful build, including one that exits 0 with a long queue (D-024). An empty file on an active project is more often a sign the `watches` globs are wrong than a sign the knowledge is perfect.
 
-## Stale (13)
+## Stale (14)
 
 ### Tier-1 and MQ dominate the remaining Kodak encoder work
 
@@ -20,6 +20,18 @@ What should not be trusted without re-checking: records the build flagged `stale
 `verified` · `@exprim.jp2.openjpeg-throughput-observation-20261219/2` · observation · **stale** · [Kodak encoding and matched packed decoding versus OpenJPEG 2.5.4](CURRENT-STATE.md#kodak-encoding-and-matched-packed-decoding-versus-openjpeg-254)
 
 **Cause** — `watches "codecs/jp2lam/src/**"` was matched by `010bf7c5`, which touched `codecs/jp2lam/src/encode/backend/native/backend.rs`.
+
+### Resource limits that charged estimates or repeats instead of memory blanked or softened valid pages
+
+`verified` · `@exprim.limits.audit-20261223/1` · observation · **stale** · [Resource limits that charged estimates or repeats instead of memory blanked or softened valid pages](CURRENT-STATE.md#resource-limits-that-charged-estimates-or-repeats-instead-of-memory-blanked-or-softened-valid-pages)
+
+**Cause** — `watches "crates/exprim-core/src/print_ir/coverage.rs"` was matched by `0d4c08d5`, which touched `crates/exprim-core/src/print_ir/coverage.rs`.
+
+### Tint alternate resolution reset the colour-space recursion budget
+
+`verified` · `@exprim.observation.tint-alternate-recursion-budget-reset/2` · observation · **stale** · [Tint alternate resolution reset the colour-space recursion budget](CURRENT-STATE.md#tint-alternate-resolution-reset-the-colour-space-recursion-budget)
+
+**Cause** — `watches "crates/exprim-core/src/content/interpret.rs"` was matched by `0d4c08d5`, which touched `crates/exprim-core/src/content/interpret.rs`.
 
 ### Byte-capped JP2 plane pooling cuts colour scan decode time 22-34% and grayscale up to 50%
 
@@ -69,12 +81,6 @@ What should not be trusted without re-checking: records the build flagged `stale
 
 **Cause** — `watches "crates/exprim-core/src/print/mod.rs"` was matched by `568e0b54`, which touched `crates/exprim-core/src/print/mod.rs`.
 
-### Tint alternate resolution reset the colour-space recursion budget
-
-`verified` · `@exprim.observation.tint-alternate-recursion-budget-reset/2` · observation · **stale** · [Tint alternate resolution reset the colour-space recursion budget](CURRENT-STATE.md#tint-alternate-resolution-reset-the-colour-space-recursion-budget)
-
-**Cause** — `watches "crates/exprim-core/src/content/interpret.rs"` was matched by `568e0b54`, which touched `crates/exprim-core/src/content/interpret.rs`.
-
 ### Xref rebuild over an MmapSource pulled the whole file into the working set (fixed upstream by 72357682)
 
 `verified` · `@exprim.observation.xref-rebuild-touches-whole-mmap/3` · observation · **stale** · [Xref rebuild over an MmapSource pulled the whole file into the working set (fixed upstream by 72357682)](CURRENT-STATE.md#xref-rebuild-over-an-mmapsource-pulled-the-whole-file-into-the-working-set-fixed-upstream-by-72357682)
@@ -87,13 +93,25 @@ What should not be trusted without re-checking: records the build flagged `stale
 
 **Cause** — `watches "agent/src/orient.rs"` was matched by `906027ec`, which touched `agent/src/orient.rs`.
 
-## At risk (13)
+## At risk (17)
+
+### The JPEG 2000 working-set limit is checked against the request, not the full-size image
+
+`proposed` · `@exprim.jp2.request-working-set/1` · decision · **depth 1** · [The JPEG 2000 working-set limit is checked against the request, not the full-size image](DECISION-HISTORY.md#revision-1--the-jpeg-2000-working-set-limit-is-checked-against-the-request-not-the-full-size-image)
+
+**Via** `supported_by` → `@exprim.limits.audit-20261223/1` (stale: `watches "crates/exprim-core/src/print_ir/coverage.rs"` was matched by `0d4c08d5`, which touched `crates/exprim-core/src/print_ir/coverage.rs`.)
 
 ### JPEG 2000 coefficient and DWT planes reuse one byte-capped pool per session
 
 `proposed` · `@exprim.jp2.session-buffer-pool/1` · decision · **depth 1** · [JPEG 2000 coefficient and DWT planes reuse one byte-capped pool per session](DECISION-HISTORY.md#revision-1--jpeg-2000-coefficient-and-dwt-planes-reuse-one-byte-capped-pool-per-session)
 
 **Via** `supported_by` → `@exprim.jp2.buffer-pool-20261127/3` (stale: `watches "codecs/jp2lam/src/decode/pool.rs"` was matched by `315f99aa`, which touched `codecs/jp2lam/src/decode/pool.rs`.)
+
+### A re-exported JBIG2 symbol is charged as a handle, not as a second bitmap
+
+`proposed` · `@exprim.limits.jbig2-shared-symbols/1` · decision · **depth 1** · [A re-exported JBIG2 symbol is charged as a handle, not as a second bitmap](DECISION-HISTORY.md#revision-1--a-re-exported-jbig2-symbol-is-charged-as-a-handle-not-as-a-second-bitmap)
+
+**Via** `supported_by` → `@exprim.limits.audit-20261223/1` (stale: `watches "crates/exprim-core/src/print_ir/coverage.rs"` was matched by `0d4c08d5`, which touched `crates/exprim-core/src/print_ir/coverage.rs`.)
 
 ### A page is painted in chunks while it is lowered
 
@@ -154,6 +172,18 @@ What should not be trusted without re-checking: records the build flagged `stale
 `proposed` · `@exprim.memory.wrapper-groups-direct/1` · decision · **depth 1** · [An opaque non-isolated wrapper group paints on its parent surface](DECISION-HISTORY.md#revision-1--an-opaque-non-isolated-wrapper-group-paints-on-its-parent-surface)
 
 **Via** `supported_by` → `@exprim.memory.peak-audit-20261120/2` (stale: `watches "crates/exprim-core/src/render_cpu/exec.rs"` was matched by `568e0b54`, which touched `crates/exprim-core/src/render_cpu/exec.rs`.)
+
+### Plates decode an image once per page and never below the resolution they are drawn at
+
+`proposed` · `@exprim.prepress.plate-image-budgets/1` · decision · **depth 1** · [Plates decode an image once per page and never below the resolution they are drawn at](DECISION-HISTORY.md#revision-1--plates-decode-an-image-once-per-page-and-never-below-the-resolution-they-are-drawn-at)
+
+**Via** `supported_by` → `@exprim.limits.audit-20261223/1` (stale: `watches "crates/exprim-core/src/print_ir/coverage.rs"` was matched by `0d4c08d5`, which touched `crates/exprim-core/src/print_ir/coverage.rs`.)
+
+### Content a render leaves out is reported beside the pixels, and a limit is not damage
+
+`proposed` · `@exprim.reader.render-reports/1` · decision · **depth 1** · [Content a render leaves out is reported beside the pixels, and a limit is not damage](DECISION-HISTORY.md#revision-1--content-a-render-leaves-out-is-reported-beside-the-pixels-and-a-limit-is-not-damage)
+
+**Via** `supported_by` → `@exprim.limits.audit-20261223/1` (stale: `watches "crates/exprim-core/src/print_ir/coverage.rs"` was matched by `0d4c08d5`, which touched `crates/exprim-core/src/print_ir/coverage.rs`.)
 
 ### Next renderer levers after G1's exact part
 

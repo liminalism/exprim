@@ -174,6 +174,8 @@ A 606-page public JBIG2 scan rendered blank because its 608 cumulative symbol di
 
 Still open: a form XObject is decompressed and charged again on every invocation (a 4 MB form drawn 400 times loses 132 of them), and the compiled-page cache weighs a shared image once per draw (3 MB drawn 100 times weighs 286 MiB).
 
+> **Stale** — `watches "crates/exprim-core/src/print_ir/coverage.rs"` was matched by `0d4c08d5`, which touched `crates/exprim-core/src/print_ir/coverage.rs`. See [REVIEW-REQUIRED.md](REVIEW-REQUIRED.md#resource-limits-that-charged-estimates-or-repeats-instead-of-memory-blanked-or-softened-valid-pages).
+
 ### Peak memory after the 2026-11-20 fixes, same fixtures and method as the audit
 
 `verified` · `@exprim.memory.peak-after-20261120/2` · scope `path "crates/exprim-core/src/content/**"`, `path "crates/exprim-core/src/document/**"`, `path "crates/exprim-core/src/print/**"`, `path "crates/exprim-core/src/reader/session.rs"`, `path "crates/exprim-core/src/render_cpu/**"`, `path "crates/exprim-core/src/render_scheduler/**"`, `path "crates/exprim-core/src/structure/decode.rs"`
@@ -280,7 +282,7 @@ Baseline display compilation overflowed the stack on a circular named spot alter
 
 **supersedes** `@exprim.observation.tint-alternate-recursion-budget-reset/1`
 
-> **Stale** — `watches "crates/exprim-core/src/content/interpret.rs"` was matched by `568e0b54`, which touched `crates/exprim-core/src/content/interpret.rs`. See [REVIEW-REQUIRED.md](REVIEW-REQUIRED.md#tint-alternate-resolution-reset-the-colour-space-recursion-budget).
+> **Stale** — `watches "crates/exprim-core/src/content/interpret.rs"` was matched by `0d4c08d5`, which touched `crates/exprim-core/src/content/interpret.rs`. See [REVIEW-REQUIRED.md](REVIEW-REQUIRED.md#tint-alternate-resolution-reset-the-colour-space-recursion-budget).
 
 ### Xref rebuild over an MmapSource pulled the whole file into the working set (fixed upstream by 72357682)
 
