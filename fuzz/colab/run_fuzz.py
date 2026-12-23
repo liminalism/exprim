@@ -459,6 +459,8 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     p.add_argument("--drive-dir", type=Path, default=None, help="Persistent checkpoint directory (e.g. Google Drive).")
     p.add_argument("--cache-target-on-drive", action="store_true", help="Point CARGO_TARGET_DIR inside --drive-dir.")
     p.add_argument("--setup", action="store_true", help="Install rustup nightly, cargo-fuzz, and generate seed corpora.")
+    p.add_argument("--setup-only", action="store_true", help="Run --setup (and optionally pre-build targets) then exit without fuzzing.")
+    p.add_argument("--prebuild", action="store_true", help="Pre-build all selected fuzz targets before fuzzing (or during --setup-only).")
     p.add_argument("--targets", default="default", help="Target preset (`default`, `tier1`, `tier2`) or comma-separated names.")
     p.add_argument("--round-secs", type=int, default=900, help="Base seconds per target round (multiplied by weight).")
     p.add_argument("--flat-weights", action="store_true", help="Ignore target weights; run every target for --round-secs.")
@@ -549,8 +551,18 @@ def main(argv: Optional[List[str]] = None) -> int:
     elif running_in_wsl_on_windows_mount(repo_dir):
         env.setdefault("CARGO_TARGET_DIR", str(Path.home() / ".cache" / "exprim-fuzz-target"))
 
-    if args.setup:
+    if args.setup or args.setup_only:
         setup_environment(repo_dir, env, install_mupdf=args.diff_mupdf, dry_run=args.dry_run)
+
+    if args.prebuild:
+        build_cmd = ["cargo", "+nightly", "fuzz", "build", f"--sanitizer={args.sanitizer}"]
+        if args.targets.strip().lower() not in ("default", "all"):
+            build_cmd.extend(t.name for t in targets)
+        run_cmd(build_cmd, cwd=fuzz_dir, env=env, dry_run=args.dry_run)
+
+    if args.setup_only:
+        print("[run_fuzz] setup complete (--setup-only).", flush=True)
+        return 0
 
     # Restore previous corpus from Drive before starting.
     if args.drive_dir is not None:
