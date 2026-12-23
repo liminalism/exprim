@@ -60,7 +60,7 @@ record exprim.jbig2.binding-layout/1 : decision {
 
 record exprim.jp2.request-working-set/1 : decision {
     title "The JPEG 2000 working-set limit is checked against the request, not the full-size image"
-    state proposed
+    state active
     scope [
         path "codecs/jp2lam/src/decode/**",
         path "codecs/jp2lam/tests/working_set_limit.rs"
@@ -103,7 +103,7 @@ record exprim.jp2.session-buffer-pool/1 : decision {
 
 record exprim.limits.jbig2-shared-symbols/1 : decision {
     title "A re-exported JBIG2 symbol is charged as a handle, not as a second bitmap"
-    state proposed
+    state active
     scope [
         path "codecs/jbig2enc-rust/src/decode/page.rs",
         path "codecs/jbig2enc-rust/src/decode/store.rs",
@@ -321,16 +321,20 @@ record exprim.memory.wrapper-groups-direct/1 : decision {
 
 record exprim.prepress.plate-image-budgets/1 : decision {
     title "Plates decode an image once per page and never below the resolution they are drawn at"
-    state proposed
-    scope [ path "crates/exprim-core/src/print_ir/coverage.rs" ]
+    state active
+    scope [
+        path "crates/exprim-core/src/print_ir/coverage.rs",
+        path "crates/exprim-prepress/src/document.rs",
+        path "crates/exprim-prepress/src/native_plates.rs"
+    ]
     decision """
-        A coverage plan decodes each distinct image once and charges its pixels once. The scratch budget, 256 MiB by default, is for what the plan keeps; a codec may work in up to 20 times what is left of it, within the codecs' own ceiling. An image the codec shrank to fit is accepted only while it still covers its device footprint, and is an error otherwise.
+        A coverage plan decodes each distinct image once and charges its pixels once. The scratch budget, 256 MiB by default, is for what the plan keeps; a codec may work in up to 20 times what is left of it, within the codecs' own ceiling. An image the codec shrank to fit is accepted only while it still covers its device footprint, and is an error otherwise. Multi-page plate preparation shares a document-scoped JBIG2 codec so decoded globals are reused across pages.
         """
     context """
-        A plate is not looked at before it is used, so a soft image is worse than a refusal. Rejected: decoding at the drawn size, as the display renderer does, because it changes the samples of every image that decodes in full today; a document-wide codec cache, because the coverage options have no place for one without a breaking change.
+        A plate is not looked at before it is used, so a soft image is worse than a refusal. Rejected: decoding at the drawn size, as the display renderer does, because it changes the samples of every image that decodes in full today; breaking existing coverage-plan entry points to pass caches, avoided by adding prepare_with_caches and keeping a document-scoped JBIG2 codec on PrintDocument.
         """
     consequences """
-        An A4 page at 600 dpi in CMYK fits the defaults. JBIG2 globals are still decoded once per page rather than once per document.
+        An A4 page at 600 dpi in CMYK fits the defaults, and JBIG2 globals decode once per document across native plates rather than once per page. Standalone callers using PageCoveragePlan::prepare without a shared codec still decode globals per page unless they pass one via prepare_with_caches.
         """
     supported_by [ @exprim.limits.audit-20261223 ]
     author "Claude"
@@ -338,15 +342,20 @@ record exprim.prepress.plate-image-budgets/1 : decision {
 
 record exprim.reader.render-reports/1 : decision {
     title "Content a render leaves out is reported beside the pixels, and a limit is not damage"
-    state proposed
+    state active
     scope [
+        path "agent/src/commands/check.rs",
+        path "agent/src/commands/print.rs",
         path "cli/src/main.rs",
+        path "cli/src/proof.rs",
         path "crates/exprim-core/src/doctor/mod.rs",
         path "crates/exprim-core/src/print/**",
-        path "crates/exprim-core/src/reader/report.rs"
+        path "crates/exprim-core/src/reader/report.rs",
+        path "crates/exprim-prepress/src/proof.rs",
+        path "crates/exprim-prepress/src/proof_session.rs"
     ]
     decision """
-        Rendering stays tolerant and still succeeds when content is skipped. A separate call returns a report beside the pixels, for pages and for printed sheets: what was dropped, whether a resource limit was the cause, and whether the page is blank by loss. A limit has its own error, apart from damaged data. The command-line renderer fails on a page blank by loss, and the document examiner says when it did not decode images.
+        Rendering stays tolerant and still succeeds when content is skipped. Separate calls return a report beside the pixels, for pages, soft proofs, and printed sheets: what was dropped, whether a resource limit was the cause, and whether the page is blank by loss. A limit has its own error, apart from damaged data. Command-line rendering, proofing, and agent printing fail when a page or sheet comes out blank by loss and warn on partial loss; the document examiner and agent check say when images were not decoded and decode them on request.
         """
     context """
         The renderer already counted dropped draws, but the document API threw the count away and interpretation losses reached only a per-worker log, so a caller could not tell a white page from a lost one. Rejected: making such renders errors, which would discard pages that are mostly intact; adding fields to the existing return types, which breaks every caller for information many do not want.

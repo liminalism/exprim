@@ -1568,6 +1568,28 @@ record exprim.print.retain-semantic-colour/3 : work {
     author "dk"
 }
 
+record exprim.print.windows-spooler-verify/1 : work {
+    title "Verify Windows spooler printing against a real printer queue"
+    state proposed
+    scope [ path "crates/exprim-core/src/print/spool/windows.rs" ]
+    intent """
+        Verify the Windows spooler path and its sheet render-report callback by printing a real document against a physical Windows printer queue, beyond compilation checks and FileSpooler tests.
+        """
+    note """
+        Deferred: no physical printer is available locally and desktop printing is not crucial at this stage.
+        """
+    acceptance {
+        check physical-print {
+            statement """
+                Print a multi-page PDF through the Windows spooler to a real printer queue and confirm pages spool cleanly and sheet render reports behave as expected.
+                """
+            method manual
+        }
+    }
+    depends_on [ @exprim.reader.render-reports ]
+    author "dk"
+}
+
 record exprim.release.pre-050-verification/1 : work {
     title "Pre-commit verification and benchmark matrix for exprim 0.5.0, jp2lam 0.5.0, and jbig2enc-rust 0.6.4"
     state proposed

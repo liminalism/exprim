@@ -350,7 +350,7 @@ record exprim.jp2.rdo-rejected-optimizations/1 : observation {
 
 record exprim.limits.audit-20261223/1 : observation {
     title "Resource limits that charged estimates or repeats instead of memory blanked or softened valid pages"
-    state verified
+    state superseded
     statement """
         A 606-page public JBIG2 scan rendered blank because its 608 cumulative symbol dictionaries re-export the same bitmaps: 599.5 MB was charged against a 256 MiB limit for 14.8 MB of bitmaps and about 27 MB of handles. A review for the same pattern found:
 
@@ -369,6 +369,32 @@ record exprim.limits.audit-20261223/1 : observation {
         "crates/exprim-core/src/content/interpret.rs",
         "crates/exprim-core/src/page_ir/mod.rs"
     ]
+    author "Claude"
+}
+
+record exprim.limits.audit-20261223/2 : observation {
+    title "Resource limits that charged estimates or repeats instead of memory blanked or softened valid pages"
+    state verified
+    statement """
+        A 606-page public JBIG2 scan rendered blank because its 608 cumulative symbol dictionaries re-export the same bitmaps: 599.5 MB was charged against a 256 MiB limit for 14.8 MB of bitmaps and about 27 MB of handles. A review for the same pattern found:
+
+        - JPEG 2000 charged 20 bytes for every full-size sample, ignoring the resolution, region and tiles requested. RGB images above about 18 megapixels were refused at the default 1 GiB, so a 600 dpi A4 page came out white. Allocator peaks on noise images are 5.6 to 7 bytes per sample on the packed path and up to 13.4 on the native one. A smooth image measures far lower, because empty detail bands are never allocated, so smooth fixtures cannot calibrate this.
+        - Native plates decoded and charged an image on every draw (60 draws of a 1-megapixel JPEG passed, 70 failed), and reused the 64 MiB pixel budget as codec working memory (a 200 dpi gray JPEG 2000 page failed).
+        - The JPEG decoder shrinks an image that its limits cannot hold. Plates therefore received a 300 dpi A4 page without chroma subsampling at 1241 x 1754 instead of 2481 x 3507, with no error.
+        - RenderSession::render returned Ok for a page whose only image had been dropped, doctor called the page ok, and pdfr exited 0.
+        - Form XObjects were decompressed and charged again on every invocation (a 4 MB form drawn 400 times lost 132 of them), and the compiled-page cache weighed a shared image once per draw (3 MB drawn 100 times weighed 286 MiB).
+
+        Follow-up fixes in 0d4c08d5 closed the remaining gaps: nested form/mask/CharProc streams are cached and charged once per page, compiled-page cache weight deduplicates shared image and mask buffers, soft proofs and agent print/check carry render loss and image-decode reports, and native plates share decoded JBIG2 globals across a document.
+        """
+    observed_at git:0d4c08d5e60201dfc37f10b2e02fd9334cd095d5
+    method instrumented
+    watches [
+        "codecs/jp2lam/src/decode/**",
+        "crates/exprim-core/src/print_ir/coverage.rs",
+        "crates/exprim-core/src/content/interpret.rs",
+        "crates/exprim-core/src/page_ir/mod.rs"
+    ]
+    supersedes [ @exprim.limits.audit-20261223/1 ]
     author "Claude"
 }
 
