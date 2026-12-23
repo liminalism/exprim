@@ -8,5 +8,6 @@ src/font/cmap_data/** binary
 *.jpg binary
 *.bin binary
 
-# The AKR ledger is LF-only (AKR-P003); keep autocrlf from rewriting it.
+# The AKR ledger and generated views are LF-only (AKR-P003 / AKR-E011); keep autocrlf from rewriting them.
 .akr/** text eol=lf
+docs/generated/** text eol=lf
