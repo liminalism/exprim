@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.5.1 — 2026-12-24
 
 - Charge `DecodeLimits::max_working_bytes` for what a request decodes, not
   for the full-size image. The old estimate, 20 bytes for every sample at

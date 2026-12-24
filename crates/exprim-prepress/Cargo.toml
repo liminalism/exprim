@@ -1,6 +1,6 @@
 [package]
 name = "exprim-prepress"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2024"
 rust-version = "1.97"
 license = "MIT OR Apache-2.0"
@@ -34,9 +34,9 @@ oracle-lcms = ["exprim-color/oracle-lcms"]
 oracle-mox = ["exprim-color/oracle-mox"]
 
 [dependencies]
-exprim-color = { version = "0.5.0", path = "../exprim-color" }
-exprim-core = { version = "0.5.0", path = "../exprim-core" }
-jp2lam = { version = "0.5.0", path = "../../codecs/jp2lam", default-features = false }
+exprim-color = { version = "0.6.0", path = "../exprim-color" }
+exprim-core = { version = "0.6.0", path = "../exprim-core" }
+jp2lam = { version = "0.5.1", path = "../../codecs/jp2lam", default-features = false }
 png = { version = "0.18", optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -47,7 +47,7 @@ tiff = { version = "0.11.3", default-features = false, features = ["lzw"], optio
 toml = "1"
 
 [dev-dependencies]
-exprim-core = { version = "0.5.0", path = "../exprim-core", features = ["test-support"] }
+exprim-core = { version = "0.6.0", path = "../exprim-core", features = ["test-support"] }
 
 [[test]]
 name = "composited_tac"

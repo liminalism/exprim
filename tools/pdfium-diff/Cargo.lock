@@ -191,21 +191,21 @@ dependencies = [
 
 [[package]]
 name = "exprim"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "exprim-core",
 ]
 
 [[package]]
 name = "exprim-color"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "sha2",
 ]
 
 [[package]]
 name = "exprim-core"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "bitflags",
  "crossbeam-channel",
@@ -309,7 +309,7 @@ checksum = "8f42a60cbdf9a97f5d2305f08a87dc4e09308d1276d28c869c684d7777685682"
 
 [[package]]
 name = "jbig2enc-rust"
-version = "0.6.4"
+version = "0.6.5"
 dependencies = [
  "anyhow",
  "fax",
@@ -322,7 +322,7 @@ dependencies = [
 
 [[package]]
 name = "jp2lam"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "jpxl-perceptual",
  "memmap2",

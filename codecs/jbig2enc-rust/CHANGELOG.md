@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.6.5 — 2026-12-24
 
 - **Retained-bytes accounting for cumulative symbol dictionaries:** a symbol
   re-exported by a later dictionary shares its bitmap, but was charged in full

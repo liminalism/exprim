@@ -111,6 +111,8 @@ all 46 saved artifacts replayed cleanly in under 3s and fresh 60s 8-worker ASan 
 completed cleanly (font_parse: 461,069 runs, 1,528 edges; image_jpeg: 329,767 runs, 1,183
 edges; 0 failures).
 
+> **Stale** — `watches "fuzz/src/**"` was matched by `b3683230`, which touched `fuzz/src/oracles.rs`. See [REVIEW-REQUIRED.md](REVIEW-REQUIRED.md#2026-12-23-17-target-asan-fuzzing-campaign-and-post-fix-verification).
+
 ### Byte-capped JP2 plane pooling cuts colour scan decode time 22-34% and grayscale up to 50%
 
 `verified` · `@exprim.jp2.buffer-pool-20261127/3` · scope `path "codecs/jp2lam/src/decode/**"`, `path "codecs/jp2lam/src/dwt/**"`, `path "crates/exprim-core/src/image/jpx.rs"`, `path "crates/exprim-core/src/render_cpu/mod.rs"`
@@ -194,6 +196,8 @@ A 606-page public JBIG2 scan rendered blank because its 608 cumulative symbol di
 Follow-up fixes in 0d4c08d5 closed the remaining gaps: nested form/mask/CharProc streams are cached and charged once per page, compiled-page cache weight deduplicates shared image and mask buffers, soft proofs and agent print/check carry render loss and image-decode reports, and native plates share decoded JBIG2 globals across a document.
 
 **supersedes** `@exprim.limits.audit-20261223/1`
+
+> **Stale** — `watches "crates/exprim-core/src/content/interpret.rs"` was matched by `b3683230`, which touched `crates/exprim-core/src/content/interpret.rs`. See [REVIEW-REQUIRED.md](REVIEW-REQUIRED.md#resource-limits-that-charged-estimates-or-repeats-instead-of-memory-blanked-or-softened-valid-pages).
 
 ### Peak memory after the 2026-11-20 fixes, same fixtures and method as the audit
 

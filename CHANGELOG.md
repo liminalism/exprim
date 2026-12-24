@@ -5,7 +5,7 @@ exprim was developed inside the Lege repository as the renderer workspace
 `lege-pdf-print` and `lege-pdf-agent` crates over it. Versions below 0.4.0
 were internal and never published.
 
-## Unreleased
+## 0.6.0 — 2026-12-24
 
 - Fixed blank pages in JBIG2 scans whose shared `/JBIG2Globals` chain
   cumulative symbol dictionaries: re-exported symbols no longer count
@@ -60,6 +60,26 @@ were internal and never published.
   `Jbig2Codec` on `PrintDocument` (and `NativePlateOptions::jbig2_codec`) so
   decoded `/JBIG2Globals` are shared across a document's native plates rather
   than decoded once per page.
+- Fixed embedded CMap `>` scan hangs and progressive JPEG shift-overflow panics
+  discovered during fuzzing.
+- Added a bounded (256-entry) negative-decode cache in `SharedImageCache` so
+  repeated draws of corrupt or limit-exceeding images do not re-run the codec
+  while preserving exact `RenderReport` drop counts.
+- Pre-promoted bounded (`<= 1 Mpx`) 8-bit `DeviceCMYK` images once before
+  `paint_image_generic`, avoiding per-tap 4D LUT timeouts on rotated or scaled
+  CMYK images.
+- Hardened `ObjectParser` to tolerate unknown keywords in dictionary value
+  position (e.g. corrupted `/Length` values), valueless trailing keys, and
+  corrupt non-stream `endobj` delimiters; required `PdfObject::Dictionary` for
+  page-tree nodes per ISO 32000-1 §7.7.3 so stream objects cannot masquerade as
+  empty pages.
+- **Breaking:** added `PageRef::placeholder: bool` to distinguish synthesized
+  blank placeholder pages from real page dictionaries.
+- Propagated compile-time losses into `RenderReport` for unresolved patterns
+  and shadings, missing or unreadable XObjects, synthesized placeholder pages,
+  truncated Flate streams, and dangling or non-stream `/Contents` entries, and
+  guarded `covered_pixels` accounting on `alpha > 0` so transparent unresolved
+  pattern draws report `blank = true`.
 
 ## 0.5.0 — 2026-12-14
 

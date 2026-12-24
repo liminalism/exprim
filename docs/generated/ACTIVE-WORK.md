@@ -31,7 +31,7 @@ Bound the surfaces that still scale with a page's pixel count by rendering large
 
 ### Verify Windows spooler printing against a real printer queue
 
-`proposed` · `@exprim.print.windows-spooler-verify/1`
+`proposed` · `@exprim.print.windows-spooler-verify/1` · **at risk**
 
 Verify the Windows spooler path and its sheet render-report callback by printing a real document against a physical Windows printer queue, beyond compilation checks and FileSpooler tests.
 
@@ -40,6 +40,8 @@ Verify the Windows spooler path and its sheet render-report callback by printing
 | Check | Method | Verdict |
 | --- | --- | --- |
 | `physical-print` | manual | not satisfied — no evidence |
+
+> **At risk** at depth 2 via `depends_on` → `@exprim.reader.render-reports/1` → `@exprim.limits.audit-20261223/2` (stale: `watches "crates/exprim-core/src/content/interpret.rs"` was matched by `b3683230`, which touched `crates/exprim-core/src/content/interpret.rs`.). See [REVIEW-REQUIRED.md](REVIEW-REQUIRED.md#verify-windows-spooler-printing-against-a-real-printer-queue).
 
 ### Pre-commit verification and benchmark matrix for exprim 0.5.0, jp2lam 0.5.0, and jbig2enc-rust 0.6.4
 

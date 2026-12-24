@@ -230,7 +230,7 @@ dependencies = [
 
 [[package]]
 name = "exprim"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "exprim",
  "exprim-color",
@@ -248,14 +248,14 @@ dependencies = [
 
 [[package]]
 name = "exprim-chaos-tests"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "exprim",
 ]
 
 [[package]]
 name = "exprim-cli"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -272,7 +272,7 @@ dependencies = [
 
 [[package]]
 name = "exprim-color"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "bytemuck",
  "lcms2",
@@ -283,7 +283,7 @@ dependencies = [
 
 [[package]]
 name = "exprim-core"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "bitflags",
  "crossbeam-channel",
@@ -304,7 +304,7 @@ dependencies = [
 
 [[package]]
 name = "exprim-ffi"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "exprim",
  "png",
@@ -313,7 +313,7 @@ dependencies = [
 
 [[package]]
 name = "exprim-ink"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "exprim-color",
  "serde",
@@ -324,7 +324,7 @@ dependencies = [
 
 [[package]]
 name = "exprim-prepress"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "exprim-color",
  "exprim-core",
@@ -529,7 +529,7 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
 name = "jbig2enc-rust"
-version = "0.6.4"
+version = "0.6.5"
 dependencies = [
  "anyhow",
  "fax",
@@ -552,7 +552,7 @@ dependencies = [
 
 [[package]]
 name = "jp2lam"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "jpxl-perceptual",
  "memmap2",

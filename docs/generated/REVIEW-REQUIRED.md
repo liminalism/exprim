@@ -7,7 +7,7 @@
 
 What should not be trusted without re-checking: records the build flagged `stale` or `at_risk`. Neither flag means a record is wrong (D-003); both mean look at it. This view is generated on every successful build, including one that exits 0 with a long queue (D-024). An empty file on an active project is more often a sign the `watches` globs are wrong than a sign the knowledge is perfect.
 
-## Stale (13)
+## Stale (15)
 
 ### Tier-1 and MQ dominate the remaining Kodak encoder work
 
@@ -87,13 +87,37 @@ What should not be trusted without re-checking: records the build flagged `stale
 
 **Cause** — `watches "agent/src/orient.rs"` was matched by `906027ec`, which touched `agent/src/orient.rs`.
 
-## At risk (13)
+### 2026-12-23 17-target ASan fuzzing campaign and post-fix verification
+
+`verified` · `@exprim.fuzz.campaign-20261223/1` · observation · **stale** · [2026-12-23 17-target ASan fuzzing campaign and post-fix verification](CURRENT-STATE.md#2026-12-23-17-target-asan-fuzzing-campaign-and-post-fix-verification)
+
+**Cause** — `watches "fuzz/src/**"` was matched by `b3683230`, which touched `fuzz/src/oracles.rs`.
+
+### Resource limits that charged estimates or repeats instead of memory blanked or softened valid pages
+
+`verified` · `@exprim.limits.audit-20261223/2` · observation · **stale** · [Resource limits that charged estimates or repeats instead of memory blanked or softened valid pages](CURRENT-STATE.md#resource-limits-that-charged-estimates-or-repeats-instead-of-memory-blanked-or-softened-valid-pages)
+
+**Cause** — `watches "crates/exprim-core/src/content/interpret.rs"` was matched by `b3683230`, which touched `crates/exprim-core/src/content/interpret.rs`.
+
+## At risk (18)
+
+### The JPEG 2000 working-set limit is checked against the request, not the full-size image
+
+`active` · `@exprim.jp2.request-working-set/1` · decision · **depth 1** · [The JPEG 2000 working-set limit is checked against the request, not the full-size image](DECISION-HISTORY.md#revision-1--the-jpeg-2000-working-set-limit-is-checked-against-the-request-not-the-full-size-image)
+
+**Via** `supported_by` → `@exprim.limits.audit-20261223/2` (stale: `watches "crates/exprim-core/src/content/interpret.rs"` was matched by `b3683230`, which touched `crates/exprim-core/src/content/interpret.rs`.)
 
 ### JPEG 2000 coefficient and DWT planes reuse one byte-capped pool per session
 
 `proposed` · `@exprim.jp2.session-buffer-pool/1` · decision · **depth 1** · [JPEG 2000 coefficient and DWT planes reuse one byte-capped pool per session](DECISION-HISTORY.md#revision-1--jpeg-2000-coefficient-and-dwt-planes-reuse-one-byte-capped-pool-per-session)
 
 **Via** `supported_by` → `@exprim.jp2.buffer-pool-20261127/3` (stale: `watches "codecs/jp2lam/src/decode/pool.rs"` was matched by `315f99aa`, which touched `codecs/jp2lam/src/decode/pool.rs`.)
+
+### A re-exported JBIG2 symbol is charged as a handle, not as a second bitmap
+
+`active` · `@exprim.limits.jbig2-shared-symbols/1` · decision · **depth 1** · [A re-exported JBIG2 symbol is charged as a handle, not as a second bitmap](DECISION-HISTORY.md#revision-1--a-re-exported-jbig2-symbol-is-charged-as-a-handle-not-as-a-second-bitmap)
+
+**Via** `supported_by` → `@exprim.limits.audit-20261223/2` (stale: `watches "crates/exprim-core/src/content/interpret.rs"` was matched by `b3683230`, which touched `crates/exprim-core/src/content/interpret.rs`.)
 
 ### A page is painted in chunks while it is lowered
 
@@ -155,6 +179,18 @@ What should not be trusted without re-checking: records the build flagged `stale
 
 **Via** `supported_by` → `@exprim.memory.peak-audit-20261120/2` (stale: `watches "crates/exprim-core/src/render_cpu/exec.rs"` was matched by `568e0b54`, which touched `crates/exprim-core/src/render_cpu/exec.rs`.)
 
+### Plates decode an image once per page and never below the resolution they are drawn at
+
+`active` · `@exprim.prepress.plate-image-budgets/1` · decision · **depth 1** · [Plates decode an image once per page and never below the resolution they are drawn at](DECISION-HISTORY.md#revision-1--plates-decode-an-image-once-per-page-and-never-below-the-resolution-they-are-drawn-at)
+
+**Via** `supported_by` → `@exprim.limits.audit-20261223/2` (stale: `watches "crates/exprim-core/src/content/interpret.rs"` was matched by `b3683230`, which touched `crates/exprim-core/src/content/interpret.rs`.)
+
+### Content a render leaves out is reported beside the pixels, and a limit is not damage
+
+`active` · `@exprim.reader.render-reports/1` · decision · **depth 1** · [Content a render leaves out is reported beside the pixels, and a limit is not damage](DECISION-HISTORY.md#revision-1--content-a-render-leaves-out-is-reported-beside-the-pixels-and-a-limit-is-not-damage)
+
+**Via** `supported_by` → `@exprim.limits.audit-20261223/2` (stale: `watches "crates/exprim-core/src/content/interpret.rs"` was matched by `b3683230`, which touched `crates/exprim-core/src/content/interpret.rs`.)
+
 ### Next renderer levers after G1's exact part
 
 `proposed` · `@exprim.renderer.next-levers/1` · work · **depth 1** · [Next renderer levers after G1's exact part](ACTIVE-WORK.md#next-renderer-levers-after-g1s-exact-part)
@@ -166,3 +202,9 @@ What should not be trusted without re-checking: records the build flagged `stale
 `proposed` · `@exprim.structure.rebuild-skips-stream-bodies/1` · decision · **depth 1** · [The cross-reference rebuild scan steps over stream bodies whose /Length is verified](DECISION-HISTORY.md#revision-1--the-cross-reference-rebuild-scan-steps-over-stream-bodies-whose-length-is-verified)
 
 **Via** `supported_by` → `@exprim.memory.real-documents-20261120/2` (stale: `watches "crates/exprim-core/src/structure/loader.rs"` was matched by `568e0b54`, which touched `crates/exprim-core/src/structure/loader.rs`.)
+
+### Verify Windows spooler printing against a real printer queue
+
+`proposed` · `@exprim.print.windows-spooler-verify/1` · work · **depth 2** · [Verify Windows spooler printing against a real printer queue](ACTIVE-WORK.md#verify-windows-spooler-printing-against-a-real-printer-queue)
+
+**Via** `depends_on` → `@exprim.reader.render-reports/1` → `@exprim.limits.audit-20261223/2` (stale: `watches "crates/exprim-core/src/content/interpret.rs"` was matched by `b3683230`, which touched `crates/exprim-core/src/content/interpret.rs`.)

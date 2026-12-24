@@ -1,6 +1,6 @@
 [package]
 name = "exprim-ffi"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2024"
 rust-version = "1.97"
 license = "MIT OR Apache-2.0"
@@ -32,6 +32,6 @@ default = []
 oracle-lcms = ["exprim/oracle-lcms"]
 
 [dependencies]
-exprim = { version = "0.5.0", path = "../..", features = ["full"] }
+exprim = { version = "0.6.0", path = "../..", features = ["full"] }
 png = "0.18"
 serde_json = "1"
