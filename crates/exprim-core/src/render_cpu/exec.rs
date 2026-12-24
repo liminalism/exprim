@@ -959,7 +959,11 @@ fn paint_image(
         #[cfg(not(feature = "profiling"))]
         let _ = (totals.1, totals.2);
     } else {
-        let totals = paint_image_generic(img, surface, cmask, soft, blend, x0, y0, x1, y1, None);
+        let dst_pixels = (x1 - x0).saturating_mul(y1 - y0);
+        let promoted_cmyk = promote_cmyk_for_generic_draw(img, dst_pixels);
+        let generic_img = promoted_cmyk.as_ref().unwrap_or(img);
+        let totals =
+            paint_image_generic(generic_img, surface, cmask, soft, blend, x0, y0, x1, y1, None);
         covered += totals.0;
         #[cfg(feature = "profiling")]
         {
@@ -969,7 +973,9 @@ fn paint_image(
         #[cfg(not(feature = "profiling"))]
         let _ = (totals.1, totals.2);
     }
-    stats.covered_pixels += covered;
+    if img.alpha > 0 {
+        stats.covered_pixels += covered;
+    }
     stats.ops_painted += 1;
     #[cfg(feature = "profiling")]
     {
@@ -1096,6 +1102,37 @@ fn promote_indexed_for_draw(
         .profile
         .add_duration("render.image.indexed_promotion", promote_start.elapsed());
     promoted
+}
+
+/// Convert a bounded 8-bit `DeviceCMYK` source to RGB8 once before entering
+/// `paint_image_generic`. Rotated, upsampled, or masked CMYK images otherwise
+/// invoke the 4D `adobe_cmyk_to_srgb` LUT on every bilinear/area tap per
+/// destination pixel. `cmyk_source_as_rgb8` matches `pixel()` byte-for-byte,
+/// and staying inside `paint_image_generic` keeps edge coverage identical.
+fn promote_cmyk_for_generic_draw(
+    img: &crate::render_cpu::image::PreparedImage,
+    dst_pixels: usize,
+) -> Option<crate::render_cpu::image::PreparedImage> {
+    const MAX_GENERIC_CMYK_PIXELS: usize = 1024 * 1024;
+    if !matches!(img.color_space, crate::page_ir::ImageColorSpace::Cmyk)
+        || img.is_stencil
+        || img.bpc != 8
+        || matches!(img.mask, Some(crate::page_ir::ImageMask::ColorKey(_)))
+    {
+        return None;
+    }
+    let src_pixels = (img.width as usize).checked_mul(img.height as usize)?;
+    if src_pixels == 0 || src_pixels > MAX_GENERIC_CMYK_PIXELS {
+        return None;
+    }
+    if src_pixels > 65_536 && dst_pixels.saturating_mul(4) < src_pixels {
+        return None;
+    }
+    let (rgb, first_row) = img.cmyk_source_as_rgb8(0..img.height as usize)?;
+    if first_row != 0 {
+        return None;
+    }
+    Some(img.with_rgb8_samples(std::sync::Arc::from(rgb)))
 }
 
 /// Which of [`paint_image`]'s fast paths a draw is eligible for, in the
@@ -6262,7 +6299,9 @@ fn paint_glyph_run(
         }
     }
 
-    stats.covered_pixels += covered;
+    if gr.alpha > 0 {
+        stats.covered_pixels += covered;
+    }
     stats.ops_painted += 1;
     #[cfg(feature = "profiling")]
     {
@@ -6482,7 +6521,9 @@ fn paint_command(
             stats.ops_painted += 1;
             stats.edges += raster.last_edges;
             stats.rows_rasterized += raster.last_rows;
-            stats.covered_pixels += raster.last_covered;
+            if cmd.alpha > 0 {
+                stats.covered_pixels += raster.last_covered;
+            }
         }
     }
     #[cfg(feature = "profiling")]

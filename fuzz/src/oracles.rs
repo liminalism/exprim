@@ -49,11 +49,114 @@ fn plane_bytes(plane: &RasterPlane) -> &[u8] {
     }
 }
 
-fn builtin_srgb_icc() -> &'static [u8] {
+fn builtin_cmyk_press_icc() -> &'static [u8] {
     static BYTES: OnceLock<Vec<u8>> = OnceLock::new();
-    BYTES
-        .get_or_init(|| exprim::cmm::builtin("srgb").expect("built-in sRGB ICC must construct"))
-        .as_slice()
+    BYTES.get_or_init(build_synthetic_cmyk_press_icc).as_slice()
+}
+
+fn write_u32_be(buf: &mut [u8], offset: usize, val: u32) {
+    buf[offset..offset + 4].copy_from_slice(&val.to_be_bytes());
+}
+
+fn write_s15_fixed16(buf: &mut [u8], offset: usize, value: f64) {
+    let fixed = (value * 65536.0).round() as i32;
+    buf[offset..offset + 4].copy_from_slice(&fixed.to_be_bytes());
+}
+
+fn build_synthetic_cmyk_press_icc() -> Vec<u8> {
+    // Minimal self-contained ICC v4 output-class (`prtr`) CMYK/Lab profile with
+    // well-conditioned 2x2x2x2 A2B0 (CMYK -> Lab) and 2x2x2 B2A0 (Lab -> CMYK)
+    // mAB/mBA LUTs so ProofSession and NativePagePlates exercise full color
+    // conversion without external ICC files.
+    let mut id3 = vec![0u8; 36];
+    for i in 0..3 {
+        id3[i * 12..i * 12 + 4].copy_from_slice(b"curv");
+    }
+    let mut id4 = vec![0u8; 48];
+    for i in 0..4 {
+        id4[i * 12..i * 12 + 4].copy_from_slice(b"curv");
+    }
+
+    // A2B0 (mAB , 4 -> 3): B@32 (36B), CLUT@68 (20 + 16*3*2 = 116B), A@184 (48B).
+    let mut mab = vec![0u8; 232];
+    mab[..4].copy_from_slice(b"mAB ");
+    mab[8..10].copy_from_slice(&[4, 3]);
+    write_u32_be(&mut mab, 12, 32); // B curves
+    write_u32_be(&mut mab, 24, 68); // CLUT
+    write_u32_be(&mut mab, 28, 184); // A curves
+    mab[32..68].copy_from_slice(&id3);
+    mab[68..72].copy_from_slice(&[2, 2, 2, 2]);
+    mab[84] = 2; // 16-bit CLUT entries
+    for idx in 0usize..16 {
+        let c = ((idx >> 3) & 1) as f64;
+        let m = ((idx >> 2) & 1) as f64;
+        let y = ((idx >> 1) & 1) as f64;
+        let k = (idx & 1) as f64;
+        let l_star = (1.0 - (0.3 * c + 0.5 * m + 0.1 * y + 0.85 * k).min(1.0)) * 100.0;
+        let a_star = (m - c) * 40.0;
+        let b_star = (y - c) * 40.0;
+        let l_u16 = ((l_star / 100.0).clamp(0.0, 1.0) * 65535.0).round() as u16;
+        let a_u16 = (((a_star + 128.0) / 255.0).clamp(0.0, 1.0) * 65535.0).round() as u16;
+        let b_u16 = (((b_star + 128.0) / 255.0).clamp(0.0, 1.0) * 65535.0).round() as u16;
+        let off = 88 + idx * 6;
+        mab[off..off + 2].copy_from_slice(&l_u16.to_be_bytes());
+        mab[off + 2..off + 4].copy_from_slice(&a_u16.to_be_bytes());
+        mab[off + 4..off + 6].copy_from_slice(&b_u16.to_be_bytes());
+    }
+    mab[184..232].copy_from_slice(&id4);
+
+    // B2A0 (mBA , 3 -> 4): B@32 (36B), CLUT@68 (20 + 8*4 = 52B), A@120 (48B).
+    let mut mba = vec![0u8; 168];
+    mba[..4].copy_from_slice(b"mBA ");
+    mba[8..10].copy_from_slice(&[3, 4]);
+    write_u32_be(&mut mba, 12, 32); // B curves
+    write_u32_be(&mut mba, 24, 68); // CLUT
+    write_u32_be(&mut mba, 28, 120); // A curves
+    mba[32..68].copy_from_slice(&id3);
+    mba[68..71].copy_from_slice(&[2, 2, 2]);
+    mba[84] = 1; // 8-bit CLUT entries
+    for idx in 0usize..8 {
+        let l = ((idx >> 2) & 1) as u8;
+        let a = ((idx >> 1) & 1) as u8;
+        let b = (idx & 1) as u8;
+        let off = 88 + idx * 4;
+        mba[off] = if a == 0 { 160 } else { 20 };
+        mba[off + 1] = if a == 1 { 160 } else { 20 };
+        mba[off + 2] = if b == 1 { 160 } else { 20 };
+        mba[off + 3] = if l == 0 { 220 } else { 0 };
+    }
+    mba[120..168].copy_from_slice(&id4);
+
+    let mut wtpt = [0u8; 20];
+    wtpt[..4].copy_from_slice(b"XYZ ");
+    write_s15_fixed16(&mut wtpt, 8, 0.9642);
+    write_s15_fixed16(&mut wtpt, 12, 1.0);
+    write_s15_fixed16(&mut wtpt, 16, 0.8249);
+
+    let tags: [([u8; 4], &[u8]); 3] = [(*b"wtpt", &wtpt), (*b"A2B0", &mab), (*b"B2A0", &mba)];
+    let table_end = 132 + tags.len() * 12;
+    let mut header = vec![0u8; table_end];
+    header[8] = 4; // ICC v4
+    header[12..24].copy_from_slice(b"prtrCMYKLab ");
+    header[36..40].copy_from_slice(b"acsp");
+    write_s15_fixed16(&mut header, 68, 0.9642);
+    write_s15_fixed16(&mut header, 72, 1.0);
+    write_s15_fixed16(&mut header, 76, 0.8249);
+    write_u32_be(&mut header, 128, tags.len() as u32);
+
+    let mut payload = Vec::new();
+    for (idx, (sig, body)) in tags.iter().enumerate() {
+        let rel = payload.len();
+        payload.extend_from_slice(body);
+        payload.resize(payload.len().next_multiple_of(4), 0);
+        let row = 132 + idx * 12;
+        header[row..row + 4].copy_from_slice(sig);
+        write_u32_be(&mut header, row + 4, (table_end + rel) as u32);
+        write_u32_be(&mut header, row + 8, body.len() as u32);
+    }
+    write_u32_be(&mut header, 0, (table_end + payload.len()) as u32);
+    header.extend_from_slice(&payload);
+    header
 }
 
 fn assert_report_honesty(plane: &RasterPlane, report: &RenderReport, hints: OracleHints, ctx: &str) {
@@ -268,7 +371,13 @@ fn check_native_plates_strip_invariance(
     shared_jbig2: &Jbig2Codec,
 ) {
     let mut ctx = ParseContext::new();
+    let press_profile = exprim::icc::Profile::parse(
+        builtin_cmyk_press_icc(),
+        &exprim::icc::Limits::default(),
+    )
+    .ok();
     let opts = NativePlateOptions {
+        destination_press_icc: press_profile.as_ref(),
         jbig2_codec: Some(shared_jbig2),
         coverage_limits: coverage_limits(),
         ..NativePlateOptions::default()
@@ -333,7 +442,7 @@ fn check_proof_session(doc: &PrintDocument) {
     }
     let dpi = NonZeroU32::new(36).expect("non-zero dpi");
     let cfg = ProofConfig::new(ProofMode::Relative, ProofIntent::Relative, true, dpi);
-    let icc = builtin_srgb_icc();
+    let icc = builtin_cmyk_press_icc();
     let Ok(mut session) = ProofSession::new(doc, cfg, icc, None) else {
         return;
     };
@@ -464,5 +573,57 @@ mod tests {
                 hints.expect_valid,
             );
         }
+    }
+
+    #[test]
+    fn synthetic_press_icc_activates_proof_session_and_native_plates() {
+        let spec = StressSpec {
+            kind: StressKind::RepeatedForm,
+            repeats: 2,
+            pages: 1,
+            image_side: 16,
+            form_pad_kb: 1,
+            seed: 1,
+        };
+        let generated = spec.serialize();
+        let doc = PrintDocument::open(Arc::from(generated.bytes.as_slice()), inspect_limits())
+            .expect("open PrintDocument");
+        let dpi = NonZeroU32::new(36).expect("non-zero dpi");
+        let cfg = ProofConfig::new(ProofMode::Relative, ProofIntent::Relative, true, dpi);
+        let mut proof = ProofSession::new(&doc, cfg, builtin_cmyk_press_icc(), None)
+            .expect("synthetic CMYK press ICC must construct ProofSession");
+        let cancel = Cancellation::default();
+        let (_buf, report) = proof
+            .proof_page_buffer_with_report(NonZeroU32::new(1).expect("page 1"), &cancel)
+            .expect("ProofSession must render page 1");
+        assert!(!report.blank);
+        assert_eq!(report.dropped_images, 0);
+
+        let press_profile = exprim::icc::Profile::parse(
+            builtin_cmyk_press_icc(),
+            &exprim::icc::Limits::default(),
+        )
+        .expect("synthetic CMYK press ICC must parse");
+        let src: Arc<dyn PdfSource> = Arc::new(OwnedBytesSource::new(generated.bytes));
+        let snap = DocumentSnapshot::open(src, document_limits()).expect("open snapshot");
+        let mut ctx = ParseContext::new();
+        let opts = NativePlateOptions {
+            destination_press_icc: Some(&press_profile),
+            coverage_limits: coverage_limits(),
+            ..NativePlateOptions::default()
+        };
+        let plates = NativePagePlates::prepare_with_options(
+            &snap,
+            PageIndex(0),
+            &mut ctx,
+            &print_retention_limits(),
+            72,
+            &opts,
+        )
+        .expect("NativePagePlates must prepare with synthetic CMYK press ICC");
+        let [w, h] = plates.dimensions();
+        assert!(w > 0 && h > 0);
+        let strip = plates.render_strip(0, h, 16 << 20).expect("render full plate strip");
+        assert!(strip.plane_count() >= 4);
     }
 }

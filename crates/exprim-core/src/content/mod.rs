@@ -158,6 +158,18 @@ fn with_drops(mut page: SemanticPage, ctx: &mut ParseContext) -> SemanticPage {
     page
 }
 
+/// Reset per-page drops and note when `page_ref` is a synthesized blank
+/// placeholder for a lost page-tree node or unresolvable page dictionary.
+fn reset_page_drops(page_ref: &crate::document::PageRef, ctx: &mut ParseContext) {
+    ctx.drops = Default::default();
+    if page_ref.placeholder {
+        ctx.note_dropped(
+            "page dictionary could not be resolved; blank placeholder synthesized".into(),
+            false,
+        );
+    }
+}
+
 /// One-pass page compilation product for tightly integrated consumers such
 /// as a document viewer. The semantic page remains available for text,
 /// selection, links, structure recovery, recoloring policy, and diagnostics;
@@ -248,7 +260,7 @@ impl PageCompiler {
             rotate: page_ref.rotate,
         };
 
-        ctx.drops = Default::default();
+        reset_page_drops(&page_ref, ctx);
         let content =
             interpret::gather_content(snapshot, page_ref.contents.as_ref(), ctx, &self.limits)?;
         if ctx.is_cancelled() {
@@ -298,7 +310,7 @@ impl PageCompiler {
             return Err(ContentError::Cancelled);
         }
         let page_ref = snapshot.page(page)?.clone();
-        ctx.drops = Default::default();
+        reset_page_drops(&page_ref, ctx);
         let content =
             interpret::gather_content(snapshot, page_ref.contents.as_ref(), ctx, &self.limits)?;
         if ctx.is_cancelled() {
@@ -343,7 +355,7 @@ impl PageCompiler {
             rotate: page_ref.rotate,
         };
 
-        ctx.drops = Default::default();
+        reset_page_drops(&page_ref, ctx);
         let (content, segments) = interpret::gather_content_mapped(
             snapshot,
             page_ref.contents.as_ref(),
@@ -412,7 +424,7 @@ impl PageCompiler {
             crop: Rect { x0, y0, x1, y1 }.normalized(),
             rotate: page_ref.rotate,
         };
-        ctx.drops = Default::default();
+        reset_page_drops(&page_ref, ctx);
         let (content, segments) = interpret::gather_content_mapped(
             snapshot,
             page_ref.contents.as_ref(),
@@ -476,7 +488,7 @@ impl PageCompiler {
         profile.add_duration("compile.page_lookup", page_start.elapsed());
 
         let content_start = std::time::Instant::now();
-        ctx.drops = Default::default();
+        reset_page_drops(&page_ref, ctx);
         let content =
             interpret::gather_content(snapshot, page_ref.contents.as_ref(), ctx, &self.limits)?;
         profile.add_duration("compile.content_gather", content_start.elapsed());

@@ -739,9 +739,22 @@ pub(crate) struct SharedImageCache {
     total_bytes: std::sync::Mutex<usize>,
     clock: std::sync::atomic::AtomicU64,
     flights: std::sync::Mutex<HashMap<ImageCacheKey, Arc<ImageDecodeFlight>>>,
+    /// Bounded negative cache of non-cancelled codec failures so repeated draws
+    /// of a corrupt or oversized image do not re-run the failing codec on every
+    /// draw or strip.
+    failed: std::sync::Mutex<HashMap<ImageCacheKey, FailedDecodeEntry>>,
     hits: std::sync::atomic::AtomicU64,
     misses: std::sync::atomic::AtomicU64,
     inserts: std::sync::atomic::AtomicU64,
+}
+
+#[derive(Debug, Clone)]
+struct FailedDecodeEntry {
+    max_pixels: u64,
+    max_output_bytes: u64,
+    max_working_bytes: u64,
+    reason: Arc<str>,
+    is_limit: bool,
 }
 
 #[derive(Debug, Default)]
@@ -839,6 +852,7 @@ impl SharedImageCache {
     /// page revisits; smaller would evict an MRC triple mid-document.
     const DEFAULT_TOTAL_BYTES: usize = 96 * 1024 * 1024;
     const SHARDS: usize = 8;
+    const MAX_FAILED_ENTRIES: usize = 256;
 
     pub(crate) fn new(total_bytes: usize) -> Self {
         let shards = (0..Self::SHARDS)
@@ -851,10 +865,51 @@ impl SharedImageCache {
             total_bytes: std::sync::Mutex::new(0),
             clock: std::sync::atomic::AtomicU64::new(0),
             flights: std::sync::Mutex::new(HashMap::new()),
+            failed: std::sync::Mutex::new(HashMap::new()),
             hits: std::sync::atomic::AtomicU64::new(0),
             misses: std::sync::atomic::AtomicU64::new(0),
             inserts: std::sync::atomic::AtomicU64::new(0),
         }
+    }
+
+    fn get_failed(
+        &self,
+        key: &ImageCacheKey,
+        limits: &crate::image::DecodeLimits,
+    ) -> Option<(Arc<str>, bool)> {
+        let failed = lock_unpoisoned(&self.failed);
+        let entry = failed.get(key)?;
+        if entry.is_limit
+            && (limits.max_pixels > entry.max_pixels
+                || limits.max_output_bytes > entry.max_output_bytes
+                || limits.max_working_bytes > entry.max_working_bytes)
+        {
+            return None;
+        }
+        Some((Arc::clone(&entry.reason), entry.is_limit))
+    }
+
+    fn insert_failed(
+        &self,
+        key: ImageCacheKey,
+        limits: &crate::image::DecodeLimits,
+        reason: Arc<str>,
+        is_limit: bool,
+    ) {
+        let mut failed = lock_unpoisoned(&self.failed);
+        if failed.len() >= Self::MAX_FAILED_ENTRIES && !failed.contains_key(&key) {
+            failed.clear();
+        }
+        failed.insert(
+            key,
+            FailedDecodeEntry {
+                max_pixels: limits.max_pixels,
+                max_output_bytes: limits.max_output_bytes,
+                max_working_bytes: limits.max_working_bytes,
+                reason,
+                is_limit,
+            },
+        );
     }
 
     /// Lifetime `(hits, misses, inserts)` for observability.
@@ -1037,6 +1092,7 @@ impl SharedImageCache {
             shard.lru.clear();
         }
         *total_bytes = 0;
+        lock_unpoisoned(&self.failed).clear();
     }
 
     /// Test-only retained entry count across shards.
@@ -4722,6 +4778,13 @@ fn decode_codec_samples(
         // Cropped region decodes must never be stored in SharedImageCache or StripDecodes.
         (None, None)
     } else {
+        if let Some((cache, key)) = out.image_cache.as_ref().zip(image_key)
+            && let Some((reason, is_limit)) = cache.get_failed(&key, &out.decode_limits)
+        {
+            out.diagnostics
+                .note_dropped_image(reason.to_string(), is_limit);
+            return None;
+        }
         let flight = match out.image_cache.as_ref().zip(image_key) {
             Some((cache, key)) => match cache.probe(key) {
                 ImageCacheProbe::Hit(cached) => {
@@ -4743,22 +4806,40 @@ fn decode_codec_samples(
                 // The decode failed: this draw is silently dropped (blank). Record
                 // it so a page left blank by an undecodable image is never mistaken
                 // for a clean render (Workstream B3 / DEFERRED.md corpus item 1).
+                let is_limit = e.is_limit();
                 let reason = format!(
                     "{filter:?} {} image decode failed, draw skipped: {e}",
                     if is_mask { "mask" } else { "base" }
                 );
-                out.diagnostics.note_dropped_image(reason, e.is_limit());
+                if let Some((cache, key)) = out.image_cache.as_ref().zip(image_key) {
+                    cache.insert_failed(
+                        key,
+                        &out.decode_limits,
+                        Arc::from(reason.as_str()),
+                        is_limit,
+                    );
+                }
+                out.diagnostics.note_dropped_image(reason, is_limit);
                 return None;
             }
         },
     };
     if let Err(e) = img.validate(&out.decode_limits) {
         if !matches!(e, crate::image::ImageError::Cancelled) {
+            let is_limit = e.is_limit();
             let reason = format!(
                 "{filter:?} {} codec returned an invalid raster, draw skipped: {e}",
                 if is_mask { "mask" } else { "base" }
             );
-            out.diagnostics.note_dropped_image(reason, e.is_limit());
+            if let Some((cache, key)) = out.image_cache.as_ref().zip(image_key) {
+                cache.insert_failed(
+                    key,
+                    &out.decode_limits,
+                    Arc::from(reason.as_str()),
+                    is_limit,
+                );
+            }
+            out.diagnostics.note_dropped_image(reason, is_limit);
         }
         return None;
     }
@@ -10397,5 +10478,45 @@ mod image_cache_tests {
         for y in 0..dev_dim as usize {
             assert_eq!(strip_surface.local_row(y), full_surface.local_row(y));
         }
+    }
+
+    #[test]
+    fn shared_image_cache_negative_caches_corrupt_and_limit_failures() {
+        let cache = SharedImageCache::new(0); // works even when positive cache budget is 0
+        let key = cache_key_for_shard(0);
+        let tight = crate::image::DecodeLimits {
+            max_pixels: 1000,
+            max_output_bytes: 4000,
+            max_working_bytes: 8000,
+            ..crate::image::DecodeLimits::default()
+        };
+        let looser = crate::image::DecodeLimits {
+            max_pixels: 2000,
+            max_output_bytes: 4000,
+            max_working_bytes: 8000,
+            ..crate::image::DecodeLimits::default()
+        };
+
+        // Limit failure hits at equal/tighter limits, misses when limits relax.
+        cache.insert_failed(key, &tight, Arc::from("too large"), true);
+        assert_eq!(
+            cache
+                .get_failed(&key, &tight)
+                .map(|(r, l)| (r.to_string(), l)),
+            Some(("too large".to_owned(), true))
+        );
+        assert!(cache.get_failed(&key, &looser).is_none());
+
+        // Deterministic corrupt failure hits regardless of limits, and clears on `clear()`.
+        let corrupt_key = cache_key_for_shard(1);
+        cache.insert_failed(corrupt_key, &tight, Arc::from("corrupt stream"), false);
+        assert_eq!(
+            cache
+                .get_failed(&corrupt_key, &looser)
+                .map(|(r, l)| (r.to_string(), l)),
+            Some(("corrupt stream".to_owned(), false))
+        );
+        cache.clear();
+        assert!(cache.get_failed(&corrupt_key, &looser).is_none());
     }
 }

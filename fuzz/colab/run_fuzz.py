@@ -192,7 +192,7 @@ def minimize_new_crashes(
         return new_files
 
     for art in new_files:
-        if art.name.startswith("minimized-from-") or art.name.startswith("timeout-"):
+        if art.name.startswith(("minimized-from-", "timeout-", "slow-unit-")):
             continue
         cmd = [
             "cargo",
@@ -337,6 +337,11 @@ def run_mupdf_diff_sweep(
     except ImportError:
         print("[diff-mupdf] PyMuPDF (`fitz`) not installed; run `pip install pymupdf` or pass --setup.", flush=True)
         return []
+    try:
+        fitz.TOOLS.mupdf_display_errors(False)
+        fitz.TOOLS.mupdf_display_warnings(False)
+    except Exception:
+        pass
 
     work_dir = fuzz_dir / "diff_work"
     work_dir.mkdir(parents=True, exist_ok=True)
@@ -395,22 +400,31 @@ def compare_one_pdf_with_fitz(fitz_mod: object, pdf_path: Path, rec: Dict[str, o
         return findings
 
     try:
+        page_total = len(doc)
         for page_rec in rec.get("pages", []):  # type: ignore[union-attr]
             if page_rec.get("has_dropped_content"):
                 continue
             if page_rec.get("non_white_ratio", 1.0) >= 0.0005:
                 continue
             p_idx = int(page_rec["page"])
-            if p_idx >= len(doc):
+            if p_idx >= page_total:
                 continue
-            page = doc[p_idx]
-            pix = page.get_pixmap(dpi=72, alpha=False)
+            try:
+                page = doc[p_idx]
+                pix = page.get_pixmap(dpi=72, alpha=False)
+            except Exception:
+                continue
             samples = pix.samples
             n_px = max(1, pix.width * pix.height)
-            non_white = 0
-            for off in range(0, len(samples) - 2, 3):
-                if samples[off] < 252 or samples[off + 1] < 252 or samples[off + 2] < 252:
-                    non_white += 1
+            # Fast path: if every pixel is pure white (0xFF), skip detailed scan.
+            if samples.count(b"\xff\xff\xff") == n_px:
+                continue
+            # Count pixels where any channel is < 252 using memoryview slices.
+            mv = memoryview(samples)
+            non_white = sum(
+                1 for r, g, b in zip(mv[0::3], mv[1::3], mv[2::3])
+                if r < 252 or g < 252 or b < 252
+            )
             mupdf_ratio = non_white / n_px
             if mupdf_ratio > 0.01:
                 findings.append(
@@ -423,6 +437,8 @@ def compare_one_pdf_with_fitz(fitz_mod: object, pdf_path: Path, rec: Dict[str, o
                         "exprim_has_dropped_content": page_rec["has_dropped_content"],
                     }
                 )
+    except Exception:
+        return findings
     finally:
         doc.close()
     return findings
@@ -581,7 +597,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     }
 
     cycle = 0
-    while not STOP_REQUESTED:
+    deadline_reached = False
+    while not STOP_REQUESTED and not deadline_reached:
         cycle += 1
         for target in targets:
             if STOP_REQUESTED:
@@ -590,7 +607,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             if deadline is not None:
                 remaining = int(deadline - time.monotonic())
                 if remaining <= 10:
-                    STOP_REQUESTED = True
+                    deadline_reached = True
                     break
                 dur = min(dur, remaining)
 

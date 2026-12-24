@@ -243,6 +243,9 @@ pub struct PageRef {
     /// The page's `/Annots`, resolved at open (minus `/Popup`, PDFium
     /// parity). Shared so cloning a `PageRef` per compile job stays cheap.
     pub annotations: Arc<[PageAnnotation]>,
+    /// `true` when this page is a blank placeholder synthesized because its
+    /// page-tree node or page dictionary could not be resolved.
+    pub placeholder: bool,
 }
 
 /// Immutable index of all pages, built once at open.
@@ -883,6 +886,16 @@ impl DocumentSnapshot {
         ctx: &mut ParseContext,
     ) -> Result<Vec<u8>, DocumentError> {
         self.resolver().decode_stream_data(stream, ctx)
+    }
+
+    /// Like [`Self::decode_stream_data`], also reporting `true` when a filter
+    /// salvaged partial output from a truncated or tail-corrupted stream.
+    pub(crate) fn decode_stream_data_reported(
+        &self,
+        stream: &PdfStream,
+        ctx: &mut ParseContext,
+    ) -> Result<(Vec<u8>, bool), DocumentError> {
+        self.resolver().decode_stream_data_reported(stream, ctx)
     }
 
     pub(crate) fn decode_stream_data_bounded(

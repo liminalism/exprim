@@ -202,3 +202,90 @@ fn repeated_form_xobject_is_decompressed_and_charged_once_per_page() {
         .count();
     assert_eq!(fill_count, draws);
 }
+
+#[test]
+fn unresolved_pattern_and_shading_report_blank() {
+    let (_, report) = render(
+        page("/Pattern cs /MissingPat scn 10 10 80 80 re f", &[]),
+        100,
+    );
+    assert_eq!(report.dropped_operations, 1, "{report:?}");
+    assert!(report.blank, "{report:?}");
+
+    let (_, report) = render(page("/MissingSh sh", &[]), 100);
+    assert_eq!(report.dropped_operations, 1, "{report:?}");
+    assert!(report.blank, "{report:?}");
+}
+
+#[test]
+fn missing_or_null_xobject_reports_blank() {
+    let (_, report) = render(page("q 100 0 0 100 0 0 cm /MissingXObj Do Q", &[]), 100);
+    assert_eq!(report.dropped_operations, 1, "{report:?}");
+    assert!(report.blank, "{report:?}");
+
+    let mut pdf = PdfBuilder::new();
+    pdf.add_object(1, "<< /Type /Catalog /Pages 2 0 R >>");
+    pdf.add_object(2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    pdf.add_object(
+        3,
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] \
+         /Resources << /XObject << /Im0 99 0 R >> >> /Contents 4 0 R >>",
+    );
+    pdf.add_stream(4, "", b"q 100 0 0 100 0 0 cm /Im0 Do Q");
+    pdf.finish_classic_xref("/Root 1 0 R");
+    let (_, report) = render(pdf.into_bytes().into(), 100);
+    assert_eq!(report.dropped_operations, 1, "{report:?}");
+    assert!(report.blank, "{report:?}");
+}
+
+#[test]
+fn truncated_flate_content_stream_reports_blank() {
+    use std::io::Write;
+    // Compress a non-drawing prefix followed by a real fill, then truncate mid-stream
+    // so only the state setup ops salvage while the fill is lost.
+    let mut plain = b"q 1 0 0 1 0 0 cm ".repeat(24);
+    plain.extend_from_slice(b"0 g 10 10 80 80 re f Q\n");
+    let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+    enc.write_all(&plain).unwrap();
+    let full = enc.finish().unwrap();
+    let truncated = &full[..full.len() - 8];
+
+    let mut pdf = PdfBuilder::new();
+    pdf.add_object(1, "<< /Type /Catalog /Pages 2 0 R >>");
+    pdf.add_object(2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    pdf.add_object(
+        3,
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 4 0 R >>",
+    );
+    pdf.add_stream(4, "/Filter /FlateDecode", truncated);
+    pdf.finish_classic_xref("/Root 1 0 R");
+    let (_, report) = render(pdf.into_bytes().into(), 100);
+    assert!(report.dropped_operations >= 1, "{report:?}");
+    assert!(report.blank, "{report:?}");
+}
+
+#[test]
+fn dangling_contents_and_placeholder_page_report_blank() {
+    // Dangling /Contents reference (resolves to Null).
+    let mut pdf = PdfBuilder::new();
+    pdf.add_object(1, "<< /Type /Catalog /Pages 2 0 R >>");
+    pdf.add_object(2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    pdf.add_object(
+        3,
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 99 0 R >>",
+    );
+    pdf.finish_classic_xref("/Root 1 0 R");
+    let (_, report) = render(pdf.into_bytes().into(), 100);
+    assert_eq!(report.dropped_operations, 1, "{report:?}");
+    assert!(report.blank, "{report:?}");
+
+    // Page-tree kid pointing at a stream (not a dictionary) synthesizes a blank placeholder.
+    let mut pdf = PdfBuilder::new();
+    pdf.add_object(1, "<< /Type /Catalog /Pages 2 0 R >>");
+    pdf.add_object(2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    pdf.add_stream(3, "", b"not a page dict");
+    pdf.finish_classic_xref("/Root 1 0 R");
+    let (_, report) = render(pdf.into_bytes().into(), 100);
+    assert!(report.dropped_operations >= 1, "{report:?}");
+    assert!(report.blank, "{report:?}");
+}

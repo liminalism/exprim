@@ -47,8 +47,12 @@ pub fn zlib_encode(raw: &[u8]) -> Vec<u8> {
 }
 
 fn png_sub_encode(raw: &[u8], cols: usize) -> Vec<u8> {
-    let mut out = Vec::with_capacity(raw.len() + raw.len() / cols + 1);
-    for row in raw.chunks(cols) {
+    let padded_len = raw.len().next_multiple_of(cols);
+    let mut padded = Vec::with_capacity(padded_len);
+    padded.extend_from_slice(raw);
+    padded.resize(padded_len, b' ');
+    let mut out = Vec::with_capacity(padded.len() + padded.len() / cols);
+    for row in padded.chunks_exact(cols) {
         out.push(1); // PNG Sub filter tag
         let mut prev = 0u8;
         for &b in row {
@@ -390,22 +394,29 @@ fn encode_jbig2(w: u16, h: u16, seed: u8, globals_obj: Option<u32>) -> EncodedIm
     else {
         return encode_flate_gray1(w, h, seed, false);
     };
-    let globals = match (globals_obj, encoded.global_data) {
-        (Some(_), Some(g)) if !g.is_empty() => Some(g),
-        (Some(_), _) => Some(JBIG2_EMPTY_GLOBALS.to_vec()),
-        (None, Some(g)) if !g.is_empty() => Some(g),
-        (None, _) => None,
-    };
-    let parms = match (globals_obj, &globals) {
-        (Some(id), Some(_)) => format!("/DecodeParms<</JBIG2Globals {id} 0 R>>"),
-        _ => String::new(),
+    let (data, globals, parms) = match (globals_obj, encoded.global_data) {
+        (Some(id), Some(g)) if !g.is_empty() => (
+            encoded.page_data,
+            Some(g),
+            format!("/DecodeParms<</JBIG2Globals {id} 0 R>>"),
+        ),
+        (Some(id), _) => (
+            encoded.page_data,
+            Some(JBIG2_EMPTY_GLOBALS.to_vec()),
+            format!("/DecodeParms<</JBIG2Globals {id} 0 R>>"),
+        ),
+        (None, Some(mut g)) if !g.is_empty() => {
+            g.extend_from_slice(&encoded.page_data);
+            (g, None, String::new())
+        }
+        (None, _) => (encoded.page_data, None, String::new()),
     };
     EncodedImage {
         dict: format!(
             "/Type/XObject/Subtype/Image/Width {w}/Height {h}\
              /BitsPerComponent 1/ColorSpace/DeviceGray/Filter/JBIG2Decode{parms}"
         ),
-        data: encoded.page_data,
+        data,
         globals,
         width: w,
         height: h,

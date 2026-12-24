@@ -145,7 +145,7 @@ pub(crate) fn build_page_tree(
             }
             direct => (std::sync::Arc::new(direct), None),
         };
-        let Some(dict) = resolved.as_dict() else {
+        let PdfObject::Dictionary(dict) = &*resolved else {
             ctx.recovery.push(RecoveryEvent::Other(format!(
                 "page tree node is a {}, not a dictionary; skipped",
                 kind_name(&resolved)
@@ -232,6 +232,7 @@ pub(crate) fn build_page_tree(
             resources: inherited.resources.clone(),
             contents: dict.get(names.known.contents).cloned(),
             annotations: parse_annots(dict.get(names.intern(b"Annots")), resolver, ctx),
+            placeholder: false,
         });
         real_pages += 1;
     }
@@ -325,7 +326,9 @@ fn declared_child_span(
     ctx: &mut ParseContext,
 ) -> Option<usize> {
     let resolved = resolver.resolve_value(child, ctx).ok()?;
-    let dict = resolved.as_dict()?;
+    let PdfObject::Dictionary(dict) = &*resolved else {
+        return None;
+    };
     if dict.contains_key(resolver.names.known.kids) {
         resolve_int(dict.get(resolver.names.intern(b"Count")), resolver, ctx)
             .and_then(|value| usize::try_from(value).ok())
@@ -385,6 +388,7 @@ fn append_blank_pages(
             resources: inherited.resources.clone(),
             contents: None,
             annotations: std::sync::Arc::from(Vec::new()),
+            placeholder: true,
         });
     }
     Ok(())
@@ -428,7 +432,7 @@ pub(crate) fn recover_orphan_pages(
             Ok(value) => value,
             Err(_) => continue,
         };
-        let Some(dict) = resolved.as_dict() else {
+        let PdfObject::Dictionary(dict) = &*resolved else {
             continue;
         };
         if dict.get(names.known.type_).and_then(PdfObject::as_name) != Some(page_name)
@@ -487,6 +491,7 @@ pub(crate) fn recover_orphan_pages(
             resources: inherited.resources,
             contents: dict.get(names.known.contents).cloned(),
             annotations: parse_annots(dict.get(names.intern(b"Annots")), resolver, ctx),
+            placeholder: false,
         });
     }
 

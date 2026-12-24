@@ -17,7 +17,7 @@ use crate::object::{
 use crate::security::SecurityContext;
 use crate::source::PdfSource;
 use crate::structure::decode::{
-    DecodeBudget, DecodeError, SharedDecoded, decode_stream, decode_stream_to_codec_shared,
+    DecodeBudget, DecodeError, SharedDecoded, decode_stream_reported, decode_stream_to_codec_shared,
 };
 use crate::structure::objstm::parse_object_stream_layout;
 use crate::structure::{DocumentStructure, ObjectLocation, RecoveryEvent, scan_for_object_header};
@@ -539,6 +539,19 @@ impl Resolver<'_> {
         self.decode_stream_data_bounded(stream, ctx, usize::MAX, "max_decoded_bytes_per_context")
     }
 
+    pub(crate) fn decode_stream_data_reported(
+        &self,
+        stream: &PdfStream,
+        ctx: &mut ParseContext,
+    ) -> Result<(Vec<u8>, bool), DocumentError> {
+        self.decode_stream_data_bounded_reported(
+            stream,
+            ctx,
+            usize::MAX,
+            "max_decoded_bytes_per_context",
+        )
+    }
+
     pub(crate) fn decode_stream_data_bounded(
         &self,
         stream: &PdfStream,
@@ -546,6 +559,17 @@ impl Resolver<'_> {
         max_bytes: usize,
         limit_name: &'static str,
     ) -> Result<Vec<u8>, DocumentError> {
+        self.decode_stream_data_bounded_reported(stream, ctx, max_bytes, limit_name)
+            .map(|(bytes, _)| bytes)
+    }
+
+    fn decode_stream_data_bounded_reported(
+        &self,
+        stream: &PdfStream,
+        ctx: &mut ParseContext,
+        max_bytes: usize,
+        limit_name: &'static str,
+    ) -> Result<(Vec<u8>, bool), DocumentError> {
         let encoded_len = match &stream.data {
             StreamData::InSource { len, .. } => *len,
             StreamData::Owned(bytes) => bytes.len() as u64,
@@ -558,7 +582,7 @@ impl Resolver<'_> {
         let mut budget = DecodeBudget::new(remaining.min(max_bytes));
         let patched = self.resolve_filter_params(&stream.dict, ctx);
         let dict = patched.as_ref().unwrap_or(&stream.dict);
-        let result = decode_stream(&raw, dict, self.names, &mut budget);
+        let result = decode_stream_reported(&raw, dict, self.names, &mut budget);
         ctx.decoded_bytes_used += budget.used();
         result.map_err(|e| match e {
             DecodeError::BudgetExceeded => {

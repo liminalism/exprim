@@ -1887,10 +1887,17 @@ impl<'a> Interpreter<'a> {
         if !needs_handle {
             return; // `n` with no pending clip: discard the path.
         }
+        let has_path = !path_data.verbs.is_empty();
         let pid = self.intern_path(path_data);
         // An OC-hidden span paints nothing, but its `W … n` clips still
         // apply — clipping is state, not marks (§8.11.3.2).
         if !self.oc_hidden() {
+            if has_path && fill.is_some() {
+                self.note_unresolved_pattern(false);
+            }
+            if has_path && stroke {
+                self.note_unresolved_pattern(true);
+            }
             match (fill, stroke) {
                 (Some(rule), false) => self.emit(SemanticOp::Fill { path: pid, rule }),
                 (None, true) => self.emit(SemanticOp::Stroke { path: pid }),
@@ -1902,6 +1909,25 @@ impl<'a> Interpreter<'a> {
             self.emit(SemanticOp::Clip { path: pid, rule });
             self.gs.clip_depth += 1;
         }
+    }
+
+    /// Record a dropped draw when painting with a pattern that could not be
+    /// resolved (lowered as transparent, so it would otherwise blank silently).
+    fn note_unresolved_pattern(&mut self, is_stroke: bool) {
+        let color = if is_stroke {
+            &self.gs.stroke_color
+        } else {
+            &self.gs.fill_color
+        };
+        let SemColor::Pattern { name, .. } = color else {
+            return;
+        };
+        let pname = String::from_utf8_lossy(&self.names.resolve(*name)).into_owned();
+        let kind = if is_stroke { "stroke" } else { "fill" };
+        self.ctx.note_dropped(
+            format!("{kind} with unresolved pattern /{pname} dropped"),
+            false,
+        );
     }
 
     /// Whether painting is currently suppressed by an enclosing OC-hidden
@@ -2829,6 +2855,20 @@ impl<'a> Interpreter<'a> {
             return;
         }
         if visible {
+            let has_glyphs = elements
+                .iter()
+                .any(|el| matches!(el, TextElement::Show(bytes) if !bytes.is_empty()));
+            if has_glyphs {
+                match self.gs.render_mode & 3 {
+                    0 => self.note_unresolved_pattern(false),
+                    1 => self.note_unresolved_pattern(true),
+                    2 => {
+                        self.note_unresolved_pattern(false);
+                        self.note_unresolved_pattern(true);
+                    }
+                    _ => {}
+                }
+            }
             // Clip render modes (Tr 4 fill+clip, 5 stroke+clip, 6 fill+stroke+clip,
             // 7 clip only) additionally add this run's glyph outlines to the text
             // object's clipping path, flushed at `ET` (ISO 32000-1 §9.4.3). The
@@ -4075,28 +4115,14 @@ impl<'a> Interpreter<'a> {
         else {
             return Ok(());
         };
-        let Some(xobjects) = self.resource_subdict(self.names.known.x_object) else {
-            return Ok(());
-        };
-        let Some(nid) = self.lookup_name(&name) else {
-            return Ok(());
-        };
-        let Some(entry) = xobjects.as_dict().and_then(|d| d.get(nid)).cloned() else {
-            return Ok(());
-        };
-        let obj_id = entry.as_reference();
-        let Some(xobj) = self.resolve_obj(&entry) else {
-            return Ok(());
-        };
-        let PdfObject::Stream(stream) = &*xobj else {
-            return Ok(());
-        };
-        let stream = stream.clone();
         // Optional content: skip the XObject inside an OC-hidden span, and
         // honor its own `/OC` membership (§8.11.3.3) — images and forms both.
         if self.oc_hidden() {
             return Ok(());
         }
+        let Some((obj_id, stream)) = self.resolve_xobject_stream(&name) else {
+            return Ok(());
+        };
         if let Some(oc) = stream.dict.get(self.intern(b"OC")).cloned()
             && !self.oc_value_visible(&oc)
         {
@@ -4113,10 +4139,61 @@ impl<'a> Interpreter<'a> {
                 Ok(())
             }
             // Treat a missing /Subtype as a form (tolerant); anything else is
-            // an XObject kind we do not model (PostScript), ignored.
+            // an XObject kind we do not model (PostScript), dropped.
             Some(b"Form") | None => self.invoke_form(obj_id, &stream),
-            _ => Ok(()),
+            Some(other) => {
+                self.ctx.note_dropped(
+                    format!(
+                        "XObject /{} has unsupported subtype /{}",
+                        String::from_utf8_lossy(&name),
+                        String::from_utf8_lossy(other),
+                    ),
+                    false,
+                );
+                Ok(())
+            }
         }
+    }
+
+    /// Resolve a `Do` XObject name to its stream, noting a dropped operation
+    /// whenever the resource or backing stream is missing or unreadable.
+    fn resolve_xobject_stream(&mut self, name: &[u8]) -> Option<(Option<ObjectId>, Arc<PdfStream>)> {
+        let label = || String::from_utf8_lossy(name).into_owned();
+        let Some(xobjects) = self.resource_subdict(self.names.known.x_object) else {
+            self.ctx.note_dropped(
+                format!("XObject /{} dropped (no /XObject resources)", label()),
+                false,
+            );
+            return None;
+        };
+        let entry = self
+            .lookup_name(name)
+            .and_then(|nid| xobjects.as_dict().and_then(|d| d.get(nid)))
+            .cloned();
+        let Some(entry) = entry else {
+            self.ctx.note_dropped(
+                format!("XObject /{} missing from /XObject resources", label()),
+                false,
+            );
+            return None;
+        };
+        let obj_id = entry.as_reference();
+        let xobj = match self.resolve_obj_result(&entry) {
+            Ok(obj) => obj,
+            Err(e) => {
+                self.ctx.note_dropped(
+                    format!("XObject /{} unresolved: {e}", label()),
+                    e.is_limit(),
+                );
+                return None;
+            }
+        };
+        let PdfObject::Stream(stream) = &*xobj else {
+            self.ctx
+                .note_dropped(format!("XObject /{} is not a stream", label()), false);
+            return None;
+        };
+        Some((obj_id, Arc::clone(stream)))
     }
 
     fn draw_image_xobject(&mut self, obj_id: Option<ObjectId>, stream: &PdfStream) {
@@ -5166,7 +5243,16 @@ impl<'a> Interpreter<'a> {
         {
             return Ok(Arc::clone(cached));
         }
-        let decoded: Arc<[u8]> = self.snapshot.decode_stream_data(stream, self.ctx)?.into();
+        let (bytes, truncated) = self
+            .snapshot
+            .decode_stream_data_reported(stream, self.ctx)?;
+        if truncated {
+            self.ctx.note_dropped(
+                "nested content stream truncated during filter decode".into(),
+                false,
+            );
+        }
+        let decoded: Arc<[u8]> = bytes.into();
         if let Some(id) = obj_id {
             self.decoded_stream_cache.insert(id, Arc::clone(&decoded));
         }
@@ -5972,23 +6058,20 @@ impl<'a> Interpreter<'a> {
         else {
             return Ok(());
         };
-        let Some(shadings) = self.resource_subdict(self.names.known.shading) else {
-            return Ok(());
-        };
-        let Some(nid) = self.lookup_name(&name) else {
-            return Ok(());
-        };
-        let Some(entry) = shadings.as_dict().and_then(|d| d.get(nid)).cloned() else {
-            return Ok(());
-        };
-        let object = entry.as_reference();
-        let Some(obj) = self.resolve_obj(&entry) else {
+        let Some((object, obj)) = self.resolve_shading_object(&name) else {
             return Ok(());
         };
         let kind = self.build_shading(&obj);
         // A shading type we cannot rasterize is skipped for `sh` (nothing to
         // paint without a region-filling color); patterns keep the hook.
         if matches!(kind, SemShadingKind::Unsupported { .. }) {
+            self.ctx.note_dropped(
+                format!(
+                    "shading /{} is unsupported or malformed",
+                    String::from_utf8_lossy(&name),
+                ),
+                false,
+            );
             return Ok(());
         }
         let bbox = self.shading_bbox(&obj);
@@ -6789,8 +6872,16 @@ impl<'a> Interpreter<'a> {
         let x_step = dict_num(dict, self.intern(b"XStep")).unwrap_or(bbox[2] - bbox[0]);
         let y_step = dict_num(dict, self.intern(b"YStep")).unwrap_or(bbox[3] - bbox[1]);
         let under_color = under_rgba(under);
-        let content = match self.snapshot.decode_stream_data(stream, self.ctx) {
-            Ok(content) => content,
+        let content = match self.snapshot.decode_stream_data_reported(stream, self.ctx) {
+            Ok((content, truncated)) => {
+                if truncated {
+                    self.ctx.note_dropped(
+                        "tiling pattern stream truncated during filter decode".into(),
+                        false,
+                    );
+                }
+                content
+            }
             Err(e) => {
                 self.ctx.note_dropped(
                     format!("tiling pattern cell undecodable, pattern skipped: {e}"),
@@ -6912,13 +7003,57 @@ impl<'a> Interpreter<'a> {
     }
 
     fn resolve_obj(&mut self, obj: &PdfObject) -> Option<Arc<PdfObject>> {
+        self.resolve_obj_result(obj).ok()
+    }
+
+    fn resolve_obj_result(
+        &mut self,
+        obj: &PdfObject,
+    ) -> Result<Arc<PdfObject>, crate::document::DocumentError> {
         match obj {
             PdfObject::Reference(id) => self
                 .snapshot
                 .objects()
-                .resolve(self.snapshot, *id, self.ctx)
-                .ok(),
-            direct => Some(Arc::new(direct.clone())),
+                .resolve(self.snapshot, *id, self.ctx),
+            direct => Ok(Arc::new(direct.clone())),
+        }
+    }
+
+    /// Resolve a `sh` shading name to its object, noting a dropped operation
+    /// when the resource or backing object is missing or unreadable.
+    fn resolve_shading_object(
+        &mut self,
+        name: &[u8],
+    ) -> Option<(Option<ObjectId>, Arc<PdfObject>)> {
+        let label = || String::from_utf8_lossy(name).into_owned();
+        let Some(shadings) = self.resource_subdict(self.names.known.shading) else {
+            self.ctx.note_dropped(
+                format!("shading /{} dropped (no /Shading resources)", label()),
+                false,
+            );
+            return None;
+        };
+        let entry = self
+            .lookup_name(name)
+            .and_then(|nid| shadings.as_dict().and_then(|d| d.get(nid)))
+            .cloned();
+        let Some(entry) = entry else {
+            self.ctx.note_dropped(
+                format!("shading /{} missing from /Shading resources", label()),
+                false,
+            );
+            return None;
+        };
+        let object = entry.as_reference();
+        match self.resolve_obj_result(&entry) {
+            Ok(obj) => Some((object, obj)),
+            Err(e) => {
+                self.ctx.note_dropped(
+                    format!("shading /{} unresolved: {e}", label()),
+                    e.is_limit(),
+                );
+                None
+            }
         }
     }
 }
@@ -7802,6 +7937,7 @@ fn append_content(
     limits: &ContentLimits,
 ) -> Result<(), ContentError> {
     if depth > limits.max_content_depth {
+        ctx.note_dropped("page /Contents nesting depth exceeded".into(), true);
         return Ok(());
     }
     match obj {
@@ -7831,8 +7967,14 @@ fn append_content(
             // renders what it can — blank if this was its only stream — rather
             // than dropping the whole page. Viewers (Poppler/PDFium) do the
             // same; a real book can carry deliberately-empty/malformed pages.
-            match snapshot.decode_stream_data(stream, ctx) {
-                Ok(bytes) => {
+            match snapshot.decode_stream_data_reported(stream, ctx) {
+                Ok((bytes, truncated)) => {
+                    if truncated {
+                        ctx.note_dropped(
+                            "content stream truncated during filter decode".into(),
+                            false,
+                        );
+                    }
                     if !sink.out.is_empty() {
                         sink.out.push(b'\n');
                     }
@@ -7852,7 +7994,21 @@ fn append_content(
                 ),
             }
         }
-        _ => {}
+        PdfObject::Null => {
+            if let Some(id) = current {
+                ctx.note_dropped(
+                    format!("page content object {id} resolved to null (missing or free)"),
+                    false,
+                );
+            }
+        }
+        _ => {
+            let msg = match current {
+                Some(id) => format!("page content object {id} is not a stream"),
+                None => "page /Contents entry is not a stream".to_owned(),
+            };
+            ctx.note_dropped(msg, false);
+        }
     }
     Ok(())
 }

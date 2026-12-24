@@ -73,9 +73,21 @@ pub fn decode_stream(
     names: &NameTable,
     budget: &mut DecodeBudget,
 ) -> Result<Vec<u8>, DecodeError> {
+    decode_stream_reported(raw, dict, names, budget).map(|(bytes, _)| bytes)
+}
+
+/// Like [`decode_stream`], also returning `true` when a filter salvaged partial
+/// output from a truncated or tail-corrupted stream instead of reaching clean
+/// end-of-stream.
+pub fn decode_stream_reported(
+    raw: &[u8],
+    dict: &Dictionary,
+    names: &NameTable,
+    budget: &mut DecodeBudget,
+) -> Result<(Vec<u8>, bool), DecodeError> {
     match decode_stream_inner(raw, dict, names, budget, false, None)? {
-        (data, None) => Ok(data.into_vec()),
-        (_, Some(codec)) => Err(DecodeError::UnsupportedFilter(codec)),
+        (data, None, truncated) => Ok((data.into_vec(), truncated)),
+        (_, Some(codec), _) => Err(DecodeError::UnsupportedFilter(codec)),
     }
 }
 
@@ -90,7 +102,7 @@ pub fn decode_stream_to_codec(
     names: &NameTable,
     budget: &mut DecodeBudget,
 ) -> Result<(Vec<u8>, Option<String>), DecodeError> {
-    let (data, codec) = decode_stream_inner(raw, dict, names, budget, true, None)?;
+    let (data, codec, _) = decode_stream_inner(raw, dict, names, budget, true, None)?;
     Ok((data.into_vec(), codec))
 }
 
@@ -140,8 +152,8 @@ pub fn decode_stream_to_codec_shared(
     expected_len: Option<usize>,
 ) -> Result<SharedDecoded, DecodeError> {
     match decode_stream_inner(raw, dict, names, budget, true, expected_len)? {
-        (Decoded::Shared(bytes), None) => Ok(SharedDecoded::Bytes(bytes)),
-        (Decoded::Cow(Cow::Borrowed(body)), None) => {
+        (Decoded::Shared(bytes), None, _) => Ok(SharedDecoded::Bytes(bytes)),
+        (Decoded::Cow(Cow::Borrowed(body)), None, _) => {
             // Only an unfiltered body comes back borrowed: it *is* `raw`.
             let shared = raw_shared
                 .filter(|shared| std::ptr::eq(shared.as_ptr(), body.as_ptr()))
@@ -149,13 +161,13 @@ pub fn decode_stream_to_codec_shared(
                 .map_or_else(|| Arc::from(body), Arc::clone);
             Ok(SharedDecoded::Bytes(shared))
         }
-        (Decoded::Cow(Cow::Owned(bytes)), None) => Ok(SharedDecoded::Bytes(Arc::from(bytes))),
-        (Decoded::Cow(Cow::Borrowed(body)), Some(codec))
+        (Decoded::Cow(Cow::Owned(bytes)), None, _) => Ok(SharedDecoded::Bytes(Arc::from(bytes))),
+        (Decoded::Cow(Cow::Borrowed(body)), Some(codec), _)
             if std::ptr::eq(body.as_ptr(), raw.as_ptr()) && body.len() == raw.len() =>
         {
             Ok(SharedDecoded::CodecUnfiltered(codec))
         }
-        (data, Some(codec)) => Ok(SharedDecoded::Codec(data.into_vec(), codec)),
+        (data, Some(codec), _) => Ok(SharedDecoded::Codec(data.into_vec(), codec)),
     }
 }
 
@@ -182,7 +194,7 @@ fn decode_stream_inner<'a>(
     budget: &mut DecodeBudget,
     stop_at_codec: bool,
     expected_len: Option<usize>,
-) -> Result<(Decoded<'a>, Option<String>), DecodeError> {
+) -> Result<(Decoded<'a>, Option<String>, bool), DecodeError> {
     let filter = dict.get(names.known.filter);
     let parms = dict.get(names.known.decode_parms);
 
@@ -217,6 +229,7 @@ fn decode_stream_inner<'a>(
     // in the document. The copy still happens, once, at whichever return
     // actually needs to hand back owned bytes.
     let mut data: Cow<'_, [u8]> = Cow::Borrowed(raw);
+    let mut truncated = false;
     for (i, (f, p)) in filters.iter().zip(parms_list).enumerate() {
         let Some(name_id) = f.as_name() else {
             return Err(DecodeError::Corrupt("/Filter entry is not a name"));
@@ -238,11 +251,12 @@ fn decode_stream_inner<'a>(
                 expected,
             )
         {
-            return Ok((Decoded::Shared(shared), None));
+            return Ok((Decoded::Shared(shared), None, truncated));
         }
         data = Cow::Owned(match name.as_ref() {
             b"FlateDecode" | b"Fl" => {
-                let inflated = flate_decode(&data, budget)?;
+                let (inflated, flate_truncated) = flate_decode(&data, budget)?;
+                truncated |= flate_truncated;
                 apply_parms(inflated, parms_dict.as_ref(), names)?
             }
             b"LZWDecode" | b"LZW" => {
@@ -271,7 +285,7 @@ fn decode_stream_inner<'a>(
                 if i == 0 {
                     budget.charge(data.len())?;
                 }
-                return Ok((Decoded::Cow(data), Some(canonical.to_owned())));
+                return Ok((Decoded::Cow(data), Some(canonical.to_owned()), truncated));
             }
             other => {
                 return Err(DecodeError::UnsupportedFilter(
@@ -280,7 +294,7 @@ fn decode_stream_inner<'a>(
             }
         });
     }
-    Ok((Decoded::Cow(data), None))
+    Ok((Decoded::Cow(data), None, truncated))
 }
 
 /// Read predictor parameters out of a `/DecodeParms` dict and apply them.
@@ -632,14 +646,15 @@ impl ByteSink for FixedSink<'_> {
 /// FlateDecode. Tries zlib format first, then raw deflate (headerless
 /// streams occur in the wild — PDFium's inflate tolerates them the same
 /// way). A corrupt tail after some successful output is tolerated: the
-/// bytes produced so far are returned, matching viewer behavior of showing
-/// what can be salvaged.
-fn flate_decode(data: &[u8], budget: &mut DecodeBudget) -> Result<Vec<u8>, DecodeError> {
+/// bytes produced so far are returned alongside `truncated = true`, matching
+/// viewer behavior of showing what can be salvaged while letting callers
+/// report the loss.
+fn flate_decode(data: &[u8], budget: &mut DecodeBudget) -> Result<(Vec<u8>, bool), DecodeError> {
     match inflate_with(flate2::Decompress::new(true), data, budget) {
         Ok(out) => Ok(out),
         Err(DecodeError::BudgetExceeded) => Err(DecodeError::BudgetExceeded),
         Err(first_err) => match inflate_with(flate2::Decompress::new(false), data, budget) {
-            Ok(out) if !out.is_empty() => Ok(out),
+            Ok((out, truncated)) if !out.is_empty() => Ok((out, truncated)),
             _ => Err(first_err),
         },
     }
@@ -649,7 +664,7 @@ fn inflate_with(
     mut decompress: flate2::Decompress,
     data: &[u8],
     budget: &mut DecodeBudget,
-) -> Result<Vec<u8>, DecodeError> {
+) -> Result<(Vec<u8>, bool), DecodeError> {
     // Inflate straight into the output vector's spare capacity: a scratch
     // buffer would memcpy every byte twice. The initial guess mirrors PDFium's
     // `EstimateFlateUncompressBufferSize` — compressed size scaled by a typical
@@ -678,13 +693,13 @@ fn inflate_with(
             .map_err(|_| DecodeError::Corrupt("flate output overflow"))?;
         budget.charge(produced)?;
         match status {
-            Ok(flate2::Status::StreamEnd) => return Ok(out),
+            Ok(flate2::Status::StreamEnd) => return Ok((out, false)),
             Ok(_) => {}
             Err(e) => {
                 if out.is_empty() {
                     return Err(e);
                 }
-                return Ok(out);
+                return Ok((out, true));
             }
         }
         let consumed = decompress.total_in() - before_in;
@@ -694,7 +709,7 @@ fn inflate_with(
             if out.is_empty() {
                 return Err(DecodeError::Corrupt("flate stream truncated"));
             }
-            return Ok(out);
+            return Ok((out, true));
         }
     }
 }
@@ -1146,6 +1161,34 @@ mod tests {
             decode_stream(b"\xff\xff\xff\xff", &dict, &names, &mut budget()),
             Err(DecodeError::Corrupt(_))
         ));
+    }
+
+    #[test]
+    fn flate_reported_flags_truncated_and_corrupt_tail() {
+        let names = NameTable::new();
+        let dict = dict_with_filter(&names, b"FlateDecode");
+        let payload = b"q 1 0 0 1 0 0 cm 0 0 50 50 re f Q ".repeat(16);
+        let raw = zlib_compress(&payload);
+
+        let (full, truncated) =
+            decode_stream_reported(&raw, &dict, &names, &mut budget()).unwrap();
+        assert_eq!(full, payload);
+        assert!(!truncated);
+
+        // Truncated mid-stream: salvages prefix and reports truncation.
+        let cut = &raw[..raw.len() / 2];
+        let (partial, truncated) =
+            decode_stream_reported(cut, &dict, &names, &mut budget()).unwrap();
+        assert!(!partial.is_empty());
+        assert!(truncated);
+
+        // Corrupt bytes spliced after a valid prefix: salvages prefix and reports truncation.
+        let mut spliced = raw[..raw.len() / 2].to_vec();
+        spliced.extend_from_slice(b"\xff\xfe\xfd\xfcgarbage");
+        let (partial, truncated) =
+            decode_stream_reported(&spliced, &dict, &names, &mut budget()).unwrap();
+        assert!(!partial.is_empty());
+        assert!(truncated);
     }
 
     #[test]

@@ -58,6 +58,11 @@ pub struct ObjectParser<'a> {
     truncated_input: bool,
 }
 
+enum DictValue {
+    Object(PdfObject),
+    Skip,
+}
+
 impl<'a> ObjectParser<'a> {
     pub fn new(
         input: &'a [u8],
@@ -269,13 +274,18 @@ impl<'a> ObjectParser<'a> {
                 Token::DictClose => return Ok(Dictionary::from_pairs(pairs)),
                 Token::Eof => return Err(SyntaxError::UnexpectedEof { offset: tok.start }),
                 Token::Name(key) => {
-                    let value = self.parse_object_at_depth(depth + 1)?;
-                    if key.is_empty() {
+                    let Some(value) = self.parse_dict_value(depth + 1)? else {
+                        return Ok(Dictionary::from_pairs(pairs));
+                    };
+                    if key.is_empty() || matches!(value, DictValue::Skip) {
                         // `/ <value>` — tolerated, pair dropped (PDFium
-                        // requires a key of at least one byte).
+                        // requires a key of at least one byte); likewise a
+                        // malformed unknown-keyword value.
                         continue;
                     }
-                    pairs.push((self.names.intern(&key), value));
+                    if let DictValue::Object(obj) = value {
+                        pairs.push((self.names.intern(&key), obj));
+                    }
                 }
                 Token::Keyword(kw) if kw == b"endobj" || kw == b"stream" => {
                     // Unterminated dictionary running into the object
@@ -287,6 +297,31 @@ impl<'a> ObjectParser<'a> {
                 // Anything else in key position is skipped (tolerated).
                 _ => {}
             }
+        }
+    }
+
+    /// Parse the value following a dictionary key. Returns `Ok(None)` when the
+    /// dictionary terminates before a value appears (`>>`, `endobj`, `stream`);
+    /// returns `Ok(Some(DictValue::Skip))` when an unknown keyword sits in
+    /// value position (e.g. a corrupted `/Length 2nnnn58>>`), so the remaining
+    /// keys and `endstream` scanning can recover the object.
+    fn parse_dict_value(&mut self, depth: usize) -> Result<Option<DictValue>, SyntaxError> {
+        let peeked = self.lexer.peek_token()?;
+        match &peeked.value {
+            Token::DictClose => {
+                self.lexer.next_token()?;
+                return Ok(None);
+            }
+            Token::Keyword(kw) if kw == b"endobj" || kw == b"stream" => {
+                return Ok(None);
+            }
+            _ => {}
+        }
+        let is_keyword = matches!(peeked.value, Token::Keyword(_));
+        match self.parse_object_at_depth(depth) {
+            Ok(obj) => Ok(Some(DictValue::Object(obj))),
+            Err(SyntaxError::UnexpectedToken { .. }) if is_keyword => Ok(Some(DictValue::Skip)),
+            Err(e) => Err(e),
         }
     }
 
@@ -336,9 +371,13 @@ impl<'a> ObjectParser<'a> {
 
         // Decide between `endobj` and the stream protocol.
         let save = self.lexer.pos();
-        let after = self.lexer.next_token()?;
-        let object = match (&after.value, body) {
-            (Token::Keyword(kw), PdfObject::Dictionary(dict)) if kw == b"stream" => {
+        let after = match self.lexer.next_token() {
+            Ok(tok) => Some(tok),
+            Err(e @ SyntaxError::UnexpectedEof { .. }) if self.truncated_input => return Err(e),
+            Err(_) => None,
+        };
+        let object = match (after.as_ref().map(|t| &t.value), body) {
+            (Some(Token::Keyword(kw)), PdfObject::Dictionary(dict)) if kw == b"stream" => {
                 let stream = self.read_stream_body(&dict, id, resolve_length, &mut repairs)?;
                 // Consume a trailing `endobj` if present.
                 let save2 = self.lexer.pos();
@@ -354,10 +393,11 @@ impl<'a> ObjectParser<'a> {
                     data: stream,
                 }))
             }
-            (Token::Keyword(kw), body) if kw == b"endobj" => body,
+            (Some(Token::Keyword(kw)), body) if kw == b"endobj" => body,
             (_, body) => {
-                // Missing `endobj` — tolerated (PDFium never checks), but
-                // reported so callers can log it. Token is pushed back.
+                // Missing or corrupted `endobj` (e.g. `)ndobj` or EOF) —
+                // tolerated once the object body parsed cleanly (PDFium
+                // never checks), and reported so callers can log it.
                 self.lexer.set_pos(save);
                 repairs.push(IndirectRepair::MissingEndObj);
                 body
@@ -848,5 +888,55 @@ mod tests {
             panic!("expected InSource")
         };
         assert_eq!(offset, 5000 + 29);
+    }
+
+    #[test]
+    fn dict_tolerates_unknown_keyword_value_and_recovers_stream() {
+        let names = NameTable::new();
+        let input = b"5 0 obj <</Type/XObject/Subtype/Image/Width 8/Length 2nnnn58>>\nstream\nDATA\nendstream\nendobj";
+        let parsed = parse_indirect_ok(&names, input);
+        let PdfObject::Stream(s) = &parsed.object else {
+            panic!("expected stream")
+        };
+        assert_eq!(
+            s.dict.get(names.intern(b"Width")).and_then(PdfObject::as_int),
+            Some(8)
+        );
+        let StreamData::InSource { offset, len } = s.data else {
+            panic!("expected InSource")
+        };
+        assert_eq!(&input[offset as usize..(offset + len) as usize], b"DATA");
+        assert_eq!(
+            parsed.repairs,
+            vec![IndirectRepair::StreamLengthRepaired {
+                declared: None,
+                actual: 4
+            }]
+        );
+    }
+
+    #[test]
+    fn dict_tolerates_valueless_trailing_key() {
+        let names = NameTable::new();
+        let obj = parse(&names, b"<</Count 3 /Trailing>>");
+        let dict = obj.as_dict().unwrap();
+        assert_eq!(
+            dict.get(names.known.count).and_then(PdfObject::as_int),
+            Some(3)
+        );
+        assert_eq!(dict.len(), 1);
+    }
+
+    #[test]
+    fn indirect_tolerates_corrupt_endobj_delimiter() {
+        let names = NameTable::new();
+        let input = b"3 0 obj\n<</Type/Page/MediaBox[0 0 120 120]>>\n)ndobj";
+        let parsed = parse_indirect_ok(&names, input);
+        let dict = parsed.object.as_dict().expect("expected dict");
+        assert_eq!(
+            dict.get(names.known.type_).and_then(PdfObject::as_name),
+            Some(names.known.page)
+        );
+        assert_eq!(parsed.repairs, vec![IndirectRepair::MissingEndObj]);
     }
 }
